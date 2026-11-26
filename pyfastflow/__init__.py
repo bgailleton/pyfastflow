@@ -29,6 +29,7 @@ _LAZY_SUBMODULES = [
     "experimental",
     "grid",
     "quadtree",
+    "voronoi",
     "noise",
     "flow",
     "flood",

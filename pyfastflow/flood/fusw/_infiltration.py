@@ -15,6 +15,13 @@ cumulative infiltrated depth is ``infiltrated`` (at most h):
     DTHETA + IE_CA, else the series conductivity
     1 / ((1 - ZCRUST DTHETA / V) / KS + (ZCRUST DTHETA / V) / KC).
 
+``declare(b, shape)`` declares on the ProgramBuilder ``b`` the config
+``infiltration`` and, with a law, the per-cell parameters ``ks``, ``kc``,
+``dtheta``, ``psi``, ``zcrust``, ``imax`` (``shape``: the cell shape), the
+scalar ``ie_ca`` and the cumulative infiltrated depth
+``infiltrated`` (output) and its order-2 stage copy ``infiltrated_stage``
+(both (0, 0) without).
+
 Author: B.G (10/2026)
 """
 
@@ -23,6 +30,19 @@ from pyfastflow.core import FrozenHelper, HelperBuilder
 from ._common import literal
 
 INFILTRATIONS = ("none", "green_ampt")
+
+
+def declare(b, shape):
+    b.config("infiltration", choices=INFILTRATIONS, default="none")
+    on = lambda c: c["infiltration"] != "none"
+    for name in ("ks", "kc", "dtheta", "psi", "zcrust", "imax"):
+        b.param(name, "auto", "f32", value=0.0, shape=shape, when=on)
+    b.param("ie_ca", "auto", "f32", value=1.0e-8, when=on)
+    cells = lambda flag: lambda c: (c["ny"], c["nx"]) if flag(c) else (0, 0)
+    real = lambda c: c["precision"]
+    b.data("infiltrated", real, cells(on), role="output", reset=0)
+    b.data("infiltrated_stage", real, cells(lambda c: on(c) and int(c["order"]) == 2),
+           role="internal", reset=0)
 
 
 def make_infiltration(law: str, real: str) -> FrozenHelper:

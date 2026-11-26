@@ -1,5 +1,6 @@
 """Grid-aware drainage coordinates on a fixed MFD DAG."""
 
+from ._cupy_mfd_topology import direction_mask
 from ..core import KernelBuilder, RoutineBuilder, new_uid
 from ._cupy_mfd_accum import persistent_grid_block
 
@@ -9,6 +10,7 @@ def build_mfd_distance(*, grid, n_flat: int, n_neighbours: int,
     """Return a persistent source/outlet distance routine for an MFD DAG."""
     n = int(n_flat)
     nn = int(n_neighbours)
+    mask_type = direction_mask(nn)[1]
     tag = f"md{new_uid()}"
     launch, block = persistent_grid_block(
         blocks_per_sm=blocks_per_sm, threads=threads,
@@ -26,7 +28,7 @@ def build_mfd_distance(*, grid, n_flat: int, n_neighbours: int,
 
     prepare_forward = KernelBuilder(
         f'''extern "C" __global__ void {tag}_prepare_forward(
-                const unsigned char* dirs, float* upstream,
+                const {mask_type}* dirs, float* upstream,
                 int* remaining, int* frontier, int* count) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= {n}) return;
@@ -51,7 +53,7 @@ def build_mfd_distance(*, grid, n_flat: int, n_neighbours: int,
 
     prepare_reverse = KernelBuilder(
         f'''extern "C" __global__ void {tag}_prepare_reverse(
-                const unsigned char* dirs, float* downstream,
+                const {mask_type}* dirs, float* downstream,
                 int* remaining, int* frontier, int* count) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= {n}) return;
@@ -72,7 +74,7 @@ def build_mfd_distance(*, grid, n_flat: int, n_neighbours: int,
                 for (int k = 0; k < {nn}; ++k) {{
                     int v = $ctx.grid.neighbour(u, k)$;
                     if (v == -1) continue;
-                    int rk = {nn - 1} - k;
+                    int rk = $ctx.grid.reverse(k)$;
                     if (!(dirs[v] & (1u << rk))) continue;
                     float candidate = distance[u] + $ctx.grid.dist(u, k)$;
                     atomicMax((unsigned int*)&distance[v],
@@ -100,7 +102,7 @@ def build_mfd_distance(*, grid, n_flat: int, n_neighbours: int,
                 }}'''
         return KernelBuilder(
             f'''extern "C" __global__ void {tag}_walk_{int(reverse)}(
-                    const unsigned char* dirs, float* distance,
+                    const {mask_type}* dirs, float* distance,
                     int* remaining, int* frontier0, int* frontier1,
                     int* count, unsigned int* barrier) {{
                 __shared__ int s_size;

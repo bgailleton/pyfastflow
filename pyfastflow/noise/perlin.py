@@ -27,6 +27,9 @@ def build_perlin_noise_program() -> type:
     ``add_southward_slope`` modifies the generated raster in place by
     subtracting ``slope * row * dx``.  It adds no storage and can be composed
     directly with a terrain-generation workflow.
+
+    ``boundary`` makes the noise wrap around the raster on its periodic axes;
+    ``frequency`` must then be a whole number.
     """
     b = ProgramBuilder("PerlinNoiseProgram")
     b.dim("ny").dim("nx")
@@ -38,15 +41,20 @@ def build_perlin_noise_program() -> type:
     b.config("octaves", default=6)
     b.config("persistence", default=0.5)
     b.config("seed", default=42)
+    b.config("boundary", choices=("normal", "periodic_EW", "periodic_NS", "periodic_EW_NS"), default="normal")
     b.param("slope", "scalar", "f32", value=0.0)
     b.data("noise", "f32", (Dim("ny"), Dim("nx")), role="output")
 
-    def noise_structure(be, **_):
+    def noise_structure(be, *, boundary, frequency, **_):
         _cupy_only(be)
-        return make_noise_group(be, kind="perlin")
+        if boundary != "normal" and float(frequency) != round(float(frequency)):
+            raise ValueError(f"PerlinNoiseProgram: periodic noise needs a whole frequency, got {frequency}")
+        return make_noise_group(be, kind="perlin", periodic_x=boundary in ("periodic_EW", "periodic_EW_NS"),
+                                periodic_y=boundary in ("periodic_NS", "periodic_EW_NS"))
 
-    def noise_params(be, pool, *, nx, ny, amplitude, frequency, octaves, persistence, seed):
+    def noise_params(be, pool, *, nx, ny, amplitude, frequency, octaves, persistence, seed, boundary):
         _cupy_only(be)
+        del boundary
         return make_noise_parameters(
             be, pool, kind="perlin", amplitude=amplitude, frequency=frequency,
             octaves=octaves, persistence=persistence, seed=seed,
@@ -55,7 +63,7 @@ def build_perlin_noise_program() -> type:
             "NY": be.ParameterCls("NOISE_NY", dtype="i32", mode="const", value=ny, pool=pool),
         }
 
-    selected = ("amplitude", "frequency", "octaves", "persistence", "seed")
+    selected = ("amplitude", "frequency", "octaves", "persistence", "seed", "boundary")
     b.bundle("perlin", noise_structure, noise_params, dims=("nx", "ny"), config=selected)
 
     def generate_factory(be, bundles, config):

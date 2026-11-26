@@ -162,19 +162,59 @@ class Linear(Mean):
                          centre - gx * q + gy * q, centre + gx * q + gy * q])
 
 
+def _nanmean_pyramid(arr, tree):
+    padded = pad_to_levels(arr, tree._dom, cp.nan)
+    valid = ~cp.isnan(padded)
+    totals = pyramid(cp.where(valid, padded, 0).astype(cp.float64), "sum", tree.levels)
+    counts = pyramid(valid.astype(cp.float64), "sum", tree.levels)
+    return [cp.where(n > 0, s / cp.maximum(n, 1), cp.nan).astype(arr.dtype) for s, n in zip(totals, counts)]
+
+
+def _percentile_blocks(padded, side, q):
+    """The ``q`` percentile of the cells that are not NaN in each ``side`` block, NaN with none."""
+    height, width = padded.shape[0] // side, padded.shape[1] // side
+    out = cp.empty((height, width), dtype=padded.dtype)
+    # A batch of block rows at a time: the sort needs a copy of what it sorts.
+    batch = max(1, (1 << 26) // (width * side * side))
+    for first in range(0, height, batch):
+        rows = min(batch, height - first)
+        cells = padded[first * side : (first + rows) * side].reshape(rows, side, width, side)
+        cells = cells.transpose(0, 2, 1, 3).reshape(rows * width, side * side)
+        count = (~cp.isnan(cells)).sum(1)
+        cells = cp.sort(cp.where(cp.isnan(cells), cp.inf, cells), axis=1)
+        place = 0.01 * q * cp.maximum(count - 1, 0).astype(cp.float64)
+        low = cp.floor(place).astype(cp.int64)
+        high = cp.minimum(low + 1, cp.maximum(count - 1, 0))
+        ids = cp.arange(rows * width)
+        share = (place - low).astype(cells.dtype)
+        value = cells[ids, low] + share * (cells[ids, high] - cells[ids, low])
+        out[first : first + rows] = cp.where(count > 0, value, cp.nan).reshape(rows, width)
+    return out
+
+
+def _percentile_pyramid(arr, tree, q):
+    padded = pad_to_levels(arr, tree._dom, cp.nan)
+    return [padded] + [_percentile_blocks(padded, 1 << level, q) for level in range(1, tree.levels + 1)]
+
+
 class FromRaster(Transfer):
     """Aggregate a finest-resolution raster over each new leaf.
 
-    ``op`` is ``mean``, ``min``, ``max`` or ``sum``. A bed elevation keeps the
-    detail of its source DEM this way, whatever the update history.
+    ``op`` is ``mean``, ``min``, ``max``, ``sum``, ``nanmean`` or ``percentile``
+    (the ``q`` percentile of the cells that are not NaN, from all the finest cells
+    of the leaf). A bed elevation keeps the detail of its source DEM this way,
+    whatever the update history. ``nanmean`` averages the cells that are not NaN,
+    and gives NaN over a leaf with none, as ``percentile`` does.
     """
 
     regrid_ok = True
 
-    def __init__(self, raster, op="mean"):
-        if op not in ("mean", "min", "max", "sum"):
+    def __init__(self, raster, op="mean", q=None):
+        if op not in ("mean", "min", "max", "sum", "nanmean", "percentile"):
             raise ValueError(f"FromRaster: unknown op {op!r}")
-        self.raster, self.op = raster, op
+        if op == "percentile" and (q is None or not 0.0 <= q <= 100.0):
+            raise ValueError(f"FromRaster: percentile needs q in [0, 100], got {q!r}")
+        self.raster, self.op, self.q = raster, op, q
         self._pyramid = None
 
     def levels_of(self, tree):
@@ -182,7 +222,12 @@ class FromRaster(Transfer):
             arr = cp.asarray(self.raster)
             if arr.shape != (tree.ny, tree.nx):
                 raise ValueError(f"FromRaster: shape {arr.shape} differs from ({tree.ny}, {tree.nx})")
-            self._pyramid = pyramid(pad_to_levels(arr, tree._dom, 0), self.op, tree.levels)
+            if self.op == "nanmean":
+                self._pyramid = _nanmean_pyramid(arr, tree)
+            elif self.op == "percentile":
+                self._pyramid = _percentile_pyramid(arr, tree, self.q)
+            else:
+                self._pyramid = pyramid(pad_to_levels(arr, tree._dom, 0), self.op, tree.levels)
         return self._pyramid
 
     def sample(self, tree, level, x, y, dtype):
@@ -209,6 +254,13 @@ class FromRaster(Transfer):
         arr[step.n1 :] = 0
 
 
+def bed_raster(dem, has_nodata, percentile=None):
+    """The rule of a leaf's bed: the mean of its cells, or their ``percentile``."""
+    if percentile is not None:
+        return FromRaster(dem, "percentile", q=float(percentile))
+    return FromRaster(dem, "nanmean" if has_nodata else "mean")
+
+
 def water_fill(volume_per_child, beds):
     """Return the depths of the flat water surface over ``(4, m)`` child beds.
 
@@ -229,8 +281,10 @@ class Depth(Transfer):
 
     Children share the parent's volume over their own bed; a lake at rest stays
     at rest when the bed obeys ``mean(children) == parent``, as ``FromRaster``
-    with ``mean`` does. A parent takes the mean depth, which conserves volume.
-    ``bed`` must also be listed in the same update.
+    with ``mean`` does; a bed below that mean, as a low percentile gives, raises
+    the surface at a split and lowers it at a merge. A parent takes the mean depth, which conserves volume.
+    A child with a NaN bed (no-data) takes no water. ``bed`` must also be listed
+    in the same update.
     """
 
     order = 1
@@ -251,6 +305,7 @@ class Depth(Transfer):
         children = cp.zeros((4, step.n_split), dtype=cp.float64)
         if step.n_split:
             beds = self._bed[step.child_ids].reshape(4, -1).astype(cp.float64)
+            beds = cp.where(cp.isnan(beds), cp.inf, beds)
             children = water_fill(cp.maximum(old[step.split_ids], 0).astype(cp.float64), beds)
         parents = _siblings(old, step).mean(0)
         write_leaves(arr, step, children, parents)

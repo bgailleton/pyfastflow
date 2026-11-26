@@ -73,6 +73,71 @@ def cupy_only(be: Backend) -> None:
         raise ValueError(f"FuswProgram is cupy-only, got {be.name!r}")
 
 
+def real_type(config) -> str:
+    """CUDA type of the ``precision`` config."""
+    return PRECISIONS[config["precision"]]
+
+
+def periodic(config):
+    """(east-west, north-south) periodic axes of the ``boundary`` config."""
+    b = config["boundary"]
+    return b in ("periodic_EW", "periodic_EW_NS"), b in ("periodic_NS", "periodic_EW_NS")
+
+
+def geometry(config):
+    """(nx, ny, nx ny, periodic east-west, periodic north-south)."""
+    nx, ny = int(config["nx"]), int(config["ny"])
+    return (nx, ny, nx * ny) + periodic(config)
+
+
+def mean_flux(config):
+    """Order 2 with the stage-averaged face mass flux kept in ``fx1m`` /
+    ``fy1m`` (``mass_flux_mean``, or ``edges``)."""
+    return int(config["order"]) == 2 and (bool(config.get("mass_flux_mean", False))
+                                          or config.get("edges") is not None)
+
+
+def stored_face_bed(config):
+    """The flux kernel stores the face bed z_f (``zx`` / ``zy``) for the
+    stage kernel: order 2, and order 1 with ``face_bed`` central (whose z_f
+    depends on the depths, which the in-place order-1 stage overwrites)."""
+    return int(config["order"]) == 2 or config.get("face_bed", "max") == "central"
+
+
+def relative(config):
+    """Order 2 with ``bed_frame`` relative (``_kernels.py``)."""
+    return int(config["order"]) == 2 and config.get("bed_frame", "relative") == "relative"
+
+
+def tile_geometry(config):
+    """(T, ty, tx) of the tile lists with ``tiles``: T x T cells per tile,
+    ty x tx tiles (the last row / column of tiles may hang over the grid);
+    None without."""
+    if not config.get("tiles", False):
+        return None
+    t = int(config["tile_size"])
+    return t, -(-int(config["ny"]) // t), -(-int(config["nx"]) // t)
+
+
+def compose(kb, bundles, helpers, names):
+    """Freeze kernel builder ``kb`` with the grid bundle and the helpers
+    ``names`` of ``helpers`` composed."""
+    kb = kb.compose("grid", bundles["grid"])
+    for name in names:
+        kb = kb.compose(name, helpers[name])
+    return kb.freeze()
+
+
+def east_south_faces(config):
+    """Device expressions of the east x face and the south y face of the
+    cell at column x, row y, from its west face ``fxw`` and north face
+    ``fyn`` (across a periodic wrap, face 0 of the row / column)."""
+    nx, ny, _, px, py = geometry(config)
+    east = f"(x == {nx - 1} ? y * {nx + 1} : fxw + 1)" if px else "fxw + 1"
+    south = f"(y == {ny - 1} ? x : fyn + {nx})" if py else f"fyn + {nx}"
+    return east, south
+
+
 def literal(real: str):
     """Return the function writing a number as a ``real`` literal."""
     if real == "float":
@@ -90,5 +155,102 @@ __device__ __forceinline__ double fusw_warp_sum(double v) {{
 __device__ __forceinline__ {real} fusw_warp_max({real} v) {{
     for (int o = 16; o > 0; o >>= 1) v = fmax(v, __shfl_down_sync(0xffffffffu, v, o));
     return v;
+}}
+'''
+
+
+def block_reduce_text() -> str:
+    """Block reductions, on every thread of a block of a multiple of 32
+    threads, ``shared`` holding one entry per warp (guarded, so several
+    texts of one kernel may include it): ``fusw_block_sum`` and
+    ``fusw_block_min`` of doubles, ``fusw_block_maxf`` of floats. The warp
+    results are combined in warp order."""
+    return '''
+#ifndef FUSW_BLOCK_REDUCE
+#define FUSW_BLOCK_REDUCE
+__device__ double fusw_block_sum(double v, double* shared) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) shared[threadIdx.x >> 5] = v;
+    __syncthreads();
+    double r = shared[0];
+    for (int k = 1; k < (int)(blockDim.x >> 5); ++k) r += shared[k];
+    __syncthreads();
+    return r;
+}
+__device__ double fusw_block_min(double v, double* shared) {
+    for (int o = 16; o > 0; o >>= 1) v = fmin(v, __shfl_down_sync(0xffffffffu, v, o));
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) shared[threadIdx.x >> 5] = v;
+    __syncthreads();
+    double r = shared[0];
+    for (int k = 1; k < (int)(blockDim.x >> 5); ++k) r = fmin(r, shared[k]);
+    __syncthreads();
+    return r;
+}
+__device__ float fusw_block_maxf(float v, float* shared) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) shared[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float r = shared[0];
+    for (int k = 1; k < (int)(blockDim.x >> 5); ++k) r = fmaxf(r, shared[k]);
+    __syncthreads();
+    return r;
+}
+#endif
+'''
+
+
+def zoff(config, real: str, i: str, j: str) -> str:
+    """Device expression (``real``): what to add to the bed of cell ``j``,
+    a D4 (or diagonal) neighbour of cell ``i``, to read it in the frame of
+    i: across the north / south wrap of a periodic axis ``rp_drop_ns`` (the
+    bed north of row 0 is that of row ny - 1 plus the drop, the bed south
+    of row ny - 1 that of row 0 minus it), across the west / east wrap
+    ``rp_drop_ew`` likewise (west higher); 0 elsewhere. ``i`` and ``j`` are
+    device expressions of the two flat indices."""
+    nx = int(config["nx"])
+    c = literal(real)
+    ns = float(config.get("rp_drop_ns", 0.0))
+    ew = float(config.get("rp_drop_ew", 0.0))
+    terms = []
+    if ns != 0.0:
+        terms.append(f"(({j}) / {nx} - ({i}) / {nx} > 1 ? {c(ns)} : "
+                     f"({i}) / {nx} - ({j}) / {nx} > 1 ? {c(-ns)} : {c(0)})")
+    if ew != 0.0:
+        terms.append(f"(({j}) % {nx} - ({i}) % {nx} > 1 ? {c(ew)} : "
+                     f"({i}) % {nx} - ({j}) % {nx} > 1 ? {c(-ew)} : {c(0)})")
+    if not terms:
+        return c(0)
+    return "(" + " + ".join(terms) + ")"
+
+
+FACE_BEDS = ("max", "central")
+
+
+def face_bed(kind: str, real: str) -> str:
+    """Device function ``fusw_face_bed(zL, zR, hL, hR)``: the bed z_f of
+    the face between a left and a right state, to which the hydrostatic
+    reconstruction cuts both depths, h* = max(h - (z_f - z), 0):
+
+      - ``max``: max(zL, zR) (Audusse et al. 2004);
+      - ``central``: max((zL + zR) / 2, max(zL, zR) - h_H / 2), h_H the
+        depth of the side of higher bed: the mean bed where the step is
+        below that depth (the bed term of a cell is then centred,
+        g h (z_E - z_W) / 2), tending to ``max`` on steps deeper than the
+        flow (h* at most 1.5 h).
+    """
+    c = literal(real)
+    if kind not in FACE_BEDS:
+        raise ValueError(f"face_bed must be one of {FACE_BEDS}, got {kind!r}")
+    if kind == "max":
+        body = "(void)hL; (void)hR; return fmax(zL, zR);"
+    else:
+        body = (f"{real} hh = zR > zL ? hR : hL;\n"
+                f"    return fmax({c(0.5)} * (zL + zR), fmax(zL, zR) - {c(0.5)} * fmax(hh, {c(0)}));")
+    return f'''
+__device__ __forceinline__ {real} fusw_face_bed({real} zL, {real} zR, {real} hL, {real} hR) {{
+    {body}
 }}
 '''

@@ -2,6 +2,7 @@
 
 from pyfastflow.core import KernelBuilder
 from pyfastflow.core.context.program import Dim, ProgramBuilder
+from pyfastflow.core.context.slot import ProgramError
 from pyfastflow.flow import (
     depression_binding_plan,
     make_accumulation,
@@ -44,6 +45,17 @@ def build_golem_nosed_program() -> type:
     elevations; subsequently every operator respects those fixed values.
     ``run_n_step`` performs uplift, SFD routing/accumulation, implicit
     stream-power incision, and implicit linear hillslope diffusion.
+
+    To run on a quadtree or Voronoi grid, pass it with its dimensions; every
+    array then has ``tree.capacity`` entries on one row, and the tree stays open
+    after ``close``::
+
+        golem = GolemNoSedProgram(be, tree=tree, topology=tree.topology, **tree.dims, ...)
+        golem.source.from_numpy(cell_area)  # shape (1, capacity), m2 per cell, zero on spare entries
+
+    ``dx``, ``boundary``, ``outlet`` and ``nodata`` then belong to the tree and
+    must keep their defaults. Physics parameters must be uniform. After replacing
+    the cells, set ``source`` again and call ``initialize``, as the outlets changed.
     """
     b = ProgramBuilder("GolemNoSedProgram")
     b.dim("ny").dim("nx")
@@ -62,6 +74,7 @@ def build_golem_nosed_program() -> type:
     )
     b.config("diffusion_iterations", default=20)
     b.config("newton_iterations", default=8)
+    b.config("tree", default=None)
 
     shape = (Dim("ny"), Dim("nx"))
     flat = Dim("ny") * Dim("nx")
@@ -87,22 +100,32 @@ def build_golem_nosed_program() -> type:
     b.data("filled", "f32", shape, role="output")
     b.data("epsilon_distance", "f32", shape, role="output")
 
-    def grid_structure(be, *, topology, boundary, outlet, nodata, **_):
+    def grid_structure(be, *, nx, ny, dx, topology, boundary, outlet, nodata, tree):
         _cupy_only(be)
+        if tree is not None:
+            if (nx, ny) != (tree.capacity, 1):
+                raise ProgramError(f"tree: dims must be tree.dims {tree.dims}, got nx={nx}, ny={ny}")
+            if topology != tree.topology:
+                raise ProgramError(f"tree: topology {topology!r} differs from the tree's {tree.topology!r}")
+            if (dx, boundary, outlet, nodata) != (1.0, "normal", "edge", False):
+                raise ProgramError("tree: dx, boundary, outlet and nodata belong to the tree")
+            return tree.group
         return make_grid_group(
             be, topology=topology, boundary=boundary, outlet=outlet,
             nodata=nodata,
         )
 
-    def grid_params(be, pool, *, nx, ny, dx, topology, boundary, outlet, nodata):
+    def grid_params(be, pool, *, nx, ny, dx, topology, boundary, outlet, nodata, tree):
         del boundary
+        if tree is not None:
+            return tree.parameters
         return make_grid_parameters(
             be, pool, nx, ny, dx, topology=topology, outlet=outlet,
             nodata=nodata,
         )
 
     b.bundle("grid", grid_structure, grid_params, dims=("nx", "ny"),
-             config=("dx", "topology", "boundary", "outlet", "nodata"))
+             config=("dx", "topology", "boundary", "outlet", "nodata", "tree"))
 
     # Persistent depression-reconstruction storage mirrors SFDFlowProgram.
     for name in (
@@ -188,6 +211,8 @@ def build_golem_nosed_program() -> type:
 
     def scale_area_factory(be, bundles, config):
         _cupy_only(be)
+        if config["tree"] is not None:
+            return _noop_factory(be, bundles, config)
         n_cells = config["nx"] * config["ny"]
         return KernelBuilder(
             f'''extern "C" __global__ void golem_scale_drainage_area(float* area) {{
@@ -199,8 +224,10 @@ def build_golem_nosed_program() -> type:
             }}''', domain=n_cells,
         ).compose("grid", bundles["grid"]).freeze()
 
-    b.add("scale_drainage_area", scale_area_factory,
-          bind={"grid": "grid", "area": "drainage_area"})
+    def scale_area_plan(frozen, _be):
+        return _grid_leaf_plan(frozen, {"area": "drainage_area"})
+
+    b.add("scale_drainage_area", scale_area_factory, bind=scale_area_plan)
 
     def uplift_factory(be, bundles, config):
         _cupy_only(be)

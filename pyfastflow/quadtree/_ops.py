@@ -19,6 +19,7 @@ Author: B.G (11/2026)
 from dataclasses import dataclass
 
 import cupy as cp
+import numpy as np
 
 OUT_BIT = 1
 NODATA_BIT = 2
@@ -306,3 +307,183 @@ def blocked_groups(dom, level, x, y, keys, split, start):
         final = level[q] - split[q].astype(level.dtype)
         blocked[kept[final < lv[kept]]] = True
     return blocked
+
+
+def footprint(dem, nodata_mask=None):
+    """Return ``(dem, mask)`` with NaN on every no-data cell.
+
+    No-data cells are the NaN of ``dem`` and the non-zero of ``nodata_mask``.
+    ``mask`` is ``None`` when there are none, so a full raster costs nothing.
+    """
+    dem = np.array(dem)
+    mask = np.isnan(dem)
+    if nodata_mask is not None:
+        given = np.asarray(nodata_mask) != 0
+        if given.shape != dem.shape:
+            raise ValueError(f"footprint: mask shape {given.shape} differs from {dem.shape}")
+        mask |= given
+    if not mask.any():
+        return dem, None
+    if mask.all():
+        raise ValueError("footprint: every cell is no-data")
+    dem[mask] = np.nan
+    return dem, mask
+
+
+def footprint_outlets(nodata_mask):
+    """Return the valid cells on a raster edge or sharing a face with a no-data cell."""
+    valid = np.asarray(nodata_mask) == 0
+    inner = np.zeros_like(valid)
+    inner[1:-1, 1:-1] = (valid[:-2, 1:-1] & valid[2:, 1:-1] & valid[1:-1, :-2] & valid[1:-1, 2:])
+    return valid & ~inner
+
+
+CONDITIONS = ("h", "q", "speed", "u", "v")
+
+
+def hold_flags(tree, flags, hold):
+    """Make the leaves over a ``hold`` raster rule split down to level 0 and never merge."""
+    held = hold.sample(tree, tree.level, tree.x, tree.y, cp.float32) > 0
+    flags[held & (flags < 0)] = 0
+    flags[held & (tree.level > 0) & tree.active] = 1
+    return flags
+
+
+def split_priority(tree, quantity, criterion, threshold, hold=None):
+    """Return per leaf how far it is over its split conditions; leaves over ``hold`` come first."""
+    names = condition_names(criterion)
+    above = _per_condition(threshold, len(names))
+    out = cp.zeros(tree.n, cp.float32)
+    for name, high in zip(names, above):
+        out = cp.maximum(out, quantity(name)[: tree.n].astype(cp.float32) / max(float(high), 1.0e-30))
+    if hold is not None:
+        out[hold.sample(tree, tree.level, tree.x, tree.y, cp.float32) > 0] = cp.inf
+    return out
+
+
+def distance_level_map(mask, radius, levels, *, boundary="normal"):
+    """Return a device level map growing with the distance to a mask of cells.
+
+    Cells within ``radius`` finest cells of the mask take level 0; each doubling
+    of the distance adds one level, up to ``levels``. Periodic axes of
+    ``boundary`` measure the distance around the domain. No masked cell: ``levels``.
+    """
+    from cupyx.scipy.ndimage import distance_transform_edt
+
+    mask = cp.asarray(mask).astype(bool)
+    if not bool(mask.any()):
+        return cp.full(mask.shape, int(levels), dtype=cp.int32)
+    ny, nx = mask.shape
+    tile_x = 3 if boundary in ("periodic_EW", "periodic_EW_NS") else 1
+    tile_y = 3 if boundary in ("periodic_NS", "periodic_EW_NS") else 1
+    tiled = cp.tile(mask, (tile_y, tile_x))
+    distance = distance_transform_edt(~tiled)
+    y0, x0 = ny * (tile_y // 2), nx * (tile_x // 2)
+    distance = distance[y0 : y0 + ny, x0 : x0 + nx]
+    level = cp.floor(cp.log2(cp.maximum(distance / float(radius), 1.0)))
+    return cp.clip(level, 0, int(levels)).astype(cp.int32)
+
+
+def linear_raster(values, rows, cols, ex, ey, length, owner, px, py, shape, device=False):
+    """Return per-cell values as a raster, linear in each cell: a device array if ``device``, else host.
+
+    The gradient of a cell is the least-squares fit of its links, given by row
+    and column ``rows``, ``cols``, unit vector ``ex``, ``ey`` and ``length``; a
+    NaN value drops a link. The result stays within the range of the cell and
+    its neighbours. ``owner`` is the cell of each pixel, and ``px``, ``py`` the
+    pixel centre relative to that cell's centre, with ``length`` in the same unit.
+    """
+    n = values.size
+    step = values[cols] - values[rows]
+    known = ~cp.isnan(step)
+    rows, cols, ex, ey, step = rows[known], cols[known], ex[known], ey[known], step[known] / length[known]
+
+    def total(weights):
+        out = cp.zeros(n, dtype=cp.float64)
+        cp.add.at(out, rows, weights)
+        return out
+
+    xx, xy, yy = total(ex * ex), total(ex * ey), total(ey * ey)
+    bx, by = total(ex * step), total(ey * step)
+    det = xx * yy - xy * xy
+    usable = det > 1.0e-3
+    safe = cp.where(usable, det, 1.0)
+    gx = cp.where(usable, (yy * bx - xy * by) / safe, 0.0)
+    gy = cp.where(usable, (xx * by - xy * bx) / safe, 0.0)
+    low, high = cp.nan_to_num(values, nan=cp.inf), cp.nan_to_num(values, nan=-cp.inf)
+    cp.minimum.at(low, rows, values[cols])
+    cp.maximum.at(high, rows, values[cols])
+    raster = values[owner] + gx[owner] * px + gy[owner] * py
+    raster = cp.minimum(cp.maximum(raster, low[owner]), high[owner])
+    raster = raster.reshape(shape)
+    return raster if device else cp.asnumpy(raster)
+
+
+def condition_names(criterion):
+    """Return a criterion, one name or a sequence of them, as a tuple of names."""
+    return (criterion,) if isinstance(criterion, str) else tuple(criterion)
+
+
+def _per_condition(value, count):
+    if value is None or isinstance(value, (int, float)):
+        return (value,) * count
+    return tuple(value)
+
+
+def check_conditions(criterion, threshold, coarsen_below=None):
+    """Reject an unknown quantity, or values that do not match the quantities."""
+    names = condition_names(criterion)
+    unknown = [name for name in names if name not in CONDITIONS]
+    if unknown:
+        raise ValueError(f"criterion must be among {CONDITIONS}, got {unknown}")
+    for value in (threshold, coarsen_below):
+        if len(_per_condition(value, len(names))) != len(names):
+            raise ValueError(f"{len(names)} criteria, but the values are {value!r}")
+
+
+def condition_flags(tree, quantity, criterion, threshold, coarsen_below=None, neighbours=False):
+    """Return per-leaf update flags from one or several refinement quantities.
+
+    A leaf splits at or above its threshold on any quantity, and may merge below
+    ``coarsen_below`` on every quantity: a ``None`` there means it never merges.
+    With ``neighbours``, the leaves sharing a face with a leaf at or above a
+    threshold split too and do not merge, whether that leaf can still split or
+    not. It goes one leaf out per update, so it follows the water only as far as
+    the water itself meets a threshold.
+
+    Parameters
+    ----------
+    tree : DynamicQuadtree
+        The current tree.
+    quantity : callable
+        Per-leaf absolute value of a quantity, from its name.
+    criterion : str or sequence of str
+        The quantities.
+    threshold : float or sequence
+        Split values; one for all, or one per quantity.
+    coarsen_below : float or sequence, optional
+        Merge values, likewise.
+    neighbours : bool, default=False
+        See above.
+    """
+    names = condition_names(criterion)
+    above = _per_condition(threshold, len(names))
+    below = _per_condition(coarsen_below, len(names))
+    split = cp.zeros(tree.n, bool)
+    merge = cp.ones(tree.n, bool) if names and all(v is not None for v in below) else None
+    for name, high, low in zip(names, above, below):
+        value = quantity(name)
+        split |= value >= float(high)
+        if merge is not None:
+            merge &= value < float(low)
+    if neighbours:
+        split &= tree.active
+        near = tree.neighbours_of(split)
+        split |= near
+        if merge is not None:
+            merge &= ~near
+    out = cp.zeros(tree.n, cp.int32)
+    if merge is not None:
+        out[merge] = -1
+    out[split & (tree.level > 0) & tree.active] = 1
+    return out

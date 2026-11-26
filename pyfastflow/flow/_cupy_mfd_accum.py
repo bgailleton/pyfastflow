@@ -2,6 +2,7 @@
 
 import cupy as cp
 
+from ._cupy_mfd_topology import direction_mask
 from ..core import KernelBuilder, RoutineBuilder, new_uid
 
 
@@ -112,6 +113,7 @@ def build_persistent_mfd(
 
     """
     NN = int(n_neighbours)
+    mask_type = direction_mask(NN)[1]
     t = f"pm{new_uid()}"
     persistent_grid, persistent_block = persistent_grid_block(
         blocks_per_sm=blocks_per_sm, threads=threads,
@@ -149,7 +151,7 @@ extern "C" __global__ void {t}_q_init(float* accum) {{
 extern "C" __global__ void {t}_persistent_mfd(
     int* __restrict__ frontier0, int* __restrict__ frontier1,
     int* __restrict__ count, unsigned int* __restrict__ barrier,
-    const unsigned char* __restrict__ dirs, const {weight_type}* __restrict__ mfd_w,
+    const {mask_type}* __restrict__ dirs, const {weight_type}* __restrict__ mfd_w,
     float* __restrict__ accum, int* __restrict__ indegree)
 {{
     __shared__ int s_buf[{fr_stage}];
@@ -256,6 +258,7 @@ def build_persistent_subset_mfd(
     dependencies and downstream propagation contain active nodes only.
     """
     NN = int(n_neighbours)
+    mask_type = direction_mask(NN)[1]
     t = f"ps{new_uid()}"
     persistent_grid, persistent_block = persistent_grid_block(
         blocks_per_sm=blocks_per_sm, threads=threads,
@@ -306,7 +309,7 @@ def build_persistent_subset_mfd(
     prepare = KernelBuilder(
         f'''extern "C" __global__ void {t}_prepare(
                 const int* active_ids, const unsigned char* active,
-                const unsigned char* dirs, const {weight_type}* mfd_w,
+                const {mask_type}* dirs, const {weight_type}* mfd_w,
                 const float* boundary, float* accum, int* remaining,
                 int* frontier, int* count) {{
             int p = blockIdx.x * blockDim.x + threadIdx.x;
@@ -339,7 +342,7 @@ def build_persistent_subset_mfd(
         f'''extern "C" __global__ void {t}_accum(
                 int* frontier0, int* frontier1, int* count,
                 unsigned int* barrier, const unsigned char* active,
-                const unsigned char* dirs, const {weight_type}* mfd_w,
+                const {mask_type}* dirs, const {weight_type}* mfd_w,
                 float* accumulation, int* remaining) {{
             __shared__ int s_size;
             int* frontiers[2] = {{frontier0, frontier1}};

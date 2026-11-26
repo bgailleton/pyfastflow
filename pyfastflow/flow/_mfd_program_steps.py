@@ -8,6 +8,23 @@ from pyfastflow.flow import (
 from pyfastflow.flow._program_cupy import BLOCK, _cupy_only, _grid_leaf_plan
 
 
+def _topology(config):
+    tree = config.get("tree")
+    return "D8" if tree is None else tree.topology
+
+
+def _slots(config):
+    tree = config.get("tree")
+    return 8 if tree is None else tree.n_neighbours
+
+
+def _grid_options(config):
+    """Topology options: a raster corrects its diagonals, a tree weighs by face length."""
+    raster = config.get("tree") is None
+    return {"topology": _topology(config), "diagonal_partition_correction": raster,
+            "n_neighbours": _slots(config), "width_weighted": not raster}
+
+
 def _cordonnier_factory(reroute):
     def factory(be, bundles, config):
         _cupy_only(be)
@@ -23,18 +40,17 @@ def _cordonnier_factory(reroute):
 
     return factory
 
-def _route_factory(be, bundles, _config):
+def _route_factory(be, bundles, config):
     _cupy_only(be)
     return make_receivers(
-        be, bundles["grid"], topology="D8", mode="steepest"
+        be, bundles["grid"], topology=_topology(config), mode="steepest"
     )["receivers"]
 
 def _snapshot_factory(be, bundles, config):
     _cupy_only(be)
     return make_mfd_topology(
         be, bundles["grid"], method="cordonnier_rank",
-        n_flat=config["nx"] * config["ny"], topology="D8",
-        diagonal_partition_correction=True,
+        n_flat=config["nx"] * config["ny"], **_grid_options(config),
         quantized_weight=config["quantized_weight"],
     )["snapshot_receivers"]
 
@@ -42,8 +58,7 @@ def _rank_factory(be, bundles, config):
     _cupy_only(be)
     return make_mfd_topology(
         be, bundles["grid"], method="cordonnier_rank",
-        n_flat=config["nx"] * config["ny"], topology="D8",
-        diagonal_partition_correction=True,
+        n_flat=config["nx"] * config["ny"], **_grid_options(config),
         quantized_weight=config["quantized_weight"],
     )["receiver_rank"]
 
@@ -51,8 +66,7 @@ def _cordonnier_fill_factory(be, bundles, config):
     _cupy_only(be)
     return make_mfd_topology(
         be, bundles["grid"], method="cordonnier_fill",
-        n_flat=config["nx"] * config["ny"], topology="D8",
-        diagonal_partition_correction=True,
+        n_flat=config["nx"] * config["ny"], **_grid_options(config),
         quantized_weight=config["quantized_weight"],
     )["receiver_fill"]
 
@@ -91,8 +105,7 @@ def _raw_topology_factory(be, bundles, config):
         domain=n,
     ).freeze()
     topology = make_mfd_topology(
-        be, bundles["grid"], method="surface", n_flat=n, topology="D8",
-        diagonal_partition_correction=True,
+        be, bundles["grid"], method="surface", n_flat=n, **_grid_options(config),
         quantized_weight=config["quantized_weight"],
     )
     sb = SequenceBuilder()
@@ -108,8 +121,7 @@ def _surface_topology_factory(be, bundles, config):
     _cupy_only(be)
     n = config["nx"] * config["ny"]
     topology = make_mfd_topology(
-        be, bundles["grid"], method="surface", n_flat=n, topology="D8",
-        diagonal_partition_correction=True,
+        be, bundles["grid"], method="surface", n_flat=n, **_grid_options(config),
         quantized_weight=config["quantized_weight"],
     )
     sb = SequenceBuilder()
@@ -121,8 +133,7 @@ def _rank_topology_factory(be, bundles, config):
     _cupy_only(be)
     n = config["nx"] * config["ny"]
     topology = make_mfd_topology(
-        be, bundles["grid"], method="cordonnier_rank", n_flat=n,
-        topology="D8", diagonal_partition_correction=True,
+        be, bundles["grid"], method="cordonnier_rank", n_flat=n, **_grid_options(config),
         quantized_weight=config["quantized_weight"],
     )
     sb = SequenceBuilder()
@@ -134,8 +145,7 @@ def _fill_topology_factory(be, bundles, config):
     _cupy_only(be)
     n = config["nx"] * config["ny"]
     topology = make_mfd_topology(
-        be, bundles["grid"], method="cordonnier_fill", n_flat=n,
-        topology="D8", diagonal_partition_correction=True,
+        be, bundles["grid"], method="cordonnier_fill", n_flat=n, **_grid_options(config),
         quantized_weight=config["quantized_weight"],
     )
     sb = SequenceBuilder()
@@ -169,7 +179,7 @@ def _accumulation_factory(be, bundles, config):
     n = config["nx"] * config["ny"]
     parts = make_accumulation(
         be, bundles["grid"], method="persistent_mfd", n_flat=n,
-        n_neighbours=8,
+        n_neighbours=_slots(config),
         quantized_weight=config["quantized_weight"],
     )
 

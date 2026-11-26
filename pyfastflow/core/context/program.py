@@ -17,6 +17,7 @@ _NP_DTYPES = {
     "u8": np.uint8, "u32": np.uint32,
 }
 _REQUIRED = object()
+REQUIRED = _REQUIRED  # A structure option, or config, with no default.
 # Routine launches per captured graph in run() (CompiledRoutine.run; 0: no
 # graphs). Applies on backends with graphs (cupy).
 GRAPH_UNROLL = 64
@@ -95,7 +96,7 @@ class _ParamSpec:
 
 @dataclass(frozen=True)
 class _DataSpec:
-    name: str; dtype: str; shape: tuple; lifetime: str; role: Any; flat: bool; shape_source: bool; when: Any = None
+    name: str; dtype: str; shape: tuple; lifetime: str; role: Any; flat: bool; shape_source: bool; when: Any = None; reset: Any = None
 
 @dataclass(frozen=True)
 class _BundleSpec:
@@ -118,8 +119,13 @@ class _PipelineSpec:
     name: str; steps: tuple
 
 @dataclass(frozen=True)
+class _StructureSpec:
+    name: str; build: Callable; options: dict; dims: Any
+
+@dataclass(frozen=True)
 class _Recipe:
     name: str; dims: tuple; params: dict; data: dict; bundles: dict; sequences: dict; config: dict; dispatch: dict; pipelines: dict
+    structures: dict; transfers: dict
 
 
 class ProgramBuilder:
@@ -127,6 +133,7 @@ class ProgramBuilder:
     def __init__(self, name):
         self._name = name; self._dims = []; self._params = {}; self._data = {}
         self._bundles = {}; self._sequences = {}; self._config = {}; self._dispatch = {}; self._pipelines = {}
+        self._structures = {}; self._transfers = {}
 
     def dim(self, name):
         if name in self._dims: raise ProgramBuilderError(f"dim {name!r} already declared")
@@ -149,16 +156,40 @@ class ProgramBuilder:
         if shape_source and when is not None: raise ProgramBuilderError(f"{name!r}: a shape source cannot be conditional")
         self._params[name] = _ParamSpec(name, mode, dtype, value, tuple(shape), shape_source, when); return self
 
-    def data(self, name, dtype, shape, *, lifetime="persistent", role=None, flat=True, shape_source=False, when=None):
-        """Declare data; ``when`` as for :meth:`param`."""
+    def data(self, name, dtype, shape, *, lifetime="persistent", role=None, flat=True, shape_source=False, when=None, reset=None):
+        """Declare data; ``when`` as for :meth:`param`; ``reset``: the value
+        every entry takes at ``reset_data()`` (None: left as is)."""
         if not callable(dtype) and dtype not in _NP_DTYPES: raise ProgramBuilderError(f"{name!r}: unsupported dtype {dtype!r}")
         if lifetime not in ("persistent", "temp"): raise ProgramBuilderError(f"{name!r}: lifetime must be persistent or temp")
         if shape_source and lifetime == "temp": raise ProgramBuilderError(f"{name!r}: temp data cannot be a shape source")
         if shape_source and callable(shape):
             raise ProgramBuilderError(f"{name!r}: shape-source data cannot have a callable shape")
         if shape_source and when is not None: raise ProgramBuilderError(f"{name!r}: a shape source cannot be conditional")
+        if reset is not None and lifetime == "temp": raise ProgramBuilderError(f"{name!r}: temp data has no reset value")
         normalized_shape = shape if callable(shape) else tuple(shape)
-        self._data[name] = _DataSpec(name, dtype, normalized_shape, lifetime, role, flat, shape_source, when); return self
+        self._data[name] = _DataSpec(name, dtype, normalized_shape, lifetime, role, flat, shape_source, when, reset); return self
+
+    def structure(self, name, build, *, options=None, dims=None):
+        """Declare a structure the Program builds and owns (a tree, a mesh).
+
+        ``Program(be, ...)`` takes the ``options`` (name -> default,
+        ``REQUIRED`` for none) out of its keyword arguments and calls
+        ``build(be, pool, **options)`` with its pool, before resolving the
+        config; the object is the config value ``name`` (bundles select it
+        as a config) and the attribute ``name``; ``dims(obj)`` (None: no
+        dims) gives a mapping of dims and configs it sets. ``close()``
+        closes it after the data."""
+        if name in self._config or name in self._structures: raise ProgramBuilderError(f"structure {name!r} already declared")
+        self._structures[name] = _StructureSpec(name, build, dict(options or {}), dims)
+        self._config[name] = _ConfigSpec(name, None, _REQUIRED); return self
+
+    def transfer(self, structure, rules):
+        """Append ``(data name, rule)`` pairs to what a change of
+        ``structure`` moves, in that order; ``rule`` is passed to the
+        structure as is, or, callable, called with the program first (to
+        reach other arrays; None leaves the data out). See
+        :meth:`Program.transfer_fields`."""
+        self._transfers.setdefault(structure, []).extend((str(n), r) for n, r in rules); return self
 
     def bundle(self, name, structure, params, *, dims=(), config=()):
         self._bundles[name] = _BundleSpec(name, structure, params, tuple(dims), tuple(config)); return self
@@ -179,7 +210,10 @@ class ProgramBuilder:
         """Expose an ordered composition of sequences/dispatches as one call."""
         self._pipelines[name] = _PipelineSpec(name, tuple(steps)); return self
 
-    def freeze(self):
+    def freeze(self, bases=()):
+        """The Program class of the recipe; ``bases``: classes it derives
+        from ahead of the Program base (host methods of a feature program;
+        their ``__init__`` reaches the Program one through ``super()``)."""
         dims = tuple(self._dims); dimset = set(dims); seen = {}
         for kind, names in (("dim", dims), ("param", self._params), ("data", self._data), ("bundle", self._bundles), ("sequence", self._sequences), ("dispatch", self._dispatch), ("pipeline", self._pipelines)):
             for name in names:
@@ -201,13 +235,24 @@ class ProgramBuilder:
             if set(spec.dims) - dimset or set(spec.config) - set(self._config): raise ProgramBuilderError(f"bundle {spec.name!r}: unknown dim/config selection")
         for spec in self._dispatch.values():
             if spec.on not in self._config or set(spec.cases.values()) - set(self._sequences): raise ProgramBuilderError(f"dispatch {spec.name!r}: invalid selector or case")
+        options = {}
+        for spec in self._structures.values():
+            if not spec.name.isidentifier(): raise ProgramBuilderError(f"structure name {spec.name!r} is not an identifier")
+            for o in spec.options:
+                if o in seen or o in self._config or o in options: raise ProgramBuilderError(f"structure {spec.name!r}: option {o!r} is declared elsewhere")
+                options[o] = spec.name
+        for name, pairs in self._transfers.items():
+            if name not in self._structures: raise ProgramBuilderError(f"transfer: unknown structure {name!r}")
+            unknown = {n for n, _ in pairs} - set(self._data)
+            if unknown: raise ProgramBuilderError(f"transfer {name!r}: unknown data {sorted(unknown)}")
         callable_names = set(self._sequences) | set(self._dispatch)
         for spec in self._pipelines.values():
             if not spec.steps: raise ProgramBuilderError(f"pipeline {spec.name!r}: steps are empty")
             unknown = set(spec.steps) - callable_names
             if unknown: raise ProgramBuilderError(f"pipeline {spec.name!r}: unknown steps {sorted(unknown)}")
-        recipe = _Recipe(self._name, dims, dict(self._params), dict(self._data), dict(self._bundles), dict(self._sequences), dict(self._config), dict(self._dispatch), dict(self._pipelines))
-        return type(self._name, (_Program,), {"_recipe": recipe})
+        recipe = _Recipe(self._name, dims, dict(self._params), dict(self._data), dict(self._bundles), dict(self._sequences), dict(self._config), dict(self._dispatch), dict(self._pipelines),
+                         dict(self._structures), {k: tuple(v) for k, v in self._transfers.items()})
+        return type(self._name, tuple(bases) + (_Program,), {"_recipe": recipe})
 
 
 class _Accessor:
@@ -231,7 +276,9 @@ class _Accessor:
         if self._kind != "data": raise ProgramError(f"{self._name!r} is not persistent data")
         self._prog._adopt(self._name, array)
     @property
-    def array(self): return self._prog._handle(self._name).array
+    def array(self):
+        if self._kind == "field": return self._prog._field_handle(self._name).array
+        return self._prog._handle(self._name).array
     @property
     def shape(self): return self._prog._host_shape(self._name)
     @property
@@ -282,8 +329,37 @@ class _Program:
     def __init__(self, be, pool=None, *, graph_unroll=GRAPH_UNROLL, **options):
         self._be = require_backend(be); self._closed = False; self._owns_pool = pool is None
         self._graph_unroll = int(graph_unroll)
+        self._extents = {}
         if pool is not None and not isinstance(pool, self._be.PoolCls): raise ProgramError(f"pool does not match {self._be.name!r}")
         self._pool = self._be.pool() if pool is None else pool
+        self._structures = {}
+        try:
+            self._setup(self._build_structures(options))
+        except BaseException:
+            self._close_structures(); raise
+
+    def _build_structures(self, options):
+        for name, spec in self._recipe.structures.items():
+            if name in options: raise ProgramError(f"structure {name!r} is built by the program, not passed")
+            values = {}
+            for o, default in spec.options.items():
+                value = options.pop(o, default)
+                if value is _REQUIRED: raise ProgramError(f"structure {name!r}: option {o!r} is required")
+                values[o] = value
+            obj = spec.build(self._be, self._pool, **values)
+            self._structures[name] = obj; options[name] = obj
+            for k, v in (dict(spec.dims(obj)) if spec.dims is not None else {}).items():
+                if k in options: raise ProgramError(f"{k!r} is set by structure {name!r}")
+                options[k] = v
+        return options
+
+    def _close_structures(self):
+        for obj in reversed(tuple(self._structures.values())):
+            try: obj.close()
+            except Exception: pass
+        self._structures.clear()
+
+    def _setup(self, options):
         param_inputs = {n: options.pop(n) for n in tuple(options) if n in self._recipe.params}
         fixed = {n for n in param_inputs if self._recipe.params[n].mode != "auto"}
         if fixed: raise ProgramError(f"constructor parameters must be declared auto, got {sorted(fixed)}")
@@ -320,9 +396,13 @@ class _Program:
             out[name] = value
         return out
     def _install(self):
-        for n in self._pspecs: object.__setattr__(self, n, _Accessor(self, n, self._param_modes[n]))
+        # A name the class defines (a host-base property or method) keeps it;
+        # accessor(name) reaches the parameter or data then.
+        cls = type(self)
+        for n in self._pspecs:
+            if not hasattr(cls, n): object.__setattr__(self, n, _Accessor(self, n, self._param_modes[n]))
         for n, s in self._dspecs.items():
-            if s.lifetime == "persistent" and s.role != "internal": object.__setattr__(self, n, _Accessor(self, n, "data"))
+            if s.lifetime == "persistent" and s.role != "internal" and not hasattr(cls, n): object.__setattr__(self, n, _Accessor(self, n, "data"))
         for n in self._recipe.sequences:
             def _runner(n=1, _name=n):
                 return self._run_sequence(_name, n)
@@ -341,6 +421,22 @@ class _Program:
         if name in self._recipe.params or name in self._recipe.data:
             raise AttributeError(f"{name!r} is inactive in this configuration")
         raise AttributeError(name)
+    def accessor(self, name):
+        """The accessor of parameter or public persistent data ``name``,
+        also when a host-base member of that name hides it."""
+        if name in self._pspecs: return _Accessor(self, name, self._param_modes[name])
+        s = self._dspecs.get(name)
+        if s is not None and s.lifetime == "persistent" and s.role != "internal": return _Accessor(self, name, "data")
+        raise ProgramError(f"no active parameter or public data {name!r}")
+    def transfer_fields(self, structure):
+        """``(flat array, rule)`` pairs of ``ProgramBuilder.transfer`` for
+        ``structure``, active data only, in declared order, the callable
+        rules called with the program (None: left out)."""
+        if structure not in self._recipe.structures: raise ProgramError(f"no structure {structure!r}")
+        flat = lambda a: a.reshape(-1) if hasattr(a, "reshape") else a
+        pairs = [(n, r(self) if callable(r) else r) for n, r in self._recipe.transfers.get(structure, ())
+                 if n in self._dspecs]
+        return [(flat(self._handle(n).array), r) for n, r in pairs if r is not None]
     def get(self, name):
         if hasattr(self, name): return getattr(self, name)
         raise ProgramError(f"no public program member {name!r}")
@@ -425,6 +521,10 @@ class _Program:
         self._check_open()
         if name not in self._data: raise ProgramError(f"{name!r} is not persistent data")
         return self._data[name]
+    def _field_handle(self, name):
+        self._check_open()
+        if not self._allocated: raise ProgramError(f"{name!r}: shapes are unresolved")
+        return self._params[name].handle()
     def _set_scalar(self, name, value):
         self._check_open()
         if not self._allocated: self._pending_scalars[name] = value
@@ -530,6 +630,9 @@ class _Program:
             state.after = bound.inspect()
             state.compiled = bound.compile() if isinstance(node, FrozenHostBlock) else bound.compile(self._be)
             state.bound = bound
+            for extent, count in self._extents.items():
+                if extent in getattr(state.compiled, "extent_names", ()):
+                    state.compiled.set_extent(extent, count)
         except Exception:
             bound.close()
             for h in state.placeholders: self._pool.release_data(h)
@@ -548,6 +651,44 @@ class _Program:
                 for addr in addrs: state.compiled.swap(addr, placeholder)
             for h in acquired: self._pool.release_data(h)
         return state.compiled
+    def set_extent(self, name, count):
+        """Set run-time extent ``name`` (``core.context.extent``) to
+        ``count`` entries in every compiled sequence launching over it, and
+        in the sequences compiled later."""
+        self._check_open()
+        for state in self._states.values():
+            if state.compiled is not None and name in getattr(state.compiled, "extent_names", ()):
+                state.compiled.set_extent(name, count)
+        self._extents[name] = int(count)
+    def reset_data(self):
+        """Fill every live persistent data with its declared ``reset`` value
+        (``ProgramBuilder.data``); data without one keep their content."""
+        self._check_open()
+        if not self._allocated: raise ProgramError("shapes are unresolved")
+        for name, spec in self._dspecs.items():
+            if spec.lifetime == "persistent" and spec.reset is not None:
+                self._data[name].array.fill(spec.reset)
+    def read_sequence(self, name, outputs, inputs=None):
+        """Run sequence ``name`` once with fresh temporary data (those named
+        in ``inputs``, a name -> array mapping, filled first) and return the
+        temporaries named in ``outputs`` as numpy arrays of their host shape,
+        read before they go back to the pool."""
+        self._ensure_compiled(name); state = self._states[name]; acquired = {}
+        try:
+            for temp, addrs in state.temp_plan:
+                h = self._pool.get_data(self._be.dtypes[self._dtype(temp)], self._device_shape(self._dspecs[temp])); acquired[temp] = h
+                for addr in addrs: state.compiled.swap(addr, h)
+            for temp, array in (inputs or {}).items():
+                if temp not in acquired: raise ProgramError(f"{temp!r} is not a temporary of sequence {name!r}")
+                acquired[temp].from_numpy(np.ascontiguousarray(array).reshape(-1))
+            missing = [k for k in outputs if k not in acquired]
+            if missing: raise ProgramError(f"{missing} are not temporaries of sequence {name!r}")
+            state.compiled()
+            return tuple(acquired[k].to_numpy().reshape(self._host_shape(k)) for k in outputs)
+        finally:
+            for (_temp, addrs), placeholder in zip(state.temp_plan, state.placeholders):
+                for addr in addrs: state.compiled.swap(addr, placeholder)
+            for h in acquired.values(): self._pool.release_data(h)
     def run(self, name, n=1):
         if name in self._recipe.sequences: return self._run_sequence(name, n)
         if name in self._recipe.dispatch:
@@ -622,6 +763,7 @@ class _Program:
                 try: h.destroy()
                 except Exception: pass
         self._params.clear(); self._data.clear()
+        self._close_structures()
         if self._owns_pool:
             try: self._pool.clear_all(force=True)
             except Exception: pass

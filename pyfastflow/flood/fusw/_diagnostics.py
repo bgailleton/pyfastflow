@@ -60,7 +60,7 @@ def froude_face_kernel(bundles, config, helpers, real):
         return (f"{real} O0 = fusw_froude_face(h, u, v, z, boundary_type, boundary_faces, "
                 f"{a}, {b}, {axis}, dx, factor, he, g);")
 
-    text = face_state_text(real) + f'''
+    text = face_state_text(real, config) + f'''
 __device__ {real} fusw_froude_face(const {real}* h, const {real}* u, const {real}* v,
                                   const {real}* z, const unsigned char* code,
                                   const unsigned char* fmask, int a, int b, int axis,
@@ -114,7 +114,7 @@ _ACC_ARGS = "const {r}* acc_u0, const {r}* acc_v0, const {r}* acc_dt"
 def acceleration_cell_kernel(bundles, config, helpers, real):
     n = int(config["nx"]) * int(config["ny"])
     c = literal(real)
-    text = slope_texts(real, c, config["surface_slope"] == "d8") + _acceleration_text(real, c) + f'''
+    text = slope_texts(real, c, config["surface_slope"] == "d8", config) + _acceleration_text(real, c) + f'''
 extern "C" __global__ void fusw_acc_cell({ARGS.format(r=real)}, {_ACC_ARGS.format(r=real)},
                                          {real}* r_c) {{{common_head(real, n)}
     (void)rho;
@@ -139,7 +139,7 @@ def acceleration_face_kernel(bundles, config, helpers, real):
         return (f"{real} O0 = fusw_acc_face(h, u, v, z, boundary_type, boundary_faces, "
                 f"acc_u0, acc_v0, acc_dt[0], {a}, {b}, {axis}, dx, factor, he, g);")
 
-    text = (face_state_text(real) + slope_texts(real, c, config["surface_slope"] == "d8")
+    text = (face_state_text(real, config) + slope_texts(real, c, config["surface_slope"] == "d8", config)
             + _acceleration_text(real, c) + f'''
 __device__ {real} fusw_acc_face(const {real}* h, const {real}* u, const {real}* v,
                                const {real}* z, const unsigned char* code,

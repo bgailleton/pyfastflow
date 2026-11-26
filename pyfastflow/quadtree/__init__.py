@@ -69,6 +69,12 @@ def make_quadtree_group(be: Backend, *, topology: str = "D8", nodata: bool = Fal
 
 
 from . import transfer
+from ._ops import (check_conditions, condition_flags, condition_names, distance_level_map, footprint,
+                   footprint_outlets, hold_flags, split_priority)
 from ._tree import DynamicQuadtree, Quadtree
+from ._drainage import (DrainageLevels, drainage_discharge, drainage_level_map, drainage_levels,
+                        flow_distance)
 
-__all__ = ["make_quadtree_group", "Quadtree", "DynamicQuadtree", "transfer"]
+__all__ = ["make_quadtree_group", "Quadtree", "DynamicQuadtree", "transfer", "footprint", "footprint_outlets",
+           "check_conditions", "condition_flags", "condition_names", "distance_level_map", "hold_flags", "split_priority",
+           "DrainageLevels", "drainage_discharge", "drainage_level_map", "drainage_levels", "flow_distance"]

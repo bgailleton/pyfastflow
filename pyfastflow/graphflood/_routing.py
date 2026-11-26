@@ -5,7 +5,7 @@ The u8 quantized-weight branches are kept but no program exposes them:
 """
 
 from pyfastflow.core import KernelBuilder, RoutineBuilder
-from pyfastflow.flow import make_accumulation, make_mfd_topology
+from pyfastflow.flow import direction_mask, make_accumulation, make_mfd_topology
 from pyfastflow.flow._program_cupy import _cupy_only, _grid_leaf_plan
 
 def n_slots(config):
@@ -16,9 +16,11 @@ def n_slots(config):
     return 8 if config["topology"] == "D8" else 4
 
 
-def _build_hydraulic_topology(be, grid, n, topology, quantized_weight):
+def _build_hydraulic_topology(be, grid, n, topology, quantized_weight, slots=8):
     """Rank-gated MFD weights plus unmodified hydraulic slope diagnostics."""
     weight_type = "unsigned char" if quantized_weight else "float"
+    mask_type = direction_mask(slots)[1]
+    score_slots = max(8, slots)
     max_decl = "double max_score = 0.0;" if quantized_weight else ""
     max_forced = "max_score = 1.0;" if quantized_weight else ""
     max_update = "if (score > max_score) max_score = score;" if quantized_weight else ""
@@ -32,18 +34,18 @@ def _build_hydraulic_topology(be, grid, n, topology, quantized_weight):
     dirs_weights = KernelBuilder(
         f'''extern "C" __global__ void graphflood_ranked_mfd(
                 const double* surface, const int* rec_initial, const int* rec,
-                const int* rank, unsigned char* dirs, {weight_type}* weights,
+                const int* rank, {mask_type}* dirs, {weight_type}* weights,
                 float* steepest_slope, float* flow_width) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= {n}) return;
             int nk = $ctx.grid.N_NEIGHBOURS.get(0)$;
-            unsigned char mask = 0;
-            double scores[8];
+            {mask_type} mask = 0;
+            double scores[{score_slots}];
             double sum_score = 0.0;
             {max_decl}
             double best_slope = 0.0;
             float best_width = $ctx.grid.dx(i)$;
-            for (int k = 0; k < 8; ++k) scores[k] = 0.0;
+            for (int k = 0; k < {score_slots}; ++k) scores[k] = 0.0;
 
             if (!$ctx.grid.can_out(i)$ && !$ctx.grid.nodata(i)$) {{
                 // Manning uses the true hydraulic slope. MFD partitioning
@@ -62,7 +64,7 @@ def _build_hydraulic_topology(be, grid, n, topology, quantized_weight):
                 if (rec_initial[i] != rec[i]) {{
                     for (int k = 0; k < nk; ++k) {{
                         if ($ctx.grid.neighbour(i, k)$ == rec[i]) {{
-                            mask = (unsigned char)(1u << k);
+                            mask = ({mask_type})(1u << k);
                             scores[k] = 1.0;
                             sum_score = 1.0;
                             {max_forced}
@@ -79,7 +81,7 @@ def _build_hydraulic_topology(be, grid, n, topology, quantized_weight):
                         double score = slope > 0.0 ? slope * width : 0.0;
                         scores[k] = score;
                         if (score > 0.0) {{
-                            mask |= (unsigned char)(1u << k);
+                            mask |= ({mask_type})(1u << k);
                             sum_score += score;
                             {max_update}
                         }}
@@ -98,14 +100,16 @@ def _build_hydraulic_topology(be, grid, n, topology, quantized_weight):
     generic = make_mfd_topology(
         be, grid,
         method="cordonnier_rank", n_flat=n, topology=topology,
-        quantized_weight=quantized_weight,
+        quantized_weight=quantized_weight, n_neighbours=slots,
     )
     return dirs_weights, generic["indegree_reset"], generic["indegree_count"]
 
 def _build_filled_hydraulic_topology(
-        be, grid, n, topology, quantized_weight):
+        be, grid, n, topology, quantized_weight, slots=8):
     """MFD on the exact conditioned surface, with precise physical slopes."""
     weight_type = "unsigned char" if quantized_weight else "float"
+    mask_type = direction_mask(slots)[1]
+    score_slots = max(8, slots)
     max_decl = "float max_score = 0.0f;" if quantized_weight else ""
     max_update = "if (score > max_score) max_score = score;" if quantized_weight else ""
     weight_write = (
@@ -118,18 +122,18 @@ def _build_filled_hydraulic_topology(
     dirs_weights = KernelBuilder(
         f'''extern "C" __global__ void graphflood_filled_mfd(
                 const float* surface, const int* rank,
-                unsigned char* dirs, {weight_type}* weights,
+                {mask_type}* dirs, {weight_type}* weights,
                 float* steepest_slope, float* flow_width) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= {n}) return;
             int nk = $ctx.grid.N_NEIGHBOURS.get(0)$;
-            unsigned char mask = 0;
-            float scores[8];
+            {mask_type} mask = 0;
+            float scores[{score_slots}];
             float sum_score = 0.0f;
             {max_decl}
             float best_slope = 0.0f;
             float best_width = $ctx.grid.dx(i)$;
-            for (int k = 0; k < 8; ++k) scores[k] = 0.0f;
+            for (int k = 0; k < {score_slots}; ++k) scores[k] = 0.0f;
 
             if (!$ctx.grid.can_out(i)$ && !$ctx.grid.nodata(i)$) {{
                 float zi = surface[i];
@@ -147,7 +151,7 @@ def _build_filled_hydraulic_topology(
                     float slope = drop / $ctx.grid.dist(i, k)$;
                     float score = slope * $ctx.grid.width(i, k)$;
                     scores[k] = score;
-                    mask |= (unsigned char)(1u << k);
+                    mask |= ({mask_type})(1u << k);
                     sum_score += score;
                     {max_update}
                     if (slope > best_slope) {{
@@ -179,13 +183,13 @@ def _build_filled_hydraulic_topology(
         f'''extern "C" __global__ void graphflood_filled_diagnostics_f64(
                 const double* physical_surface,
                 const unsigned char* conditioned,
-                const unsigned char* dirs,
+                const {mask_type}* dirs,
                 float* steepest_slope, float* flow_width) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= {n} || conditioned[i]) return;
             double best_slope = 0.0;
             float best_width = flow_width[i];
-            unsigned char mask = dirs[i];
+            {mask_type} mask = dirs[i];
             int nk = $ctx.grid.N_NEIGHBOURS.get(0)$;
             for (int k = 0; k < nk; ++k) {{
                 if (!(mask & (1u << k))) continue;
@@ -206,7 +210,7 @@ def _build_filled_hydraulic_topology(
     ).compose("grid", grid).freeze()
     generic = make_mfd_topology(
         be, grid, method="cordonnier_rank", n_flat=n, topology=topology,
-        quantized_weight=quantized_weight,
+        quantized_weight=quantized_weight, n_neighbours=slots,
     )
     return (
         dirs_weights, diagnostics,
@@ -218,7 +222,7 @@ def _topology_factory(be, bundles, config):
     dirs, reset, count = _build_hydraulic_topology(
         be, bundles["grid"], config["nx"] * config["ny"],
         config["topology"],
-        config.get("quantized_weight", False),
+        config.get("quantized_weight", False), n_slots(config),
     )
     return (RoutineBuilder().step("dirs_weights", dirs)
             .step("indegree_reset", reset).step("indegree_count", count).freeze())
@@ -228,7 +232,7 @@ def _filled_topology_factory(be, bundles, config):
     dirs, diagnostics, reset, count = _build_filled_hydraulic_topology(
         be, bundles["grid"], config["nx"] * config["ny"],
         config["topology"],
-        config.get("quantized_weight", False),
+        config.get("quantized_weight", False), n_slots(config),
     )
     return (RoutineBuilder().step("dirs_weights", dirs)
             .step("diagnostics", diagnostics)
@@ -237,20 +241,21 @@ def _filled_topology_factory(be, bundles, config):
 def _carve_topology_factory(be, bundles, config):
     """MFD on the virtual fill, with physical-or-subgrid hydraulic slope."""
     _cupy_only(be)
+    mask_type = direction_mask(n_slots(config))[1]
     n = config["nx"] * config["ny"]
     dirs, diagnostics, reset, count = _build_filled_hydraulic_topology(
         be, bundles["grid"], n, config["topology"],
-        config.get("quantized_weight", False),
+        config.get("quantized_weight", False), n_slots(config),
     )
     effective_slope = KernelBuilder(
         f'''extern "C" __global__ void graphflood_carve_effective_slope(
                 const double* physical_surface,
-                const unsigned char* dirs,
+                const {mask_type}* dirs,
                 float* steepest_slope, float* flow_width) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= {n} || $ctx.grid.nodata(i)$
                     || $ctx.grid.can_out(i)$) return;
-            unsigned char mask = dirs[i];
+            {mask_type} mask = dirs[i];
             double best = 0.0;
             float width_best = flow_width[i];
             int nk = $ctx.grid.N_NEIGHBOURS.get(0)$;
@@ -279,10 +284,12 @@ def _carve_topology_factory(be, bundles, config):
 def _reconstructed_topology_factory(be, bundles, config):
     """MFD and Manning diagnostics on reconstruct+epsilon potential."""
     _cupy_only(be)
+    mask_type = direction_mask(n_slots(config))[1]
     n = config["nx"] * config["ny"]
     topology = make_mfd_topology(
         be, bundles["grid"], method="surface", n_flat=n,
-        topology=config["topology"], diagonal_partition_correction=True,
+        topology=config["topology"], n_neighbours=n_slots(config),
+        diagonal_partition_correction=config.get("tree") is None,
         quantized_weight=config.get("quantized_weight", False),
     )
     diagnostics = KernelBuilder(
@@ -290,13 +297,13 @@ def _reconstructed_topology_factory(be, bundles, config):
                 const float* filled, const float* dist,
                 const double* physical_surface,
                 const unsigned char* conditioned,
-                const unsigned char* dirs,
+                const {mask_type}* dirs,
                 float* steepest_slope, float* flow_width) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= {n}) return;
             double best_slope = 0.0;
             float best_width = $ctx.grid.dx(i)$;
-            unsigned char mask = dirs[i];
+            {mask_type} mask = dirs[i];
             int nk = $ctx.grid.N_NEIGHBOURS.get(0)$;
             for (int k = 0; k < nk; ++k) {{
                 if (!(mask & (1u << k))) continue;

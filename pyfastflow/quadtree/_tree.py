@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 from . import transfer as _transfer
 from ._ops import (
+    linear_raster,
     MAX_EXTENT,
     NODATA_BIT,
     OUT_BIT,
@@ -230,6 +231,16 @@ class Quadtree:
             self.parameters["N"].set(n)
 
     @property
+    def n_face_slots(self):
+        """Slots holding the leaves sharing a face; corner slots come after them."""
+        return 8
+
+    @property
+    def area(self):
+        """Area of each current leaf, in finest-cell units, as a device array."""
+        return side(self._level).astype(cp.float32) ** 2
+
+    @property
     def n_neighbours(self):
         """Neighbour slots per leaf."""
         return self._dom.n_slots
@@ -269,6 +280,20 @@ class Quadtree:
         """Low-corner y of each current leaf, in finest-cell units."""
         return self._y
 
+    @property
+    def active(self):
+        """Device bool per current leaf: False on a no-data leaf."""
+        return (self._flags & NODATA_BIT) == 0
+
+    def neighbours_of(self, mask):
+        """Return the device bool per current leaf: linked to a leaf of ``mask``."""
+        ptr = self._array("PTR")[: self.n + 1]
+        adj = self._array("ADJ")[: self.n_links]
+        rows = cp.repeat(cp.arange(self.n, dtype=cp.int32), ptr[1:] - ptr[:-1])
+        out = cp.zeros(self.n, dtype=bool)
+        out[adj[mask[rows]]] = True
+        return out
+
     def from_raster(self, raster, *, mode="mean", dtype=None):
         """Return a ``capacity``-long device field aggregating a finest raster.
 
@@ -289,11 +314,36 @@ class Quadtree:
                 out[ids] = pyr[l][self._y[ids] >> l, self._x[ids] >> l].astype(dtype)
         return out
 
-    def to_raster(self, field):
-        """Return a field as a host array on the finest raster, piecewise constant."""
+    def to_raster(self, field, device=False):
+        """Return a field on the finest raster, piecewise constant: a device array if ``device``, else host."""
         arr = _raw(field)
         gy, gx = cp.meshgrid(cp.arange(self.ny, dtype=cp.int32), cp.arange(self.nx, dtype=cp.int32), indexing="ij")
-        return cp.asnumpy(arr[owner(self._key, gx.ravel(), gy.ravel())].reshape(self.ny, self.nx))
+        raster = arr[owner(self._key, gx.ravel(), gy.ravel())].reshape(self.ny, self.nx)
+        return raster if device else cp.asnumpy(raster)
+
+    def linear_raster(self, field, device=False):
+        """Return a field on the finest raster, linear in each leaf: a device array if ``device``, else host.
+
+        See :func:`pyfastflow.quadtree._ops.linear_raster`. NaN marks cells to leave out.
+        """
+        n = self.n
+        ptr = self._array("PTR")[: n + 1].astype(cp.int64)
+        rows = cp.repeat(cp.arange(n, dtype=cp.int64), ptr[1:] - ptr[:-1])
+        cols = self._array("ADJ")[: int(ptr[n])].astype(cp.int64)
+        half = 0.5 * side(self._level).astype(cp.float64)
+        cx, cy = self._x.astype(cp.float64) + half, self._y.astype(cp.float64) + half
+        dom = self._dom
+
+        def wrapped(delta, extent, periodic):
+            return cp.where(cp.abs(delta) > extent / 2, delta - cp.sign(delta) * extent, delta) if periodic else delta
+
+        dx = wrapped(cx[cols] - cx[rows], dom.nx, dom.periodic_x)
+        dy = wrapped(cy[cols] - cy[rows], dom.ny, dom.periodic_y)
+        length = cp.sqrt(dx * dx + dy * dy)
+        gy, gx = cp.meshgrid(cp.arange(self.ny, dtype=cp.int32), cp.arange(self.nx, dtype=cp.int32), indexing="ij")
+        cells = owner(self._key, gx.ravel(), gy.ravel()).astype(cp.int64)
+        return linear_raster(_raw(field)[:n].astype(cp.float64), rows, cols, dx / length, dy / length, length, cells,
+                             gx.ravel() + 0.5 - cx[cells], gy.ravel() + 0.5 - cy[cells], (self.ny, self.nx), device)
 
     def adapt(self, flags, fields=None):
         """Refine and coarsen leaves; unavailable on a static tree."""
@@ -341,6 +391,60 @@ class DynamicQuadtree(Quadtree):
             rule.check(self, arr, targets)
         return sorted(pairs, key=lambda pair: pair[1].order)
 
+    def _plan_update(self, f):
+        """Return the mask of leaves that flags ``f`` split, and the sibling groups they merge."""
+        dom, level, x, y, key = self._dom, self._level, self._x, self._y, self._key
+        seed = cp.nonzero((f > 0) & (level > 0))[0]
+        split = ripple_refinement(dom, level, x, y, key, seed)
+        groups = sibling_groups(dom, level, key, f < 0, split)
+        if groups.size:
+            fine = cp.nonzero(level[groups] > 0)[0]
+            if fine.size:
+                blocked = blocked_groups(dom, level, x, y, key, split, groups[fine])
+                keep_group = cp.ones(groups.size, dtype=bool)
+                keep_group[fine[blocked]] = False
+                groups = groups[keep_group]
+        return split, groups
+
+    def fit_flags(self, flags, priority):
+        """Return ``(flags, left)``: as many of the splits as fit the leaf capacity, largest priority first.
+
+        Parameters
+        ----------
+        flags : array
+            Per-leaf flags, as in :meth:`adapt`. Its merges stay.
+        priority : callable
+            Returns the per-leaf priority; called only when the splits do not all fit.
+
+        Returns
+        -------
+        flags : array
+            ``flags`` itself when all fit, else a copy without the splits left out.
+        left : int
+            Splits left out, the balance ones they would need not counted.
+        """
+        n0, level = self.n, self._level
+        f = cp.asarray(flags).reshape(-1)[:n0]
+        leaves = lambda trial: (lambda s, g: n0 + 3 * (int(s.sum()) - int(g.size)))(*self._plan_update(trial))
+        if leaves(f) <= self.capacity:
+            return flags, 0
+        wanted = cp.nonzero((f > 0) & (level > 0))[0]
+        wanted = wanted[cp.argsort(-cp.asarray(priority())[wanted])]
+        # Without merges each split takes 3 leaves at the least.
+        most = wanted.size if bool((f < 0).any()) else min(int(wanted.size), max(self.capacity - n0, 0) // 3)
+        low, high = 0, most + 1
+        while high - low > 1:
+            middle = (low + high) // 2
+            trial = f.copy()
+            trial[wanted[middle:]] = 0
+            if leaves(trial) <= self.capacity:
+                low = middle
+            else:
+                high = middle
+        f = f.copy()
+        f[wanted[low:]] = 0
+        return f, int(wanted.size) - low
+
     def adapt(self, flags, fields=None):
         """Apply per-leaf flags and return the new leaf count.
 
@@ -362,16 +466,7 @@ class DynamicQuadtree(Quadtree):
         if f.size != n0:
             raise ValueError(f"adapt: flags have {f.size} entries, expected at least {n0}")
 
-        seed = cp.nonzero((f > 0) & (level > 0))[0]
-        split = ripple_refinement(dom, level, x, y, key, seed)
-        groups = sibling_groups(dom, level, key, f < 0, split)
-        if groups.size:
-            fine = cp.nonzero(level[groups] > 0)[0]
-            if fine.size:
-                blocked = blocked_groups(dom, level, x, y, key, split, groups[fine])
-                keep_group = cp.ones(groups.size, dtype=bool)
-                keep_group[fine[blocked]] = False
-                groups = groups[keep_group]
+        split, groups = self._plan_update(f)
         parents = groups.size
         split_ids = cp.nonzero(split)[0]
         if split_ids.size == 0 and parents == 0:

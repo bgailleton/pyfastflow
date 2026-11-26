@@ -17,6 +17,7 @@ from .compile_shared import (
     check_unmet,
 )
 from .ctx import CTX_PARAM_NAME
+from .extent import Extent
 from .frozen import FrozenGroup, Node
 from .slot import SlotKind
 
@@ -142,6 +143,8 @@ def compile_kernel(bound: BoundKernel, backend: Any) -> CompiledKernel:
     check_legal_accessors(bound)
 
     frozen = bound.frozen
+    if isinstance(getattr(frozen, "domain", None), Extent):
+        raise CompileError(f"domain=Extent({frozen.domain.name!r}): run-time extents are cupy only")
     data_names = check_data_signature(frozen.template)
     bk = make_closure_bk(backend)
     root_node = _build_ctx_node((), frozen, bound, backend, bk)

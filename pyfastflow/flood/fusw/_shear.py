@@ -19,7 +19,8 @@ neighbour, or the ghost state of the boundary face, so edges follow the
 boundary codes of the solver (a wall gives a zero normal slope). Beyond a
 dry neighbour state (depth <= HE_CA) the surface is min(bed, eta of the wet
 side): a dry bed above the water stops the slope, one below it gives the
-drop.
+drop. Beds across a periodic wrap are read in the frame of the cell
+(``_common.zoff``).
 
 Cells (``tau_cx``, ``tau_cy``, (ny, nx)): ``friction`` from the cell state;
 ``surface`` with the central difference (eta_r - eta_l) / (2 dx) per axis,
@@ -44,7 +45,7 @@ Author: B.G (10/2026)
 
 from pyfastflow.core import KernelBuilder
 
-from ._common import C_INFLOW, literal
+from ._common import C_INFLOW, literal, zoff
 
 SHEAR_METHODS = ("friction", "surface")
 SURFACE_SLOPES = ("gradient", "d8")
@@ -72,7 +73,7 @@ __device__ {real} fusw_slope(const {real}* h, const {real}* u, const {real}* v,
 '''
 
 
-def _d8_text(real, c):
+def _d8_text(real, c, config):
     """D8 steepest-descent slope of eta as a gradient (gx, gy)."""
     return f'''
 __device__ void fusw_slope_d8(const {real}* h, const {real}* u, const {real}* v,
@@ -97,7 +98,8 @@ __device__ void fusw_slope_d8(const {real}* h, const {real}* u, const {real}* v,
         for (int b = 1; b < 3; ++b) {{
             int j = $ctx.grid.neighbour(m, b)$;
             if (j < 0) continue;
-            {real} e = h[j] > he ? z[j] + h[j] : fmin(z[j], eta);
+            {real} zj = z[j] + {zoff(config, real, 'i', 'j')};
+            {real} e = h[j] > he ? zj + h[j] : fmin(zj, eta);
             {real} s = (eta - e) / (dx * {c(2 ** 0.5)});
             if (s > best) {{
                 best = s; ox = ({real})kx[b] * {c(0.5 ** 0.5)}; oy = ({real})ky[a] * {c(0.5 ** 0.5)};
@@ -110,9 +112,10 @@ __device__ void fusw_slope_d8(const {real}* h, const {real}* u, const {real}* v,
 '''
 
 
-def face_state_text(real):
+def face_state_text(real, config):
     """States L, R on both sides of the face between cells a and b (-1:
-    the ghost beyond the boundary face of the other cell)."""
+    the ghost beyond the boundary face of the other cell; the bed of a in
+    the frame of b, ``_common.zoff``)."""
     return f'''
 __device__ void fusw_face_state(const {real}* h, const {real}* u, const {real}* v,
                                 const {real}* z, const unsigned char* code,
@@ -126,11 +129,12 @@ __device__ void fusw_face_state(const {real}* h, const {real}* u, const {real}* 
     if (b >= 0) {{
         *hR = h[b]; *nR = axis == 0 ? u[b] : v[b]; *tR = axis == 0 ? v[b] : u[b]; *zR = z[b];
     }} else $ctx.side(h, u, v, z, code, fmask, a, axis == 0 ? 2 : 3, dx, factor, hR, nR, tR, zR)$;
+    if (a >= 0 && b >= 0) *zL += {zoff(config, real, 'b', 'a')};
 }}
 '''
 
 
-def slope_texts(real, c, d8):
+def slope_texts(real, c, d8, config):
     """Cell (``fusw_cell_slope``: gx, gy) and face (``fusw_face_slope``:
     normal, tangential; false without a wet side) water-surface gradients
     by ``surface_slope`` (see the module docstring)."""
@@ -167,7 +171,7 @@ __device__ bool fusw_face_slope(const {real}* h, const {real}* u, const {real}* 
     return true;
 }}
 '''
-        return _d8_text(real, c) + cell + face
+        return _d8_text(real, c, config) + cell + face
     cell = f'''
 __device__ void fusw_cell_slope(const {real}* h, const {real}* u, const {real}* v,
                                 const {real}* z, const unsigned char* code,
@@ -210,8 +214,8 @@ def face_loop(config, c, call, x_out, y_out):
     side: 0)."""
     nx, ny = int(config["nx"]), int(config["ny"])
     n = nx * ny
-    px = config["boundary"] == "periodic_EW"
-    py = config["boundary"] == "periodic_NS"
+    px = config["boundary"] in ("periodic_EW", "periodic_EW_NS")
+    py = config["boundary"] in ("periodic_NS", "periodic_EW_NS")
 
     def face(a, b, axis, index):
         names = x_out if axis == 0 else y_out
@@ -278,7 +282,7 @@ def cell_kernel(bundles, config, helpers, real, method):
     fusw_cell_slope(h, u, v, z, boundary_type, boundary_faces, i, dx, factor, he, &gx, &gy);
     tau_cx[i] = -rho * g * hi * gx;
     tau_cy[i] = -rho * g * hi * gy;'''
-    text = (slope_texts(real, c, config["surface_slope"] == "d8") if method == "surface"
+    text = (slope_texts(real, c, config["surface_slope"] == "d8", config) if method == "surface"
             else "") + f'''
 extern "C" __global__ void fusw_tau_cell(
         {ARGS.format(r=real)}, {real}* tau_cx, {real}* tau_cy) {{{common_head(real, n)}
@@ -317,7 +321,7 @@ def face_kernel(bundles, config, helpers, real, method):
     {real} k = -rho * g * {c(0.5)} * (hL + hR);
     *tn = k * sn;
     *tt = k * st;'''
-        slopes = slope_texts(real, c, config["surface_slope"] == "d8")
+        slopes = slope_texts(real, c, config["surface_slope"] == "d8", config)
 
     def call_xy(a, b, axis):
         # x faces store (normal, tangential) = (tau_x, tau_y); y faces (tau_y, tau_x).
@@ -325,7 +329,7 @@ def face_kernel(bundles, config, helpers, real, method):
         return (f"{real} O0, O1; fusw_tau_face(h, u, v, z, boundary_type, boundary_faces, "
                 f"{a}, {b}, {axis}, dx, factor, he, rho, g, &{first}, &{second});")
 
-    text = face_state_text(real) + slopes + f'''
+    text = face_state_text(real, config) + slopes + f'''
 __device__ void fusw_tau_face(const {real}* h, const {real}* u, const {real}* v,
                               const {real}* z, const unsigned char* code,
                               const unsigned char* fmask, int a, int b, int axis,

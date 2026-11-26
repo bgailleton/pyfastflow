@@ -1,6 +1,7 @@
 """Compile CUDA-source kernels through CuPy."""
 
 import re
+import weakref
 from typing import Any
 
 import cupy as cp
@@ -21,6 +22,7 @@ from .cupy_backend import (
     _upload_param_block,
 )
 from .ctx import CTX_PARAM_NAME
+from .extent import Extent
 from .frozen import FrozenGroup, Node
 from .parameter import Parameter
 from .slot import SlotKind
@@ -199,6 +201,24 @@ def _check_cupy_data_signature(template: str) -> list[str]:
     return [p.strip().rsplit(None, 1)[-1].lstrip("*") for p in parts]
 
 
+# cp.RawModule returns one loaded module per source text, and pf_params lives in
+# that module, so two live kernels of the same text would run on the bindings of
+# the last one uploaded. Each live kernel takes a slot of its text; a slot above 0
+# adds a comment, which gives it a module of its own. Slots stay stable between
+# runs, so the on-disk kernel cache keeps working, and free up with their kernel.
+_SOURCE_SLOTS: dict[str, list] = {}
+
+
+def _claim_slot(source: str) -> tuple[list, int]:
+    """Return the slots of `source` and the first one with no live kernel."""
+    slots = _SOURCE_SLOTS.setdefault(source, [])
+    for slot, kernel in enumerate(slots):
+        if kernel() is None:
+            return slots, slot
+    slots.append(lambda: None)
+    return slots, len(slots) - 1
+
+
 def compile_kernel(bound: BoundKernel) -> CompiledKernel:
     """
     Compile `bound` to a cupy `cp.RawModule`. Checks unmet slots and legal
@@ -236,7 +256,8 @@ def compile_kernel(bound: BoundKernel) -> CompiledKernel:
         + [kbody]
     )
 
-    module = cp.RawModule(code=source)
+    slots, slot = _claim_slot(source)
+    module = cp.RawModule(code=f"{source}\n// instance {slot}\n" if slot else source)
     _upload_param_block(module, state.registry, state.local_index)
     raw = module.get_function(kernel_name)
 
@@ -254,7 +275,10 @@ def compile_kernel(bound: BoundKernel) -> CompiledKernel:
     domain_addr = None
     extent = None
     kernel_block = frozen.block or DEFAULT_BLOCK
-    if isinstance(domain, str):
+    dynamic = None
+    if isinstance(domain, Extent):
+        dynamic = domain
+    elif isinstance(domain, str):
         if domain not in data_names:
             raise CompileError(
                 f"domain={domain!r} is not one of this kernel's DATA arguments {data_names}"
@@ -264,10 +288,12 @@ def compile_kernel(bound: BoundKernel) -> CompiledKernel:
         extent = domain
     else:
         raise CompileError(
-            "cupy kernels require KernelBuilder(..., domain=<a DATA arg or int>)"
+            "cupy kernels require KernelBuilder(..., domain=<a DATA arg, an int or an Extent>)"
         )
-    return CompiledKernel(
+    compiled = CompiledKernel(
         bound, launch, data_order,
         block=kernel_block,
-        domain_addr=domain_addr, extent=extent,
+        domain_addr=domain_addr, extent=extent, dynamic=dynamic,
     )
+    slots[slot] = weakref.ref(compiled)
+    return compiled

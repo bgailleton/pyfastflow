@@ -20,10 +20,20 @@ with receiver distance only as an epsilon flat ordering. Reconstruction uses
 its own filled surface and path-distance tie breaker. ``quantized_weight=True``
 (the default) stores eight max-normalized unsigned-byte scores per cell;
 accumulation renormalizes their sum so the complete discharge is still
-partitioned."""
+partitioned.
+
+To route on a tree or Voronoi grid, pass it with its dimensions; every array
+then has ``tree.capacity`` entries on one row, the tree stays open after
+``close``, and flow partitions by slope times face width::
+
+    flow = MFDFlowProgram(be, tree=tree, **tree.dims)
+
+``reconstruct_epsilon`` needs the raster and is unavailable on a tree."""
 
 from pyfastflow.core.context.program import Dim, ProgramBuilder
+from pyfastflow.core.context.program import ProgramError
 from pyfastflow.flow import depression_binding_plan
+from pyfastflow.flow._cupy_mfd_topology import direction_mask
 from pyfastflow.flow._program_cupy import (
     _cupy_only, _noop_factory, _reconstruct_epsilon_factory,
     _reconstruct_epsilon_plan,
@@ -62,6 +72,7 @@ def build_mfd_flow_program() -> type:
         default="cordonnier_carve",
     )
     b.config("dx", default=1.0)
+    b.config("tree", default=None)
     b.config("quantized_weight", choices=(False, True), default=True)
     b.param("source", "auto", "f32", value=1.0,
             shape=(Dim("ny"), Dim("nx")))
@@ -75,16 +86,24 @@ def build_mfd_flow_program() -> type:
     b.data("filled", "f32", (Dim("ny"), Dim("nx")), role="output")
     b.data("rec", "i32", (Dim("ny"), Dim("nx")), role="output")
 
-    def grid_structure(be, **_):
+    def grid_structure(be, *, nx, ny, dx, tree=None):
         _cupy_only(be)
+        if tree is not None:
+            if (nx, ny) != (tree.capacity, 1):
+                raise ProgramError(f"tree: dims must be tree.dims {tree.dims}, got nx={nx}, ny={ny}")
+            if dx != 1.0:
+                raise ProgramError("tree: dx belongs to the tree")
+            return tree.group
         return make_grid_group(be, topology="D8", boundary="normal", outlet="edge")
 
-    def grid_params(be, pool, *, nx, ny, dx):
+    def grid_params(be, pool, *, nx, ny, dx, tree=None):
+        if tree is not None:
+            return tree.parameters
         return make_grid_parameters(
             be, pool, nx, ny, dx, topology="D8", outlet="edge"
         )
 
-    b.bundle("grid", grid_structure, grid_params, dims=("nx", "ny"), config=("dx",))
+    b.bundle("grid", grid_structure, grid_params, dims=("nx", "ny"), config=("dx", "tree"))
 
     for name in (
         "rec_initial", "rank_ancestor", "rank_ancestor_alt", "rank", "rank_alt",
@@ -95,14 +114,19 @@ def build_mfd_flow_program() -> type:
         b.data(name, "i32", (flat,), role="internal")
     for name in ("z_prime", "epsilon_distance", "epsilon_distance_work"):
         b.data(name, "f32", (flat,), role="internal")
-    for name in ("is_border", "rerouted", "directions"):
+    for name in ("is_border", "rerouted"):
         b.data(name, "u8", (flat,), role="internal")
+    b.data("directions",
+           lambda config: direction_mask(8 if config["tree"] is None else config["tree"].n_neighbours)[0],
+           (flat,), role="internal")
     for name in ("basin_saddle", "outlet"):
         b.data(name, "i64", (flat,), role="internal")
     b.data(
         "weights",
         lambda config: "u8" if config["quantized_weight"] else "f32",
-        (8 * flat,), role="internal",
+        lambda values: (max(8, 0 if values["tree"] is None else values["tree"].n_neighbours)
+                        * values["ny"] * values["nx"],),
+        role="internal",
     )
     b.data("frontier", "i32", (2 * flat,), role="internal")
     b.data("counters", "i32", (flat,), role="internal")

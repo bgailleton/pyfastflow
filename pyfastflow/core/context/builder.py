@@ -394,14 +394,15 @@ class KernelBuilder(_Builder):
     from the template's own signature after `ctx` (python) / `__global__`
     parameter list (cupy). param() adds an extra PARAM the template does not
     imply (a share canonical); data() attaches a dtype contract to a
-    signature-declared DATA argument. `domain`/`block` are the launch config
-    .
+    signature-declared DATA argument. `domain`/`block` are the launch config:
+    `domain` an int (threads), the name of a DATA argument (its length at
+    launch) or an `Extent` (extent.py: a named size set after compile).
 
     """
 
     _HAS_DATA = True
 
-    def __init__(self, template: Any = None, *, domain: "str | int | None" = None, block: "int | None" = None):
+    def __init__(self, template: Any = None, *, domain: "str | int | Extent | None" = None, block: "int | None" = None):
         super().__init__(template)
         self._domain = domain
         self._block = block

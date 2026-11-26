@@ -23,6 +23,11 @@ depth, ``boundary_flux`` draws a unit discharge through its edge faces and
 its water. ``time_step="cfl"`` takes dt = min(dt_max, cfl / max(sqrt(g h) / dx))
 over each leaf and its neighbours, ``"fixed"`` takes ``dt``. Rain is uniform.
 
+No-data leaves hold no water and take no rain; a link touching one carries
+nothing, its side acting as a domain edge. A no-data leaf is one with no valid
+cell, so a coarse leaf straddling the footprint is active as a whole until it is
+refined.
+
 A regulator can take more water from a leaf than it holds; the depth floor then
 adds the difference, and :meth:`QuadtreeInertial.cut` returns that volume.
 ``q_upwind`` and ``q_centered`` do this on a refined tree.
@@ -37,11 +42,12 @@ from pyfastflow.core import HelperBuilder, KernelBuilder, RoutineBuilder
 from pyfastflow.core.context.program import Dim, ProgramBuilder
 from pyfastflow.flood.fusw._common import PRECISIONS, literal, warp_reduce
 from pyfastflow.flow._program_cupy import _grid_leaf_plan
-from pyfastflow.quadtree import DynamicQuadtree, transfer
+from pyfastflow.quadtree import check_conditions, condition_flags, condition_names, footprint, transfer
+
+from ._shared import TREE_OPTIONS, RainBudget, build_quadtree, tree_options
 
 SHAPE = (Dim("ny"), Dim("nx"))
 REGULATORS = ("bates", "q_upwind", "q_centered", "s_upwind", "s_centered")
-CRITERIA = ("h", "speed", "u", "v")
 C_TIME, C_DT = range(2)
 K_RATE, K_STEP = range(2)
 B_OUT, B_CUT = range(2)
@@ -56,7 +62,7 @@ def _extent(config):
 
 
 def _plan(frozen, _be):
-    names = ("z", "h", "Q", "Q_reg", "u", "v", "clock", "control", "budget", "dt",
+    names = ("z", "h", "Q", "Q_reg", "u", "v", "clock", "control", "budget", "source", "dt",
              "gravity", "manning", "froude_limit", "transfer_fraction", "regulator_theta",
              "min_flow_depth", "min_depth", "boundary_flux", "outlet_discharge", "rainfall",
              "cfl", "dt_max")
@@ -65,6 +71,13 @@ def _plan(frozen, _be):
 
 def _kernel(text, config, bundles):
     return KernelBuilder(text, domain=_extent(config)).compose("grid", bundles["grid"]).freeze()
+
+
+def _closed(config, i, j):
+    """Device condition: the link i-j touches a no-data leaf. False without a mask."""
+    if not config["tree"]._has_nodata:
+        return "false"
+    return f"($ctx.grid.nodata({i})$ || $ctx.grid.nodata({j})$)"
 
 
 def _rate_kernel(bundles, config):
@@ -152,6 +165,11 @@ extern "C" __global__ void ti_flux(const {real}* z, const {real}* h, {args}, con
     for (int k = 0; k < 8; ++k) {{
         if (!((m >> k) & 1u)) continue;
         int j = $ctx.grid.ADJ.get(p)$;
+        if ({_closed(config, "i", "j")}) {{
+            {out}[p] = {c(0)};
+            ++p;
+            continue;
+        }}
         bool right = k >= 4;
         {real} s = right ? {c(1)} : {c(-1)};
         int a = right ? i : j, b = right ? j : i;
@@ -191,6 +209,10 @@ __device__ int ti_side(const {real}* Q_reg, int i, int sd, {real}* q) {{
     for (int t = 0; t < 2; ++t) {{
         if (!((m >> (2 * sd + t)) & 1u)) continue;
         int j = $ctx.grid.ADJ.get(p)$;
+        if ({_closed(config, "j", "j")}) {{
+            ++p;
+            continue;
+        }}
         total += Q_reg[p] / fmin(dxi, ({real})$ctx.grid.dx(j)$);
         ++p;
         ++count;
@@ -211,6 +233,11 @@ extern "C" __global__ void ti_regulate({real}* Q, const {real}* Q_reg, const {re
     for (int k = 0; k < 8; ++k) {{
         if (!((m >> k) & 1u)) continue;
         int j = $ctx.grid.ADJ.get(p)$;
+        if ({_closed(config, "i", "j")}) {{
+            Q[p] = {c(0)};
+            ++p;
+            continue;
+        }}
         int sd = k >> 1;
         bool right = sd >= 2, xa = (sd == 1 || sd == 2);
         {real} s = right ? {c(1)} : {c(-1)};
@@ -240,10 +267,17 @@ def _depth_kernel(bundles, config):
         out += (double)(h_new - {c(depth)}) * (double)area;
         h_new = {c(depth)};
     }}'''
+    nodata = config["tree"]._has_nodata
+    no_data = " || $ctx.grid.nodata(i)$" if nodata else ""
+    closed_sides = "" if not nodata else f'''
+                else for (int t = 0; t < 2; ++t) {{
+                    int j = $ctx.grid.neighbour_raw(i, 2 * sd + t)$;
+                    if (j >= 0 && $ctx.grid.nodata(j)$) drawn += unit * fmin(dx, ({real})$ctx.grid.dx(j)$);
+                }}'''
     return _kernel(f'''
-extern "C" __global__ void ti_depth({real}* h, const {real}* Q, const double* clock, double* budget) {{
+extern "C" __global__ void ti_depth({real}* h, const {real}* Q, const {real}* source, const double* clock, double* budget) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= $ctx.grid.n_leaves()$) return;
+    if (i >= $ctx.grid.n_leaves()${no_data}) return;
     {real} dt = ({real})clock[{C_DT}];
     {real} dx = ({real})$ctx.grid.dx(i)$;
     {real} area = dx * dx;
@@ -257,11 +291,11 @@ extern "C" __global__ void ti_depth({real}* h, const {real}* Q, const double* cl
         {real} drawn = ({real})$ctx.outlet_discharge.get(0)$;
         {real} unit = ({real})$ctx.boundary_flux.get(0)$;
         for (int sd = 0; sd < 4; ++sd)
-            if (((m >> (2 * sd)) & 3u) == 0u) drawn += unit * dx;
+            if (((m >> (2 * sd)) & 3u) == 0u) drawn += unit * dx;{closed_sides}
         leaving += drawn;
         out += (double)drawn * (double)dt;
     }}
-    {real} h_new = h[i] + dt * (-leaving / area + ({real})$ctx.rainfall.get(0)$);
+    {real} h_new = h[i] + dt * ((source[i] - leaving) / area + ({real})$ctx.rainfall.get(0)$);
     {real} lowest = ({real})$ctx.min_depth.get(0)$;
     if (h_new < lowest) {{
         atomicAdd(&budget[{B_CUT}], (double)(h_new - lowest) * (double)area);
@@ -324,9 +358,10 @@ def _velocity_factory(be, bundles, config):
 
 
 def _build_program():
-    b = ProgramBuilder("TreeInertialProgram")
+    b = ProgramBuilder("QuadtreeInertial")
     b.dim("ny").dim("nx")
-    b.config("ny").config("nx").config("tree")
+    b.config("ny").config("nx")
+    b.structure("tree", build_quadtree, options=TREE_OPTIONS, dims=lambda tree: tree.dims)
     b.config("precision", choices=tuple(PRECISIONS), default="f32")
     b.config("regulator", choices=REGULATORS, default="bates")
     b.config("time_step", choices=("cfl", "fixed"), default="cfl")
@@ -339,6 +374,7 @@ def _build_program():
     dtype = lambda config: config["precision"]
     links = lambda config: (config["tree"].adj_capacity,)
     b.data("z", dtype, SHAPE, role="input", shape_source=True)
+    b.data("source", dtype, SHAPE, role="input")
     for name in ("h", "u", "v"):
         b.data(name, dtype, SHAPE, role="state")
     b.data("Q", dtype, links, role="state")
@@ -348,16 +384,23 @@ def _build_program():
     b.data("budget", "f64", (2,), role="output")
     b.bundle("grid", lambda be, *, tree, **_: tree.group,
              lambda be, pool, *, tree, **_: tree.parameters, dims=("nx", "ny"), config=("tree",))
+    # What a tree update moves, in this order.
+    b.transfer("tree", [("z", lambda f: f.bed), ("h", lambda f: transfer.Depth(f.z)),
+                        ("Q", lambda f: transfer.FaceDischarge()), ("source", lambda f: f.source_map)])
     b.add("_step", _step_factory, bind=_plan)
     b.add("_velocity", _velocity_factory, bind=_plan)
-    return b.freeze()
+    return b.freeze(bases=(_QuadtreeInertialHost,))
 
 
-TreeInertialProgram = _build_program()
-
-
-class QuadtreeInertial:
+class _QuadtreeInertialHost(RainBudget):
     """Local-inertia solver on a tree refined from its own solution.
+
+    A Program (``ProgramBuilder.structure``): it builds its tree, ``tree``,
+    from ``dem`` and the tree options and closes it with ``close()``;
+    ``refine`` moves z, h, Q and the sources (``ProgramBuilder.transfer``).
+    ``h``, ``z`` and ``Q`` are device views; the parameters are attributes
+    (``accessor(name)`` where a view hides one), the rain rate ``rain_rate``
+    (m/s, ``set_rain``) and the program parameter ``rainfall``.
 
     Parameters
     ----------
@@ -373,13 +416,16 @@ class QuadtreeInertial:
         Starting uniform level, or a ``(ny, nx)`` level map.
     max_level : int, optional
         Coarsest level of the tree; defaults to ``levels``.
-    criterion : {"h", "speed", "u", "v"}
-        Quantity refined on, compared in absolute value. ``u`` and ``v`` are
-        the leaf's mean face discharges over its depth.
-    threshold : float
-        A leaf is flagged for refinement at or above this value.
-    coarsen_below : float, optional
-        A leaf is flagged for coarsening below this value.
+    criterion : {"h", "q", "speed", "u", "v"} or sequence of them
+        Quantity refined on, compared in absolute value, see
+        :func:`pyfastflow.quadtree.condition_flags`. ``u`` and ``v`` are the
+        leaf's mean face discharges over its depth; ``q`` is speed times depth.
+    threshold : float or sequence
+        A leaf is flagged for refinement at or above this value, on any quantity.
+    coarsen_below : float or sequence, optional
+        A leaf is flagged for coarsening below this value, on every quantity.
+    refine_neighbours : bool, default=False
+        Flag the face neighbours of a leaf at or above a threshold as well.
     capacity : int, optional
         Largest leaf count; defaults to half the finest raster.
     manning, cfl, dt, dt_max, time_step, regulator, regulator_theta, froude_limit,
@@ -387,45 +433,60 @@ class QuadtreeInertial:
         Solver settings, see the module docstring.
     outlet_mask : ndarray, optional
         Outlet cells for the tree; defaults to the domain edges.
+        :func:`pyfastflow.quadtree.footprint_outlets` gives the footprint's edges.
+    bed_percentile : float, optional
+        A leaf's bed is this percentile of its finest cells. ``None``: their mean.
+    nodata_mask : ndarray, optional
+        Non-zero marks a no-data cell, as does a NaN in ``dem``.
     """
 
     def __init__(self, be, dem, dx, rain, *, levels=5, max_level=None, criterion="h", threshold=0.05,
-                 coarsen_below=None, capacity=None, manning=0.033, cfl=0.7, dt=1.0e-3, dt_max=0.0,
+                 coarsen_below=None, refine_neighbours=False, capacity=None, manning=0.033, cfl=0.7, dt=1.0e-3, dt_max=0.0,
                  time_step="cfl", regulator="s_upwind", regulator_theta=0.9, froude_limit=1.0,
                  transfer_fraction=0.2, min_flow_depth=1.0e-4, outlet_depth=0.0, boundary_flux=0.0,
-                 outlet_discharge=0.0, precision="f32", outlet_mask=None):
-        if criterion not in CRITERIA:
-            raise ValueError(f"criterion must be one of {CRITERIA}, got {criterion!r}")
-        dem = np.asarray(dem, dtype=np.float64 if precision == "f64" else np.float32)
-        self.be, self.criterion, self.threshold = be, criterion, float(threshold)
-        self.coarsen_below, self.rain, self.dx = coarsen_below, float(rain), float(dx)
+                 outlet_discharge=0.0, precision="f32", outlet_mask=None, nodata_mask=None, bed_percentile=None):
+        check_conditions(criterion, threshold, coarsen_below)
+        dem, nodata = footprint(np.asarray(dem, dtype=np.float64 if precision == "f64" else np.float32), nodata_mask)
+        super().__init__(
+            be, **tree_options(dem, levels, dx, max_level, capacity, outlet_mask, nodata),
+            precision=precision, regulator=regulator, time_step=time_step, outlet_depth=outlet_depth)
+        self.criterion, self.threshold = criterion, threshold
+        self.refine_neighbours = bool(refine_neighbours)
+        self.coarsen_below, self.rain_rate, self.dx = coarsen_below, float(rain), float(dx)
         self.real = cp.float64 if precision == "f64" else cp.float32
-        self.pool = be.PoolCls()
-        level_map = levels if isinstance(levels, np.ndarray) else np.full(dem.shape, levels, np.int32)
-        top = int(level_map.max()) if max_level is None else int(max_level)
-        capacity = dem.size // 2 if capacity is None else int(capacity)
-        options = {} if outlet_mask is None else {"outlet_mask": outlet_mask}
-        self.tree = DynamicQuadtree(be, self.pool, level_map, dx, top, topology="D4", capacity=capacity, **options)
-        self.sw = TreeInertialProgram(
-            be, tree=self.tree, precision=precision, regulator=regulator, time_step=time_step,
-            outlet_depth=outlet_depth, **self.tree.dims)
-        for name, value in (("rainfall", self.rain), ("manning", manning), ("cfl", cfl), ("dt", dt),
+        for name, value in (("rainfall", self.rain_rate), ("manning", manning), ("cfl", cfl), ("dt", dt),
                             ("dt_max", dt_max), ("regulator_theta", regulator_theta),
                             ("froude_limit", froude_limit), ("transfer_fraction", transfer_fraction),
                             ("min_flow_depth", min_flow_depth), ("boundary_flux", boundary_flux),
                             ("outlet_discharge", outlet_discharge)):
-            getattr(self.sw, name).set(value)
-        for name in ("h", "u", "v", "Q", "Q_reg", "clock", "control", "budget"):
-            self.sw._handle(name).array.fill(0)
-        self.bed = transfer.FromRaster(dem)
+            self.accessor(name).set(value)
+        for name in ("h", "u", "v", "Q", "Q_reg", "clock", "control", "budget", "source"):
+            self._handle(name).array.fill(0)
+        self.bed = transfer.bed_raster(dem, nodata is not None, bed_percentile)
         tree = self.tree
         z = cp.zeros(tree.capacity, self.real)
         z[: tree.n] = self.bed.sample(tree, tree.level, tree.x, tree.y, self.real)
         self.z[...] = z
         self.stop_reason = None
+        self.left_unsplit = 0
+        self._rain_reset()
+
+    def set_time_step(self, dt=None, cfl=None, dt_max=None):
+        """Change the time step's values, within the ``time_step`` the flood was made with."""
+        for name, value in (("dt", dt), ("cfl", cfl), ("dt_max", dt_max)):
+            if value is not None:
+                self.accessor(name).set(float(value))
+
+    def reset(self):
+        """Back to dry at time zero on the current tree; the balance restarts."""
+        for name in ("h", "u", "v", "Q", "Q_reg", "clock", "control", "budget"):
+            self._handle(name).array.fill(0)
+        self.stop_reason = None
+        self.left_unsplit = 0
+        self._rain_reset()
 
     def _field(self, name):
-        return self.sw._handle(name).array.reshape(-1)
+        return self._handle(name).array.reshape(-1)
 
     @property
     def h(self):
@@ -463,11 +524,11 @@ class QuadtreeInertial:
 
     def run(self, n=1):
         """Advance ``n`` time steps."""
-        self.sw._step(int(n))
+        self._step(int(n))
 
     def velocity(self):
         """Return device arrays ``(u, v)`` per leaf, from the face discharges."""
-        self.sw._velocity()
+        self._velocity()
         return self._field("u"), self._field("v")
 
     def area(self):
@@ -486,52 +547,49 @@ class QuadtreeInertial:
         """Volume removed by the depth floor, in m3 (negative: added to fill a deficit)."""
         return float(self._field("budget")[B_CUT])
 
-    def rain_volume(self):
-        """Volume rained so far, in m3."""
-        return self.rain * self.tree.nx * self.tree.ny * self.dx * self.dx * self.time
-
     def mass_error(self):
         """Return ``volume - rain + outflow + cut``, in m3; zero for a closed balance."""
-        return self.volume() - self.rain_volume() + self.outflow() + self.cut()
+        return self.volume() - self.rain_volume() - self.source_volume() + self.outflow() + self.cut()
 
-    def indicator(self):
-        """Return the absolute value of the refinement quantity per current leaf."""
+    def quantity(self, name):
+        """Return the absolute value of a refinement quantity per current leaf."""
         n = self.tree.n
-        if self.criterion == "h":
+        if name == "h":
             return cp.abs(self.h[:n])
         u, v = self.velocity()
-        if self.criterion == "u":
+        if name == "u":
             return cp.abs(u[:n])
-        if self.criterion == "v":
+        if name == "v":
             return cp.abs(v[:n])
-        return cp.sqrt(u[:n] ** 2 + v[:n] ** 2)
+        speed = cp.sqrt(u[:n] ** 2 + v[:n] ** 2)
+        return speed * cp.abs(self.h[:n]) if name == "q" else speed
+
+    def indicator(self):
+        """Return the first refinement quantity per current leaf."""
+        return self.quantity(condition_names(self.criterion)[0])
 
     def flags(self):
         """Return the per-leaf update flags for the current state."""
-        value = self.indicator()
-        out = cp.zeros(self.tree.n, cp.int32)
-        if self.coarsen_below is not None:
-            out[value < self.coarsen_below] = -1
-        out[(value >= self.threshold) & (self.tree.level > 0)] = 1
-        return out
+        return self._held(condition_flags(self.tree, self.quantity, self.criterion, self.threshold,
+                                          self.coarsen_below, self.refine_neighbours))
 
     def refine(self, flags=None):
         """Update the tree from ``flags`` (default: the criterion); return the leaf count.
 
-        When the update does not fit the capacity the tree stays as it is and
-        ``stop_reason`` tells why.
+        Splits go by how far a leaf is over its conditions until the leaf capacity
+        is full; ``left_unsplit`` counts those left out. When the links do not
+        fit, the tree stays as it is and ``stop_reason`` tells why.
         """
-        flags = self.flags() if flags is None else flags
+        flags = self._fit(self.flags() if flags is None else flags)
         try:
-            self.tree.adapt(flags, [(self.z, self.bed), (self.h, transfer.Depth(self.z)),
-                                    (self.Q, transfer.FaceDischarge())])
+            self.tree.adapt(flags, self.transfer_fields("tree"))
         except ValueError as error:
             if "exceed" not in str(error):
                 raise
             self.stop_reason = str(error)
+        self._rain_tree_changed()
         return self.tree.n
 
-    def close(self):
-        """Release the solver and the tree."""
-        self.sw.close()
-        self.tree.close()
+
+QuadtreeInertial = _build_program()
+QuadtreeInertial.__doc__ = _QuadtreeInertialHost.__doc__

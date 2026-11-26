@@ -9,20 +9,50 @@ and the Riemann ``flux``, then the update of h (rain, sources,
 ``infiltration``) and of the discharges (bed slope, ``friction``). Order 2
 is the Heun scheme of FullSWOF; when the intermediate state needs a smaller
 time step, the first stage is recomputed from the step-start state with it
-(at most ``max_restarts`` times per step). ``time_step="cfl"`` takes
+(at most ``max_restarts`` times per step, and only when the smaller dt
+is below dt by more than the relative ``redo_tolerance``). ``time_step="cfl"`` takes
 dt = min(dt_max, cfl dx / c_max) (order 2: c_max times the growth of the
 wave speed over the first stage of the last step, at least 1), ``"fixed"``
 takes ``dt`` and flags a CFL violation (``run`` raises).
 
 Configs:
   - grid: ``ny``, ``nx``, ``dx``, ``boundary`` (normal | periodic_EW |
-    periodic_NS), ``outlet`` (edge | mask), ``nodata`` (closed cells);
-  - ``precision`` f32 | f64 (state, fluxes; parameters stay f32);
-  - ``order`` 1 | 2, ``reconstruction`` muscl, ``limiter`` minmod |
+    periodic_NS | periodic_EW_NS), ``outlet`` (edge | mask), ``nodata``
+    (closed cells);
+  - ``edges`` (None or four letters) and ``segments``: the boundary as
+    edge letters (``_edges.py``), exclusive with ``boundary``, ``outlet``,
+    ``inflow_lines`` and ``inflow_line_faces``, which it sets;
+    ``rp_drop_ns`` / ``rp_drop_ew`` (m, default 0): the bed drop across the
+    wrap of an ``Rp`` axis (north / west side higher when positive);
+  - ``mass_flux_mean`` (order 2): keep the stage-averaged face mass flux,
+    the flux the depth is updated with, in ``fx1m`` / ``fy1m`` (always
+    with ``edges``);
+  - ``precision`` f32 | f64 (state, fluxes; parameters stay f32). In f32
+    a cell whose net depth change over a step is below half the float
+    spacing of its h (3e-8 m at h = 0.6 m) keeps its h: near a steady
+    state, slowly filling cells stop filling and the inflow they would
+    store is not accounted for (``budget()["error"]``; point_inflow, order
+    1: 0.09 % of the inflow, the f32 state a fixed point of the rounding,
+    f64 still filling). f64 closes the budget;
+  - ``order`` 1 | 2 (2: MUSCL reconstruction), ``limiter`` minmod |
     vanalbada | vanleer, ``flux`` rusanov | hll | hll2 | hllc | hllc2,
+    ``face_bed`` max | central (face bed of the hydrostatic reconstruction,
+    ``_common.face_bed``: max is FullSWOF's; central keeps the response of
+    the flow to bed undulations of a few cells of the right sign at Froude
+    numbers near 1, for an evolving bed),
+    ``bed_frame`` relative | absolute (order 2; default relative: the
+    reconstructed and face beds as offsets from the cell bed, so f32 does
+    not round them to the float spacing of z; absolute: as beds;
+    ``_kernels`` docstring; no effect at order 1),
     ``friction`` none | manning | darcy_weisbach | laminar,
-    ``infiltration`` none | green_ampt, ``time_step`` cfl | fixed,
-    ``max_restarts``;
+    ``bank_friction`` none | area | riser (friction of steep banks,
+    ``_friction.py``), ``secondary_flow`` none | linear (spiral motion
+    of bends, state ``spiral``, ``_secondary.py``),
+    ``infiltration`` none | green_ampt, ``turbulence`` none | constant |
+    elder | smagorinsky | mixing_length (eddy viscosity of the horizontal
+    turbulent stresses, ``_turbulence.py``), ``wall_search`` (cells of the
+    wall-distance search of ``mixing_length``, 0: none), ``time_step`` cfl
+    | fixed, ``max_restarts``;
   - boundaries: ``outlet_type`` (code of the grid outlet cells at
     ``initialize``), ``inflow_unit`` discharge (m3/s per cell) | unit (m2/s
     per face), ``inflow_lines`` (number of inflow lines, 0: none),
@@ -34,7 +64,20 @@ Configs:
     values hold;
   - monitoring: ``n_probes``, ``record_capacity`` (rows; 0: no recording),
     ``surface_slope`` gradient | d8 (water-surface slope of the ``surface``
-    shear stress, ``_shear.py``).
+    shear stress, ``_shear.py``);
+  - ``time_stepping`` global | local: local advances each cell with its
+    own dt_i = min(cfl dx / c_i, ``local_dt_ratio`` dt), at least the global
+    dt, c_i the largest max(|u|, |v|) + sqrt(g h) over the cell and its
+    neighbours at the step start (stored in ``dt_local``; both Heun stages
+    use it). Same steady state, not time-accurate: ``time`` and the budget
+    volumes are pseudo-time quantities;
+  - ``tiles`` (False | True) and ``tile_size`` (T, default 16, T^2 a
+    multiple of 32 at most 1024): the flux and stage kernels run over tile
+    lists (``_kernels.py``, Tiles), set by ``set_tiles``; not with
+    ``turbulence``, ``secondary_flow`` or an ``Rp`` edge. ``TileSchedule``
+    (``_tiles.py``) steps only the tiles still changing, for the steady
+    state; ``tile_change`` rate | net is its activity test (``_tiles.py``;
+    net adds ``tile_href``, ``tile_rref`` (n) and ``tile_in_s``).
 
 Boundaries: every face of an active cell whose D4 neighbour is outside a
 non-periodic edge or closed is a boundary face, acting by the u8 code of the
@@ -56,21 +99,50 @@ carries exactly the discharge; each face then imposes its share as its mass
 flux (``fusw_inflow_face``, ``_boundary.py``). Lines are set after
 ``initialize``, which clears them.
 
+Edges (``edges``): ``initialize()`` adds the cells of the ``O`` faces to
+``outlet_mask``, runs the grid codes, then gives every edge cell the code
+and face bits of its units and makes one inflow line per ``I`` / ``R``
+unit (``set_inflow_line`` is then unavailable). ``set_edge(unit,
+**options)`` (unit: an edge letter or a segment number) sets the options of
+a unit at any time: ``O``: ``law`` and the per-cell law parameters
+(``stage``, ``outlet_slope``, ``outlet_manning``, ``rating_a``,
+``rating_b``, ``rating_eta0``; written over the unit's cells, field
+parameters only); ``I``: ``q``, ``slope`` (None: measured), ``slope_cells``,
+``slope_min``; ``R``: those and ``mode``, ``factor``, ``source``;
+``Rp``: ``mode``, ``factor``, ``q``. ``edge_flux()``: per unit, the water
+out / in of the last step (m3/s), the cumulative out / in volume (m3) and,
+for inflow units, the imposed discharge and the slope of its line, for
+``Rp`` units the discharge that entered (wrap faces plus added water).
+
 Parameters (f32; per-cell ones accept a scalar or an (ny, nx) array):
 ``rain`` (m/s), ``source`` (m3/s per cell), ``inflow`` (``inflow_unit``),
 ``stage`` (imposed water surface, m), ``outlet_slope``, ``outlet_manning``,
 ``rating_a`` / ``rating_b`` / ``rating_eta0``, ``friction_coefficient``,
-Green-Ampt ``ks``, ``kc``, ``dtheta``, ``psi``, ``zcrust``, ``imax``;
-scalars ``gravity``, ``cfl``, ``dt``, ``dt_max`` (<= 0: cfl dx), ``he_ca``,
+Green-Ampt ``ks``, ``kc``, ``dtheta``, ``psi``, ``zcrust``, ``imax``,
+eddy viscosity ``nu0`` (m2/s, added to every model), ``elder_lambda``;
+scalars ``gravity``, ``cfl``, ``dt``, ``dt_max`` (<= 0: cfl dx),
+``redo_tolerance`` (order 2, ``time_step="cfl"``: relative excess of dt
+over the CFL dt of the intermediate state accepted without a redo, default
+0; 1e-5 skips the redos of f32 rounding-level excesses), ``he_ca``,
 ``ve_ca``, ``ie_ca``, ``epsilon``, ``newton_iterations``,
-``record_interval``, ``rho`` (water density of the shear stress). Rain,
-inflow and sources are multiplied by their time factor.
+``record_interval``, ``rho`` (water density of the shear stress),
+``slope_x`` / ``slope_y`` (driving slope: body force g h slope on the x / y
+discharge, e.g. a periodic reach on a detrended bed), ``smagorinsky_cs``,
+``karman``, ``mixing_cm``, ``mixing_cb``, ``beta_c`` (secondary-flow
+correction coefficient, 0: no momentum effect), ``secondary_umin``,
+``local_dt_ratio`` (cap of the local time step, ``time_stepping``). Rain,
+inflow and sources are multiplied by their time factor. The parameters of
+an optional term exist only with it on (``infiltration``: ``ks`` to
+``imax`` and ``ie_ca``; ``turbulence``: ``nu0`` and those of the model;
+``secondary_flow``: ``beta_c``, ``secondary_umin``); elsewhere the program
+has no such attribute and a constructor value for one is ignored.
 
 Use: set ``z``, then ``initialize()`` (zeros h, u, v, the infiltrated depth,
 time and budget, sets the boundary codes and face masks), optionally set
 h, u, v, ``boundary_type`` and ``boundary_faces``, then ``run(n)`` / ``run_until(t)``. Monitoring:
 ``field(name)``, ``face_flux(axis)``, ``budget()``, ``time``, ``dt``,
-``steps``, ``set_probes``, ``records()``; bed shear stress on request,
+``steps``, ``set_probes``, ``records()``, ``secondary_angle()`` (deviation
+of the bed shear stress by the secondary flow); bed shear stress on request,
 per cell ``shear_stress(method)`` and per face ``face_shear_stress(method)``
 (method friction | surface, ``_shear.py``), Froude number ``froude()`` /
 ``face_froude()`` and acceleration ratio ``acceleration_ratio(steps)`` /
@@ -91,18 +163,20 @@ from ._boundary import INFLOW_UNITS
 from ._common import (
     B_FACE, BOUNDARY_CODES, C_DT, C_T_END, C_TIME, FACE_TERMS, K_CFL_ERROR,
     K_REC_BASE, K_REC_OVERFLOW, K_STEP, K_TOTAL_RESTARTS, N_BUDGET, N_CLOCK,
-    N_CONTROL, N_FACE_TERMS, OUTLET_TYPES, PRECISIONS, SERIES, cupy_only,
+    FACE_BEDS, N_CONTROL, N_FACE_TERMS, OUTLET_TYPES, PRECISIONS, SERIES, cupy_only,
 )
-from ._friction import FRICTIONS
-from ._infiltration import INFILTRATIONS
 from . import _diagnostics as diag
+from . import _edges as edges_mod
+from ._edges import has_edges, has_rc, n_units
+from ._common import mean_flux, periodic, stored_face_bed, tile_geometry
 from ._kernels import (
-    bind_plan, codes_factory, diagnostic_factory, prepare_factory, record_width,
-    shear_factory, step_factory,
+    PARAM_ALIAS, codes_factory, diagnostic_factory, prepare_factory, record_width,
+    shear_factory, step_factory, tile_change_factory, tile_check, tile_sync_factory,
 )
 from ._limiters import LIMITERS
 from ._riemann import FLUXES
 from ._shear import CELL_OUT, FACE_OUT, SHEAR_METHODS, SURFACE_SLOPES
+from ._terms import declare_terms
 
 SHAPE = (Dim("ny"), Dim("nx"))
 _VOLUMES = ("rain", "source", "infiltration", "sink", "threshold")
@@ -137,72 +211,81 @@ def _ratio(sx, sy, fx, fy):
 
 def fusw_builder(name="FuswProgram"):
     """ProgramBuilder holding the FuswProgram recipe (see the module
-    docstring); ``finish_fusw_program`` attaches the host methods to the
-    frozen class."""
+    docstring); ``freeze(bases=(FuswHost,))`` gives the program class."""
     b = ProgramBuilder(name)
     b.dim("ny").dim("nx")
+    # Grid and edges.
     b.config("ny").config("nx").config("dx", default=1.0)
-    b.config("boundary", choices=("normal", "periodic_EW", "periodic_NS"), default="normal")
+    b.config("boundary", choices=("normal", "periodic_EW", "periodic_NS", "periodic_EW_NS"),
+             default="normal")
     b.config("outlet", choices=("edge", "mask"), default="edge")
     b.config("nodata", choices=(False, True), default=False)
+    b.config("edges", default=None)
+    b.config("segments", default=())
+    b.config("rp_drop_ns", default=0.0)
+    b.config("rp_drop_ew", default=0.0)
+    # Scheme (the physics terms: declare_terms).
+    b.config("mass_flux_mean", choices=(False, True), default=False)
     b.config("precision", choices=tuple(PRECISIONS), default="f32")
     b.config("order", choices=(1, 2), default=2)
-    b.config("reconstruction", choices=("muscl",), default="muscl")
     b.config("limiter", choices=LIMITERS, default="minmod")
     b.config("flux", choices=FLUXES, default="hll")
-    b.config("friction", choices=FRICTIONS, default="manning")
-    b.config("infiltration", choices=INFILTRATIONS, default="none")
+    b.config("face_bed", choices=FACE_BEDS, default="max")
+    b.config("bed_frame", choices=("absolute", "relative"), default="relative")
     b.config("time_step", choices=("cfl", "fixed"), default="cfl")
     b.config("max_restarts", default=2)
+    # Boundaries.
     b.config("outlet_type", choices=OUTLET_TYPES, default="neumann")
     b.config("inflow_unit", choices=INFLOW_UNITS, default="discharge")
-    b.config("series_interp", choices=("step", "linear"), default="step")
-    for name in SERIES:
-        b.config(f"{name}_series", default=0)
-    b.config("surface_slope", choices=SURFACE_SLOPES, default="gradient")
     b.config("inflow_lines", default=0)
     b.config("inflow_line_faces", default=0)
+    # Forcing in time.
+    for name in SERIES:
+        b.config(f"{name}_series", default=0)
+    b.config("series_interp", choices=("step", "linear"), default="step")
+    # Monitoring.
     b.config("n_probes", default=0)
     b.config("record_capacity", default=0)
+    b.config("surface_slope", choices=SURFACE_SLOPES, default="gradient")
+    # Steady-state acceleration.
+    b.config("time_stepping", choices=("global", "local"), default="global")
+    b.config("tiles", choices=(False, True), default=False)
+    b.config("tile_size", default=16)
+    b.config("tile_change", choices=("rate", "net"), default="rate")
 
     for name, value in (
             ("rain", 0.0), ("source", 0.0), ("inflow", 0.0), ("stage", 0.0),
             ("outlet_slope", 0.0), ("outlet_manning", 0.033),
-            ("rating_a", 0.0), ("rating_b", 1.5), ("rating_eta0", 0.0),
-            ("friction_coefficient", 0.033),
-            ("ks", 0.0), ("kc", 0.0), ("dtheta", 0.0), ("psi", 0.0),
-            ("zcrust", 0.0), ("imax", 0.0)):
+            ("rating_a", 0.0), ("rating_b", 1.5), ("rating_eta0", 0.0)):
         b.param(name, "auto", "f32", value=value, shape=SHAPE)
     for name, value in (
-            ("gravity", 9.81), ("cfl", 0.5), ("dt", 1.0e-3), ("dt_max", 0.0),
-            ("he_ca", 1.0e-12), ("ve_ca", 1.0e-12), ("ie_ca", 1.0e-8),
-            ("epsilon", 1.0e-13), ("rho", 1000.0)):
+            ("gravity", 9.81), ("cfl", 0.5), ("dt", 1.0e-3), ("dt_max", 0.0), ("redo_tolerance", 0.0),
+            ("he_ca", 1.0e-12), ("ve_ca", 1.0e-12),
+            ("epsilon", 1.0e-13), ("rho", 1000.0), ("local_dt_ratio", 10.0)):
         b.param(name, "auto", "f32", value=value)
     b.param("newton_iterations", "auto", "i32", value=100)
     b.param("record_interval", "auto", "i32", value=100)
+    declare_terms(b, SHAPE)
 
     order2 = lambda config: int(config["order"]) == 2
-    infiltrates = lambda config: config["infiltration"] != "none"
+    # reset: the value of the data at initialize() (reset_data).
     b.data("z", _real, SHAPE, role="input", shape_source=True)
     for name in ("h", "u", "v"):
-        b.data(name, _real, SHAPE, role="state")
+        b.data(name, _real, SHAPE, role="state", reset=0)
     for name in ("hs", "us", "vs"):
-        b.data(name, _real, _if(order2, _cells), role="internal")
+        b.data(name, _real, _if(order2, _cells), role="internal", reset=0)
     for name in ("fx1", "fx2", "fx3"):
-        b.data(name, _real, (Dim("ny"), Dim("nx") + 1), role="internal")
+        b.data(name, _real, (Dim("ny"), Dim("nx") + 1), role="internal", reset=0)
     for name in ("fy1", "fy2", "fy3"):
-        b.data(name, _real, (Dim("ny") + 1, Dim("nx")), role="internal")
-    b.data("zx", _real, _if(order2, lambda c: (c["ny"], c["nx"] + 1)), role="internal")
-    b.data("zy", _real, _if(order2, lambda c: (c["ny"] + 1, c["nx"])), role="internal")
-    b.data("infiltrated", _real, _if(infiltrates, _cells), role="output")
-    b.data("infiltrated_stage", _real,
-           _if(lambda c: infiltrates(c) and order2(c), _cells), role="internal")
+        b.data(name, _real, (Dim("ny") + 1, Dim("nx")), role="internal", reset=0)
+    b.data("zx", _real, _if(stored_face_bed, lambda c: (c["ny"], c["nx"] + 1)), role="internal", reset=0)
+    b.data("zy", _real, _if(stored_face_bed, lambda c: (c["ny"] + 1, c["nx"])), role="internal", reset=0)
     b.data("boundary_type", "u8", SHAPE, role="input")
-    b.data("boundary_faces", "u8", SHAPE, role="input")
-    b.data("clock", "f64", (N_CLOCK,), role="internal")
-    b.data("control", "u32", (N_CONTROL,), role="internal")
-    b.data("budget", "f64", (N_BUDGET,), role="internal")
-    b.data("budget_step", "f64", (N_BUDGET,), role="internal")
+    b.data("boundary_faces", "u8", SHAPE, role="input", reset=15)
+    b.data("clock", "f64", (N_CLOCK,), role="internal", reset=0)
+    b.data("control", "u32", (N_CONTROL,), role="internal", reset=0)
+    b.data("budget", "f64", (N_BUDGET,), role="internal", reset=0)
+    b.data("budget_step", "f64", (N_BUDGET,), role="internal", reset=0)
     for name in SERIES:
         b.data(f"{name}_table", "f64",
                lambda config, name=name: (int(config[f"{name}_series"]), 2), role="internal")
@@ -221,17 +304,45 @@ def fusw_builder(name="FuswProgram"):
         b.data(name, _real, (Dim("ny") + 1, Dim("nx")), lifetime="temp")
     lines = lambda config: int(config["inflow_lines"])
     b.data("line_cells", "i32", lambda config: (_line_capacity(config) if lines(config) else 0,),
-           role="internal")
+           role="internal", reset=0)
     b.data("line_offsets", "i32", lambda config: (lines(config) + 1 if lines(config) else 0,),
-           role="internal")
-    for name in ("line_q", "line_slope", "line_last"):
-        b.data(name, "f64", lambda config: (lines(config),), role="internal")
+           role="internal", reset=0)
+    for name in ("line_q", "line_slope"):
+        b.data(name, "f64", lambda config: (lines(config),), role="internal", reset=0)
+    b.data("line_last", "f64", lambda config: (lines(config),), role="internal", reset=-1)
+    b.data("line_series", "i32", lambda config: (lines(config),), role="internal", reset=1)
     for name in ("inflow_q", "inflow_depth"):
-        b.data(name, _real, _if(lambda config: lines(config) > 0, _cells), role="internal")
+        b.data(name, _real, _if(lambda config: lines(config) > 0, _cells), role="internal", reset=0)
+    b.data("fx1m", _real, (Dim("ny"), Dim("nx") + 1), role="internal", when=mean_flux, reset=0)
+    b.data("fy1m", _real, (Dim("ny") + 1, Dim("nx")), role="internal", when=mean_flux, reset=0)
+    b.data("edge_index", "i32", lambda config: (2 * (int(config["nx"]) + int(config["ny"])),),
+           role="internal", when=has_edges)
+    b.data("edge_meta", "i32", lambda config: (n_units(config) * edges_mod.N_META,),
+           role="internal", when=has_edges)
+    b.data("edge_param", "f64", lambda config: (n_units(config) * edges_mod.N_PARAM,),
+           role="internal", when=has_edges)
+    b.data("edge_state", "f64", lambda config: (n_units(config) * edges_mod.N_STATE,),
+           role="internal", when=has_edges, reset=0)
+    for name in ("edge_out_pos", "rc_pattern"):
+        b.data(name, "f64", lambda config: (2 * (int(config["nx"]) + int(config["ny"])),),
+               role="internal", when=has_rc, reset=0)
+    tiled = lambda config: tile_geometry(config) is not None
+    n_tiles = lambda config: (tile_geometry(config)[1] * tile_geometry(config)[2],)
+    b.data("tile_list", "i32", n_tiles, role="internal", when=tiled)
+    b.data("tile_sync", "i32", n_tiles, role="internal", when=tiled)
+    b.data("tile_near", "i32", n_tiles, role="internal", when=tiled)
+    b.data("tile_rate", "f32", n_tiles, role="internal", when=tiled)
+    b.data("tile_count", "u32", (4,), role="internal", when=tiled)
+    net = lambda config: tiled(config) and config["tile_change"] == "net"
+    b.data("tile_href", _real, SHAPE, role="internal", when=net)
+    b.data("tile_rref", "f32", SHAPE, role="internal", when=net, reset=0)
+    b.data("tile_in_s", "u8", n_tiles, role="internal", when=net)
+    b.data("dt_local", _real, SHAPE, role="internal",
+           when=lambda config: config["time_stepping"] == "local")
     b.data("probe_index", "i32", lambda config: (int(config["n_probes"]),), role="internal")
     b.data("records", "f64",
            lambda config: (int(config["record_capacity"]), record_width(config)),
-           role="internal")
+           role="internal", reset=0)
 
     def grid_structure(be, *, boundary, outlet, nodata, **_):
         cupy_only(be)
@@ -247,36 +358,182 @@ def fusw_builder(name="FuswProgram"):
     b.bundle("grid", grid_structure, grid_parameters, dims=("nx", "ny"),
              config=("dx", "boundary", "outlet", "nodata"))
 
-    b.add("_step", step_factory, bind=bind_plan)
-    b.add("_prepare", prepare_factory, bind=bind_plan)
-    b.add("_codes", codes_factory, bind=bind_plan)
+    for name, factory in (("_step", step_factory), ("_prepare", prepare_factory),
+                          ("_codes", codes_factory), ("_tile_sync", tile_sync_factory),
+                          ("_tile_change", tile_change_factory),
+                          ("_edge_prime", edges_mod.edge_prime_factory)):
+        b.add(name, factory, alias=PARAM_ALIAS)
     for location in ("cell", "face"):
         for method in SHEAR_METHODS:
-            b.add(f"_tau_{location}_{method}", shear_factory(location, method), bind=bind_plan)
+            b.add(f"_tau_{location}_{method}", shear_factory(location, method), alias=PARAM_ALIAS)
     for name, kernel in (("_froude_cell", diag.froude_cell_kernel),
                          ("_froude_face", diag.froude_face_kernel),
                          ("_acc_cell", diag.acceleration_cell_kernel),
                          ("_acc_face", diag.acceleration_face_kernel)):
-        b.add(name, diagnostic_factory(kernel), bind=bind_plan)
+        b.add(name, diagnostic_factory(kernel), alias=PARAM_ALIAS)
     return b
 
 
-def finish_fusw_program(program):
-    """Attach the FuswProgram host methods to the frozen ``program``."""
+class FuswHost:
+    """Host methods of FuswProgram (see the module docstring), the base of
+    the class frozen from ``fusw_builder``."""
+
+    def __init__(self, be, pool=None, **options):
+        super().__init__(be, pool, **edges_mod.edge_options(None, options))
+        if tile_geometry(self._config) is not None:
+            tile_check(self._config)
+        plan = None
+        if self.edges is not None:
+            plan = edges_mod.parse_edges(self.edges, self.segments, self.nx, self.ny)
+        object.__setattr__(self, "_edge_plan", plan)
+        object.__setattr__(self, "_edge_opts", None if plan is None
+                           else edges_mod.default_options(plan, self.outlet_type))
+        object.__setattr__(self, "_edge_ready", False)
 
     def initialize(self):
         """Zero h, u, v, the infiltrated depth, time, budget and recording;
-        boundary codes from the grid; time factors at t = 0."""
-        for name in ("h", "u", "v", "hs", "us", "vs", "infiltrated",
-                     "infiltrated_stage", "clock", "control", "budget",
-                     "budget_step", "records", "fx1", "fx2", "fx3",
-                     "fy1", "fy2", "fy3", "zx", "zy", "line_cells",
-                     "line_offsets", "line_q", "line_slope", "inflow_q", "inflow_depth"):
-            self._handle(name).array.fill(0)
-        self._handle("line_last").array.fill(-1)
-        self._handle("boundary_faces").array.fill(15)
+        boundary codes from the grid (and the edges); time factors at t = 0;
+        every tile in the lists (``tiles``)."""
+        plan = self._edge_plan
+        if plan is not None:
+            mask = self.outlet_mask.to_numpy().copy().ravel()
+            for u, lt in enumerate(plan.letters):
+                if lt == "O":
+                    mask[plan.cells[u]] = 1
+            self.outlet_mask.from_numpy(mask.reshape(self.ny, self.nx))
+        self.reset_data()
         self._codes()
+        if plan is not None:
+            cells, offsets = edges_mod.line_tables(plan, int(self.inflow_line_faces),
+                                                   int(self.inflow_lines))
+            self._handle("line_cells").from_numpy(cells)
+            self._handle("line_offsets").from_numpy(offsets)
+            self._handle("line_series").array.fill(0)
+            self._handle("edge_index").from_numpy(plan.index)
+            object.__setattr__(self, "_edge_ready", True)
+            self._push_edges()
+            self._edge_prime()
         self._prepare()
+        if tile_geometry(self._config) is not None:
+            self.set_tiles()
+
+    def set_tiles(self, stage=None, flux=None):
+        """Tile lists of the step (``tiles``): ``stage`` the ids of the tiles
+        advanced (S) or a bool mask of ty x tx tiles, ``flux`` ids of other
+        tiles whose faces are also
+        evaluated; ids t = tile row * tx + tile column, ty x tx tiles of
+        ``tile_size`` cells (``_kernels.tile_geometry``); None: every tile.
+        The flux list F is S, its east and south neighbour tiles (they hold
+        the east / south faces of S; across a periodic wrap, the first tile
+        column / row) and ``flux``; the step is launched over F (run-time
+        extent "tiles"). With order 2 the stage state of the tiles outside S
+        is set to their state; call it again after writing h, u or v outside
+        the step. Returns the number of tiles in S."""
+        import cupy as cp
+
+        geo = tile_geometry(self._config)
+        if geo is None:
+            raise ValueError("set_tiles needs tiles")
+        n = geo[1] * geo[2]
+        tiles = self._handle("tile_list").array
+        count = self._handle("tile_count").array
+        if stage is None:
+            tiles[:] = cp.arange(n, dtype=cp.int32)
+            count[:3] = cp.asarray((n, n, 0), dtype=cp.uint32)
+            self.set_extent("tiles", n)
+            return n
+        stage = cp.asarray(stage)
+        if stage.dtype == cp.bool_:
+            if stage.size != n:
+                raise ValueError(f"set_tiles: a stage mask needs {n} tiles, got {stage.size}")
+            s = stage.reshape(-1).copy()
+        else:
+            s = cp.zeros(n, dtype=cp.bool_)
+            s[stage.astype(cp.int64)] = True
+        grid = s.reshape(geo[1], geo[2])
+        f = s.copy()
+        fg = f.reshape(geo[1], geo[2])
+        fg[:, 1:] |= grid[:, :-1]
+        fg[1:, :] |= grid[:-1, :]
+        px, py = periodic(self._config)
+        if px:
+            fg[:, 0] |= grid[:, -1]
+        if py:
+            fg[0, :] |= grid[-1, :]
+        if flux is not None:
+            f[cp.asarray(flux, dtype=cp.int64)] = True
+        ids_s = cp.flatnonzero(s).astype(cp.int32)
+        ids_x = cp.flatnonzero(f & ~s).astype(cp.int32)
+        tiles[: ids_s.size] = ids_s
+        tiles[ids_s.size: ids_s.size + ids_x.size] = ids_x
+        frozen = cp.flatnonzero(~s).astype(cp.int32) if int(self.order) == 2 else s[:0]
+        sync = frozen.size > 0
+        if sync:
+            self._handle("tile_sync").array[: frozen.size] = frozen
+        count[:3] = cp.asarray((ids_s.size + ids_x.size, ids_s.size, frozen.size if sync else 0),
+                               dtype=cp.uint32)
+        self.set_extent("tiles", max(1, ids_s.size + ids_x.size))
+        if sync:
+            self.set_extent("tile_sync", frozen.size)
+            self._tile_sync()
+        return int(ids_s.size)
+
+    def _push_edges(self):
+        """Edge options to the device: codes, face bits, unit tables."""
+        plan = self._edge_plan
+        codes = self._handle("boundary_type").to_numpy()
+        faces = self._handle("boundary_faces").to_numpy()
+        edges_mod.boundary_tables(plan, self._edge_opts, codes, faces)
+        self._handle("boundary_type").from_numpy(codes)
+        self._handle("boundary_faces").from_numpy(faces)
+        meta, param = edges_mod.device_tables(plan, self._edge_opts)
+        self._handle("edge_meta").from_numpy(meta)
+        self._handle("edge_param").from_numpy(param)
+
+    def set_edge(self, unit, **options):
+        """Options of an edge unit (an edge letter or a segment number; see
+        the module docstring); outlet law parameters are written over the
+        unit's cells."""
+        plan = self._edge_plan
+        if plan is None:
+            raise ValueError("set_edge needs edges")
+        u = plan.unit(unit)
+        fields = edges_mod.update_options(plan, self._edge_opts, u, dict(options))
+        for name, value in fields.items():
+            accessor = getattr(self, name)
+            try:
+                array = accessor.to_numpy().copy().ravel()
+            except Exception as exc:
+                raise ValueError(f"set_edge: {name!r} must be a field parameter (give an "
+                                 "(ny, nx) array to the constructor)") from exc
+            array[plan.cells[u]] = value
+            accessor.from_numpy(array.reshape(self.ny, self.nx))
+        if self._edge_ready:
+            self._push_edges()
+
+    def edge_flux(self):
+        """Per unit (edge letter or segment number): ``out`` / ``in`` water
+        of the last step (m3/s), ``volume_out`` / ``volume_in`` (m3,
+        cumulative) and, for ``I`` / ``R`` units, ``q`` (discharge imposed
+        on the line, m3/s) and ``slope``; for ``Rp`` units ``q``, the
+        discharge that entered through the edge with the added water."""
+        plan = self._edge_plan
+        if plan is None:
+            raise ValueError("edge_flux needs edges")
+        st = self._handle("edge_state").to_numpy().reshape(plan.n_units, edges_mod.N_STATE)
+        out = {}
+        for u, lt in enumerate(plan.letters):
+            row = {"letter": lt, "out": float(st[u, edges_mod.S_OUT]),
+                   "in": float(st[u, edges_mod.S_IN]),
+                   "volume_out": float(st[u, edges_mod.S_VOL_OUT]),
+                   "volume_in": float(st[u, edges_mod.S_VOL_IN])}
+            if lt in edges_mod.INFLOW:
+                row["q"] = float(st[u, edges_mod.S_Q])
+                row["slope"] = float(st[u, edges_mod.S_SLOPE])
+            elif lt == "Rp":
+                row["q"] = float(st[u, edges_mod.S_Q])
+            out[plan.name(u)] = row
+        return out
 
     def run(self, n=1):
         """Advance ``n`` steps; raise on a CFL violation (fixed time step)."""
@@ -305,8 +562,10 @@ def finish_fusw_program(program):
 
     def field(self, name):
         """Cell field as numpy: h, u, v, eta (z + h), qx (h u), qy (h v),
-        q (|h u|, m2/s), Q (q dx, m3/s) or infiltrated."""
-        if name in ("h", "u", "v", "infiltrated", "z"):
+        q (|h u|, m2/s), Q (q dx, m3/s), infiltrated, nu (eddy viscosity
+        of the last flux evaluation, m2/s; ``turbulence``) or spiral (spiral
+        motion intensity I, m/s; ``secondary_flow``)."""
+        if name in ("h", "u", "v", "infiltrated", "z", "nu", "spiral"):
             return self._get_array(name)
         h, u, v = (self._get_array(k) for k in ("h", "u", "v"))
         if name == "eta":
@@ -322,18 +581,26 @@ def finish_fusw_program(program):
             return q * self.dx
         raise ValueError(f"unknown field {name!r}")
 
-    def face_flux(self, axis="x", volumetric=False):
+    def face_flux(self, axis="x", volumetric=False, mean=False):
         """Mass flux of the last step's last flux evaluation (m2/s, or m3/s
         with ``volumetric``): x faces (ny, nx + 1) or y faces (ny + 1, nx),
-        positive towards +x / +row."""
-        out = self._get_array("fx1" if axis == "x" else "fy1")
+        positive towards +x / +row; ``mean``: the stage-averaged flux of the
+        step (order 2 with ``mass_flux_mean`` or ``edges``)."""
+        if mean and not mean_flux(self._config):
+            raise ValueError("face_flux(mean=True) needs order 2 with mass_flux_mean or edges")
+        if mean:
+            out = self._get_array("fx1m" if axis == "x" else "fy1m")
+        else:
+            out = self._get_array("fx1" if axis == "x" else "fy1")
         return out * self.dx if volumetric else out
 
     def budget(self):
         """Cumulative budget (see ``_common.py``): volumes rain, source,
         infiltration, sink, threshold and, per boundary code, the volume,
         momentum terms out; plus the stored volume and the balance error
-        rain + source - infiltration - sink - threshold - out - stored."""
+        rain + source - infiltration - sink - threshold - out - stored
+        (in f32 also the depth changes below the float spacing of h that
+        the update rounds away, see ``precision``)."""
         raw = self._handle("budget").to_numpy()
         out = {name: float(raw[k]) for k, name in enumerate(_VOLUMES)}
         faces = {}
@@ -402,6 +669,8 @@ def finish_fusw_program(program):
         sides N | W | E | S, one or one per cell) with the total
         ``discharge`` (m3/s) and the energy ``slope`` of its uniform-flow
         distribution; the cells take code inflow and only these faces."""
+        if self._edge_plan is not None:
+            raise ValueError("set_inflow_line: the lines belong to the edges (set_edge)")
         n_lines = int(self.inflow_lines)
         if not 0 <= int(k) < n_lines:
             raise ValueError(f"set_inflow_line: line must be in [0, {n_lines})")
@@ -419,7 +688,8 @@ def finish_fusw_program(program):
             raise ValueError("set_inflow_line: slope must be > 0")
         if not self.nodata:
             edge = {"N": rows == 0, "S": rows == self.ny - 1, "W": cols == 0, "E": cols == self.nx - 1}
-            periodic = {"periodic_EW": "WE", "periodic_NS": "NS"}.get(self.boundary, "")
+            periodic = {"periodic_EW": "WE", "periodic_NS": "NS",
+                        "periodic_EW_NS": "WENS"}.get(self.boundary, "")
             for side, at_edge in edge.items():
                 pick = sides == side
                 if np.any(pick & (~at_edge | (side in periodic))):
@@ -466,38 +736,13 @@ def finish_fusw_program(program):
             last[int(k)] = -1.0
             self._handle("line_last").from_numpy(last)
 
-    def _run_reading(self, name, outputs, inputs=None):
-        """Run sequence ``name`` once with fresh temporary buffers (those
-        named in ``inputs`` filled from numpy first) and return the named
-        temporaries as numpy before they go back to the pool."""
-        self._ensure_compiled(name)
-        state = self._states[name]
-        acquired = {}
-        try:
-            for temp, addrs in state.temp_plan:
-                spec = self._recipe.data[temp]
-                handle = self._pool.get_data(self._be.dtypes[self._dtype(temp)], self._device_shape(spec))
-                acquired[temp] = handle
-                for addr in addrs:
-                    state.compiled.swap(addr, handle)
-            for temp, array in (inputs or {}).items():
-                acquired[temp].from_numpy(np.ascontiguousarray(array).reshape(-1))
-            state.compiled()
-            return tuple(acquired[k].to_numpy().reshape(self._host_shape(k)) for k in outputs)
-        finally:
-            for (temp, addrs), placeholder in zip(state.temp_plan, state.placeholders):
-                for addr in addrs:
-                    state.compiled.swap(addr, placeholder)
-            for handle in acquired.values():
-                self._pool.release_data(handle)
-
     def shear_stress(self, method="friction"):
         """Bed shear stress per cell (Pa) of the current state, (tau_x,
         tau_y) as (ny, nx) arrays; ``method`` friction (friction law of the
         solver) | surface (rho g h water-surface slope); see ``_shear.py``."""
         if method not in SHEAR_METHODS:
             raise ValueError(f"shear_stress: method must be one of {SHEAR_METHODS}")
-        return self._run_reading(f"_tau_cell_{method}", CELL_OUT)
+        return self.read_sequence(f"_tau_cell_{method}", CELL_OUT)
 
     def face_shear_stress(self, method="friction"):
         """Bed shear stress per face (Pa) of the current state: ((tau_x,
@@ -505,17 +750,17 @@ def finish_fusw_program(program):
         (ny + 1, nx)); ``method`` as ``shear_stress``."""
         if method not in SHEAR_METHODS:
             raise ValueError(f"face_shear_stress: method must be one of {SHEAR_METHODS}")
-        fxx, fxy, fyx, fyy = self._run_reading(f"_tau_face_{method}", FACE_OUT)
+        fxx, fxy, fyx, fyy = self.read_sequence(f"_tau_face_{method}", FACE_OUT)
         return (fxx, fxy), (fyx, fyy)
 
     def froude(self):
         """Froude number |u| / sqrt(g h) per cell, (ny, nx), 0 when dry."""
-        return self._run_reading("_froude_cell", diag.FROUDE_CELL)[0]
+        return self.read_sequence("_froude_cell", diag.FROUDE_CELL)[0]
 
     def face_froude(self):
         """Froude number per face: (x faces (ny, nx + 1), y faces (ny + 1,
         nx)), from the averaged states on both sides (``_diagnostics.py``)."""
-        return self._run_reading("_froude_face", diag.FROUDE_FACE)
+        return self.read_sequence("_froude_face", diag.FROUDE_FACE)
 
     def _acceleration_inputs(self, steps):
         u0, v0, t0 = self.field("u"), self.field("v"), self.time
@@ -531,13 +776,13 @@ def finish_fusw_program(program):
         over ``steps`` time steps, which this call runs (the simulation
         advances); the rest is evaluated on the state after them."""
         inputs = self._acceleration_inputs(steps)
-        return self._run_reading("_acc_cell", diag.ACC_CELL, inputs)[0]
+        return self.read_sequence("_acc_cell", diag.ACC_CELL, inputs)[0]
 
     def face_acceleration_ratio(self, steps=1):
         """Acceleration ratio per face (x faces, y faces), as
         ``acceleration_ratio`` (runs ``steps`` time steps)."""
         inputs = self._acceleration_inputs(steps)
-        return self._run_reading("_acc_face", diag.ACC_FACE, inputs)
+        return self.read_sequence("_acc_face", diag.ACC_FACE, inputs)
 
     def acceleration_ratio_balance(self):
         """Acceleration ratio from the momentum balance du/dt + (u . grad) u
@@ -555,49 +800,44 @@ def finish_fusw_program(program):
         (fxx, fxy), (fyx, fyy) = self.face_shear_stress("friction")
         return _ratio(sxx, sxy, fxx, fxy), _ratio(syx, syy, fyx, fyy)
 
+    def secondary_angle(self):
+        """Deviation delta (rad) of the bed shear stress from the
+        depth-averaged velocity due to the secondary flow, per cell (ny,
+        nx), positive towards +e_n = (-v, u) / |U|: tan(delta) =
+        A I / |U|, A = (2 / kappa^2)(1 - alpha / 2), alpha = u* / (kappa |U|)
+        clamped to [0, 1/2], u* from the ``friction`` bed shear stress; 0
+        where |U| < ``secondary_umin`` or without ``secondary_flow``."""
+        if self.secondary_flow == "none":
+            return np.zeros((self.ny, self.nx))
+        kappa = float(self.karman.read())
+        rho = float(self.rho.read())
+        u, v, s = self.field("u"), self.field("v"), self.field("spiral")
+        speed = np.hypot(u, v)
+        tx, ty = self.shear_stress("friction")
+        moving = speed >= float(self.secondary_umin.read())
+        safe = np.where(moving, speed, 1.0)
+        alpha = np.clip(np.sqrt(np.hypot(tx, ty) / rho) / (kappa * safe), 0.0, 0.5)
+        a = 2.0 / kappa ** 2 * (1.0 - alpha / 2.0)
+        return np.where(moving, np.arctan(a * s / safe), 0.0)
+
     def _clock(self, index):
         return float(self._handle("clock").to_numpy()[index])
 
-    program.initialize = initialize
-    program.run = run
-    program.run_until = run_until
-    program.field = field
-    program.face_flux = face_flux
-    program.budget = budget
-    program.set_probes = set_probes
-    program.set_series = set_series
-    program.records = records
-    program._run_reading = _run_reading
-    program.set_inflow_line = set_inflow_line
-    program.set_line_discharge = set_line_discharge
-    program.froude = froude
-    program.face_froude = face_froude
-    program._acceleration_inputs = _acceleration_inputs
-    program.acceleration_ratio = acceleration_ratio
-    program.face_acceleration_ratio = face_acceleration_ratio
-    program.acceleration_ratio_balance = acceleration_ratio_balance
-    program.face_acceleration_ratio_balance = face_acceleration_ratio_balance
-    program.shear_stress = shear_stress
-    program.face_shear_stress = face_shear_stress
-    program._clock = _clock
-    program.time = property(lambda self: self._clock(C_TIME))
-    program.last_dt = property(lambda self: self._clock(C_DT))
-    program.steps = property(lambda self: int(self._handle("control").to_numpy()[K_STEP]))
-    program.restarts = property(
-        lambda self: int(self._handle("control").to_numpy()[K_TOTAL_RESTARTS]))
-    program.outlet_mask = property(
-        lambda self: GridMaskAccessor(self, "OUTLET_MASK", "outlet='mask'"))
-    program.nodata_mask = property(
-        lambda self: GridMaskAccessor(self, "NODATA_MASK", "nodata=True"))
-    return program
+    time = property(lambda self: self._clock(C_TIME), doc="Simulated time (s).")
+    last_dt = property(lambda self: self._clock(C_DT), doc="Time step of the last step (s).")
+    steps = property(lambda self: int(self._handle("control").to_numpy()[K_STEP]),
+                     doc="Steps run since initialize.")
+    restarts = property(lambda self: int(self._handle("control").to_numpy()[K_TOTAL_RESTARTS]),
+                        doc="First stages recomputed with a smaller dt since initialize.")
+    outlet_mask = property(lambda self: GridMaskAccessor(self, "OUTLET_MASK", "outlet='mask'"))
+    nodata_mask = property(lambda self: GridMaskAccessor(self, "NODATA_MASK", "nodata=True"))
 
 
 def build_fusw_program() -> type:
     """Build the FuswProgram class (see the module docstring)."""
-    return finish_fusw_program(fusw_builder().freeze())
+    return fusw_builder().freeze(bases=(FuswHost,))
 
 
 FuswProgram = build_fusw_program()
 
-__all__ = ["FuswProgram", "build_fusw_program", "fusw_builder",
-           "finish_fusw_program", "BOUNDARY_CODES"]
+__all__ = ["FuswProgram", "FuswHost", "build_fusw_program", "fusw_builder", "BOUNDARY_CODES"]

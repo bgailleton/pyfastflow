@@ -21,7 +21,7 @@ __device__ unsigned int {t}_hash_u32(unsigned int x) {{
     )
 
 
-def build_group(group, *, kind):
+def build_group(group, *, kind, periodic_x=False, periodic_y=False):
     """Compose the selected CuPy noise helpers onto ``group``."""
     t = f"pn{new_uid()}"
 
@@ -80,12 +80,14 @@ __device__ float {t}_grad(int hash_val, float dx, float dy) {{
     )
     perlin_at = _helper(
         f"""
-__device__ float {t}_perlin_at(float x, float y) {{
+__device__ float {t}_perlin_at(float x, float y, int wrap_x, int wrap_y) {{
     float x_floor = floorf(x);
     float y_floor = floorf(y);
 
-    int X = ((int)x_floor) & 255;
-    int Y = ((int)y_floor) & 255;
+    int X = ((int)x_floor) % wrap_x;
+    int Y = ((int)y_floor) % wrap_y;
+    if (X < 0) X += wrap_x;
+    if (Y < 0) Y += wrap_y;
 
     float x_local = x - x_floor;
     float y_local = y - y_floor;
@@ -93,14 +95,15 @@ __device__ float {t}_perlin_at(float x, float y) {{
     float u = $ctx.fade(x_local)$;
     float v = $ctx.fade(y_local)$;
 
-    int iX1 = (X + 1) & 255;
-    int A = $ctx.PERM.get(X)$ + Y;
-    int B = $ctx.PERM.get(iX1)$ + Y;
+    int iX1 = (X + 1) % wrap_x;
+    int iY1 = (Y + 1) % wrap_y;
+    int pX = $ctx.PERM.get(X & 255)$;
+    int pX1 = $ctx.PERM.get(iX1 & 255)$;
 
-    int iAA = A & 255;
-    int iAB = (A + 1) & 255;
-    int iBA = B & 255;
-    int iBB = (B + 1) & 255;
+    int iAA = (pX + Y) & 255;
+    int iAB = (pX + iY1) & 255;
+    int iBA = (pX1 + Y) & 255;
+    int iBB = (pX1 + iY1) & 255;
 
     int AA = $ctx.PERM.get(iAA)$;
     int AB = $ctx.PERM.get(iAB)$;
@@ -135,7 +138,9 @@ __device__ float {t}_at(int i) {{
 
     int octaves = $ctx.OCTAVES.get(0)$;
     for (int o = 0; o < octaves; ++o) {{
-        total += $ctx.perlin_at(x * current_frequency, y * current_frequency)$ * current_amplitude;
+        int wrap_x = {"(int)($ctx.FX.get(0)$ * current_frequency + 0.5f)" if periodic_x else "256"};
+        int wrap_y = {"(int)($ctx.FY.get(0)$ * current_frequency + 0.5f)" if periodic_y else "256"};
+        total += $ctx.perlin_at(x * current_frequency, y * current_frequency, wrap_x, wrap_y)$ * current_amplitude;
         max_value += current_amplitude;
         current_amplitude *= $ctx.PERSISTENCE.get(0)$;
         current_frequency *= 2.0f;

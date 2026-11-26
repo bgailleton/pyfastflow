@@ -192,3 +192,52 @@ def test_program_restores_temp_placeholder_after_run():
     assert prog._pool.stats()["in_use"] == 2  # persistent source + reserved placeholder
     prog.close()
     assert prog._pool.stats() == {"total": 0, "in_use": 0, "available": 0}
+
+
+class _Mesh:
+    """Stand-in structure: records its options and whether it was closed."""
+
+    def __init__(self, be, pool, *, size, tag):
+        self.size, self.tag, self.closed = size, tag, False
+
+    @property
+    def dims(self):
+        return {"n": self.size}
+
+    def close(self):
+        self.closed = True
+
+
+class _MeshHost:
+    @property
+    def a(self):
+        return "host"
+
+
+def _mesh_program():
+    from pyfastflow.core import REQUIRED
+
+    b = ProgramBuilder("MeshProgram").dim("n").config("n")
+    b.structure("mesh", _Mesh, options={"size": REQUIRED, "tag": "x"}, dims=lambda m: m.dims)
+    b.param("scale", "auto", "f32", value=2.0)
+    b.data("a", "f32", (Dim("n"),), role="state")
+    b.data("b", "f32", (Dim("n"),), role="state", when=lambda c: c["mesh"].tag == "x")
+    b.transfer("mesh", [("b", "mean"), ("a", lambda p: ("depth", p.mesh.size))])
+    return b.freeze(bases=(_MeshHost,))
+
+
+def test_program_owns_a_structure_and_lists_its_transfers():
+    ti.init(arch=ti.cpu)
+    P = _mesh_program()
+    with pytest.raises(ProgramError, match="required"):
+        P(Backend.from_name("taichi"))
+    prog = P(Backend.from_name("taichi"), size=5)
+    mesh = prog.mesh
+    assert isinstance(mesh, _Mesh) and prog.n == 5 and mesh.tag == "x"
+    assert prog.a == "host" and prog.accessor("a").shape == (5,)
+    assert [rule for _, rule in prog.transfer_fields("mesh")] == ["mean", ("depth", 5)]
+    prog.close()
+    assert mesh.closed
+    prog = P(Backend.from_name("taichi"), size=3, tag="y")
+    assert [rule for _, rule in prog.transfer_fields("mesh")] == [("depth", 3)]
+    prog.close()

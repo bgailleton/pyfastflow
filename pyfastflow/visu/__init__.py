@@ -161,3 +161,4 @@ def make_hillshade_kernel(be: Backend, hillshade_group: FrozenGroup) -> FrozenKe
 
 
 from .hillshade import HillshadeProgram, build_hillshade_program
+from .mesh import CellMesh, cell_edges, cell_mesh, mesh_weights, raster_mesh

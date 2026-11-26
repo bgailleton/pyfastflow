@@ -15,11 +15,9 @@ Author: B.G (11/2026)
 import cupy as cp
 import numpy as np
 
-from ..quadtree import DynamicQuadtree, transfer
+from ..quadtree import DynamicQuadtree, check_conditions, condition_flags, condition_names, footprint, split_priority, hold_flags, split_priority, transfer
 from ._convergence import ConvergenceRule
 from .relax import GraphFloodRelax
-
-CRITERIA = ("h", "speed", "u", "v")
 
 
 class WaterLeft:
@@ -78,16 +76,22 @@ class QuadtreeFlood:
         Finest cell side.
     rain : float
         Rain rate, in m/s.
-    levels : int
-        Starting uniform level; leaves have side ``dx * 2**levels``.
-    criterion : {"h", "speed", "u", "v"}
-        Quantity refined on, compared in absolute value. ``speed`` is
+    levels : int or ndarray
+        Starting uniform level, leaves having side ``dx * 2**levels``, or a
+        ``(ny, nx)`` level map.
+    max_level : int, optional
+        Coarsest level of the tree; defaults to ``levels``.
+    criterion : {"h", "q", "speed", "u", "v"} or sequence of them
+        Quantity refined on, compared in absolute value, see
+        :func:`pyfastflow.quadtree.condition_flags`. ``speed`` is
         ``Qo / (h * width)``; ``u`` and ``v`` are its x and y components along
-        the MFD weights.
-    threshold : float
-        A leaf is flagged for refinement at or above this value.
-    coarsen_below : float, optional
-        A leaf is flagged for coarsening below this value.
+        the MFD weights; ``q`` is speed times depth.
+    threshold : float or sequence
+        A leaf is flagged for refinement at or above this value, on any quantity.
+    coarsen_below : float or sequence, optional
+        A leaf is flagged for coarsening below this value, on every quantity.
+    refine_neighbours : bool, default=False
+        Flag the face neighbours of a leaf at or above a threshold as well.
     capacity : int, optional
         Largest leaf count; defaults to half the finest raster. Program cost
         follows this number, not the current leaf count.
@@ -99,17 +103,25 @@ class QuadtreeFlood:
     fast_cycles, fast_relaxation, fast_iterations
         Fast phase: refinements done without a steady-state check, the
         relaxation used for them and the iterations between them.
+    outlet_mask : ndarray, optional
+        Outlet cells for the tree; defaults to the domain edges.
+        :func:`pyfastflow.quadtree.footprint_outlets` gives the footprint's edges.
+    bed_percentile : float, optional
+        A leaf's bed is this percentile of its finest cells. ``None``: their mean.
+    nodata_mask : ndarray, optional
+        Non-zero marks a no-data cell, as does a NaN in ``dem``.
     """
 
-    def __init__(self, be, dem, dx, rain, *, levels=5, criterion="h", threshold=0.05,
-                 coarsen_below=None, capacity=None, manning=0.033, relaxation=0.1,
+    def __init__(self, be, dem, dx, rain, *, levels=5, max_level=None, criterion="h", threshold=0.05,
+                 coarsen_below=None, refine_neighbours=False, capacity=None, manning=0.033, relaxation=0.1,
                  solver="bottom_up", local_minima="carve_cordonnier",
                  iterations_per_check=20, tol=0.02, window=10, eps=0.01,
-                 fast_cycles=0, fast_relaxation=0.2, fast_iterations=5):
-        if criterion not in CRITERIA:
-            raise ValueError(f"criterion must be one of {CRITERIA}, got {criterion!r}")
-        dem = np.asarray(dem, dtype=np.float32)
-        self.be, self.criterion, self.threshold = be, criterion, float(threshold)
+                 fast_cycles=0, fast_relaxation=0.2, fast_iterations=5,
+                 outlet_mask=None, nodata_mask=None, bed_percentile=None):
+        check_conditions(criterion, threshold, coarsen_below)
+        dem, nodata = footprint(np.asarray(dem, dtype=np.float32), nodata_mask)
+        self.be, self.criterion, self.threshold = be, criterion, threshold
+        self.refine_neighbours = bool(refine_neighbours)
         self.coarsen_below = coarsen_below
         self.relaxation, self.iterations_per_check = float(relaxation), int(iterations_per_check)
         self.tol, self.window, self.eps = tol, window, eps
@@ -118,28 +130,87 @@ class QuadtreeFlood:
         self.rain, self.dx = float(rain), float(dx)
         self.pool = be.PoolCls()
         capacity = dem.size // 2 if capacity is None else int(capacity)
+        level_map = levels if isinstance(levels, np.ndarray) else np.full(dem.shape, levels, np.int32)
+        top = int(level_map.max()) if max_level is None else int(max_level)
+        options = {} if outlet_mask is None else {"outlet_mask": outlet_mask}
+        if nodata is not None:
+            options["nodata_mask"] = nodata
         self.tree = DynamicQuadtree(
-            be, self.pool, np.full(dem.shape, levels, np.int32), dx, levels,
-            topology="D4", capacity=capacity,
+            be, self.pool, level_map, dx, top, topology="D4", capacity=capacity, **options,
         )
+        dims = self.tree.dims
         self.gf = GraphFloodRelax(
             be, tree=self.tree, topology="D4", analytical_solver=solver,
-            mfd_local_minima=local_minima, precipitation=self.rain,
+            mfd_local_minima=local_minima, precipitation=np.full((dims["ny"], dims["nx"]), self.rain, np.float32),
             friction_coefficient=manning, **self.tree.dims,
         )
-        self.bed = transfer.FromRaster(dem)
+        self.bed = transfer.bed_raster(dem, nodata is not None, bed_percentile)
         self.gf.z.array[...] = self._padded_bed()
         self.gf.reset_h()
         self.stop_reason = None
+        self.left_unsplit = 0
         self.iterations = 0
         self._fresh = True
         self._warm = False
+        self.source_map = None
+        self.hold_map = None
+
+    def set_source(self, raster=None, hold=None):
+        """Set the discharge entering the domain, from the next solve on.
+
+        Parameters
+        ----------
+        raster : ndarray, shape (ny, nx), optional
+            Discharge per finest cell, in m3/s. ``None``: no source.
+        hold : ndarray, shape (ny, nx), optional
+            Non-zero cells: the leaves over them split down to level 0 at the
+            next refinement and never merge.
+        """
+        self.source_map = None if raster is None else transfer.FromRaster(np.asarray(raster, np.float32), "sum")
+        self.hold_map = None if hold is None else transfer.FromRaster(np.asarray(hold, np.float32), "max")
+        self._apply_source()
+        self._fresh = True
+
+    def set_rain(self, rain):
+        """Set the rain rate (m/s), from the next solve on: the steady state is sought again."""
+        self.rain = float(rain)
+        self._apply_source()
+        self._fresh = True
+
+    def _apply_source(self):
+        """A leaf rains its source over its area, on top of the rain."""
+        tree = self.tree
+        rate = cp.full(tree.capacity, self.rain, dtype=cp.float32)
+        if self.source_map is not None:
+            area = (self.dx * self.dx) * 4.0 ** tree.level.astype(cp.float64)
+            q = self.source_map.sample(tree, tree.level, tree.x, tree.y, cp.float64)
+            rate[: tree.n] += (q / area).astype(cp.float32)
+        dims = tree.dims
+        self.gf.precipitation.from_numpy(cp.asnumpy(rate).reshape(dims["ny"], dims["nx"]))
+
+    def source_total(self):
+        """Discharge entering the domain now, in m3/s."""
+        if self.source_map is None:
+            return 0.0
+        tree = self.tree
+        q = self.source_map.sample(tree, tree.level, tree.x, tree.y, cp.float64)
+        return float(q[tree.active].sum())
 
     def _padded_bed(self):
         tree = self.tree
         out = cp.zeros(tree.capacity, cp.float32)
         out[: tree.n] = self.bed.sample(tree, tree.level, tree.x, tree.y, cp.float32)
         return out
+
+    def reset(self):
+        """Back to dry on the current tree, with no fast phase, as no refinement will end it."""
+        self.gf.reset_h()
+        self.fast_cycles = 0
+        self.stop_reason = None
+        self.left_unsplit = 0
+        self.iterations = 0
+        self._fresh = True
+        self._warm = False
 
     @property
     def h(self):
@@ -170,24 +241,26 @@ class QuadtreeFlood:
         return (speed * (w[:, 4] + w[:, 5] - w[:, 2] - w[:, 3]),
                 speed * (w[:, 6] + w[:, 7] - w[:, 0] - w[:, 1]))
 
+    def quantity(self, name):
+        """Return the absolute value of a refinement quantity per current leaf."""
+        n = self.tree.n
+        if name == "h":
+            return cp.abs(self.h[:n])
+        if name == "speed":
+            return cp.abs(self.speed()[:n])
+        if name == "q":
+            return cp.abs(self.speed()[:n] * self.h[:n])
+        return cp.abs(self.velocity()[0 if name == "u" else 1][:n])
+
     def indicator(self):
-        """Return the absolute value of the refinement quantity per current leaf."""
-        if self.criterion == "h":
-            value = self.h
-        elif self.criterion == "speed":
-            value = self.speed()
-        else:
-            value = self.velocity()[0 if self.criterion == "u" else 1]
-        return cp.abs(value[: self.tree.n])
+        """Return the first refinement quantity per current leaf."""
+        return self.quantity(condition_names(self.criterion)[0])
 
     def flags(self):
         """Return the per-leaf update flags for the current state."""
-        value = self.indicator()
-        out = cp.zeros(self.tree.n, cp.int32)
-        if self.coarsen_below is not None:
-            out[value < self.coarsen_below] = -1
-        out[(value >= self.threshold) & (self.tree.level > 0)] = 1
-        return out
+        flags = condition_flags(self.tree, self.quantity, self.criterion, self.threshold, self.coarsen_below,
+                                self.refine_neighbours)
+        return flags if self.hold_map is None else hold_flags(self.tree, flags, self.hold_map)
 
     def advance(self):
         """Run one check's iterations; return ``(left, reason)``, see :class:`WaterLeft`."""
@@ -212,7 +285,8 @@ class QuadtreeFlood:
 
     def refine(self):
         """Apply the flags; return the number of leaves added, or ``None`` when none could be."""
-        flags = self.flags()
+        flags, self.left_unsplit = self.tree.fit_flags(self.flags(), lambda: split_priority(
+            self.tree, self.quantity, self.criterion, self.threshold, self.hold_map))
         before = self.tree.n
         self._fresh = True
         self.fast_cycles = max(self.fast_cycles - 1, 0)
@@ -224,8 +298,9 @@ class QuadtreeFlood:
             self.stop_reason = str(error)
             self.fast_cycles = 0
             return None
+        self._apply_source()
         if after == before:
-            self.stop_reason = "no leaf changed"
+            self.stop_reason = f"{self.left_unsplit} splits do not fit {self.tree.capacity} leaves" if self.left_unsplit else "no leaf changed"
             self.fast_cycles = 0
             return None
         return after - before

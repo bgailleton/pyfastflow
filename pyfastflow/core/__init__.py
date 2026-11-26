@@ -19,6 +19,8 @@ from .context import (
     ContractError,
     DataHandle,
     Dim,
+    REQUIRED,
+    Extent,
     FrozenError,
     FrozenGroup,
     FrozenHelper,

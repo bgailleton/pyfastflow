@@ -10,7 +10,9 @@ def hillslope_factory(be, bundles, config):
     Face diffusivity is the arithmetic mean of the adjacent fields, making
     the discrete internal flux antisymmetric.  Therefore the operator
     conserves volume on a closed active domain; fixed outlet cells are the
-    only permitted external source/sink.
+    only permitted external source/sink. On a raster the weight of a link is
+    ``1 / length**2``, over all its neighbours. On a tree it is
+    ``width / (length * area)``, over the slots sharing a face.
     """
     _cupy_only(be)
     n = int(config["nx"]) * int(config["ny"])
@@ -30,6 +32,12 @@ def hillslope_factory(be, bundles, config):
         }}''', domain=n,
     ).freeze()
 
+    tree = config["tree"]
+    if tree is None:
+        nk, weight = "$ctx.grid.N_NEIGHBOURS.get(0)$", "1.0f / (length * length)"
+    else:
+        nk, weight = str(tree.n_face_slots), "$ctx.grid.width(i, k)$ / (length * $ctx.grid.area(i)$)"
+
     def relax(name, src, dst):
         return KernelBuilder(
             f'''extern "C" __global__ void golem_diffusion_{name}(
@@ -44,13 +52,13 @@ def hillslope_factory(be, bundles, config):
                 float dt = fmaxf($ctx.DT.get(i)$, 0.0f);
                 float numerator = z0[i];
                 float denominator = 1.0f;
-                int nk = $ctx.grid.N_NEIGHBOURS.get(0)$;
+                int nk = {nk};
                 for (int k = 0; k < nk; ++k) {{
                     int j = $ctx.grid.neighbour(i, k)$;
                     if (j == -1) continue;
                     float dj = fmaxf($ctx.DIFFUSIVITY.get(j)$, 0.0f);
                     float length = $ctx.grid.dist(i, k)$;
-                    float a = dt * 0.5f * (di + dj) / (length * length);
+                    float a = dt * 0.5f * (di + dj) * {weight};
                     numerator += a * src[j];
                     denominator += a;
                 }}

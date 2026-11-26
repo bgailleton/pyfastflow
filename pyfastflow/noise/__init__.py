@@ -39,15 +39,20 @@ def _check_kind(kind: str) -> None:
         raise ValueError(f"make_noise_group: kind must be one of {sorted(_KINDS)}, got {kind!r}")
 
 
-def make_noise_group(be: Backend, *, kind: str = "perlin") -> FrozenGroup:
+def make_noise_group(be: Backend, *, kind: str = "perlin", periodic_x: bool = False,
+                     periodic_y: bool = False) -> FrozenGroup:
     """Return reusable white- or Perlin-noise helper structure.
 
     Bind its value parameters from ``make_noise_parameters`` and bind ``NX``
-    (and ``NY`` for Perlin) from the matching grid.
+    (and ``NY`` for Perlin) from the matching grid. ``periodic_x`` and
+    ``periodic_y`` wrap the Perlin lattice around the raster on that axis, for
+    a whole-number frequency; both are CuPy Perlin only.
     """
     be = require_backend(be)
     _check_kind(kind)
     blocks = _blocks_for(be)
+    if (periodic_x or periodic_y) and (kind != "perlin" or be.family != "cupy"):
+        raise ValueError("make_noise_group: periodic noise is CuPy Perlin only")
 
     group = GroupBuilder()
     group.param("NX")
@@ -62,7 +67,10 @@ def make_noise_group(be: Backend, *, kind: str = "perlin") -> FrozenGroup:
         group.param("OCTAVES")
         group.param("PERSISTENCE")
 
-    blocks.build_group(group, kind=kind)
+    if periodic_x or periodic_y:
+        blocks.build_group(group, kind=kind, periodic_x=periodic_x, periodic_y=periodic_y)
+    else:
+        blocks.build_group(group, kind=kind)
 
     share_leaf(group, "NX")
     share_leaf(group, "AMPLITUDE")

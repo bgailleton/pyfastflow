@@ -15,10 +15,11 @@ from .builder import (
 from .compile_shared import CompileError, CompiledKernel
 from .contract import ContractError
 from .errors import ParameterError, PyFastFlowError
+from .extent import Extent
 from .frozen import FrozenError, FrozenGroup, FrozenHelper, FrozenKernel, Node
 from .host_block import HostBlockBuilder
 from .parameter import Parameter
-from .program import Dim, ProgramBuilder
+from .program import REQUIRED, Dim, ProgramBuilder
 from .routine import CompiledRoutine, RoutineBuilder
 from .sequence import CompiledSequence, SequenceBuilder
 from .slot import BuildError, ProgramError, SlotKind
@@ -29,7 +30,7 @@ __all__ = [
     # builders
     "KernelBuilder", "HelperBuilder", "GroupBuilder", "HostBlockBuilder",
     "freeze_helper", "freeze_kernel",
-    "RoutineBuilder", "SequenceBuilder", "ProgramBuilder", "Dim",
+    "RoutineBuilder", "SequenceBuilder", "ProgramBuilder", "REQUIRED", "Dim", "Extent",
     # frozen node + compiled results
     "Node", "FrozenKernel", "FrozenHelper", "FrozenGroup", "SlotKind",
     "CompiledKernel", "CompiledRoutine", "CompiledSequence", "new_uid",

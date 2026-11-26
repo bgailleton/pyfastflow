@@ -197,6 +197,28 @@ class CompiledRoutine:
         """Step names in launch order."""
         return [name for name, _ in self._steps]
 
+    @property
+    def extent_names(self) -> tuple:
+        """Names of the run-time extents (extent.py) its steps launch over."""
+        names = []
+        for _, compiled in self._steps:
+            for name in getattr(compiled, "extent_names", ()):
+                if name not in names:
+                    names.append(name)
+        return tuple(names)
+
+    def set_extent(self, name: str, count: int) -> "CompiledRoutine":
+        """Set run-time extent `name` to `count` entries on every step
+        launching over it (extent.py); raises when none does."""
+        hit = False
+        for _, compiled in self._steps:
+            if hasattr(compiled, "set_extent") and compiled.set_extent(name, count):
+                hit = True
+        if not hit:
+            raise BindError(f"set_extent: no step launches over extent {name!r} "
+                            f"(extents: {list(self.extent_names)})")
+        return self
+
     def swap(self, addr: "Address | str", buf: Any) -> "CompiledRoutine":
         """
         Re-point one step's DATA address at `buf`.
@@ -237,7 +259,10 @@ class CompiledRoutine:
         the buffers every step launched with when it was captured; graphs are
         kept per buffer key (`Backend.buffer_key` of every step's
         `launch_args()`), so a swap() to other buffers captures new ones, and
-        the GRAPH_KEYS most recently used keys are kept. Parameter values are
+        the GRAPH_KEYS most recently used keys are kept. A graph also holds
+        the launch sizes of its steps: within a buffer key, graphs are kept
+        per run-time extent value (`set_extent`, every value seen, as many as
+        the extents' bucketing allows). Parameter values are
         read by the kernels at run time and need no new capture. Otherwise,
         and on closure backends, the routine is called `n` times.
 
@@ -255,14 +280,15 @@ class CompiledRoutine:
         self._graphs[key] = graphs
         while len(self._graphs) > GRAPH_KEYS:
             self._graphs.pop(next(iter(self._graphs)))
+        sizes = tuple(getattr(compiled, "extent_entries", None) for _, compiled in self._steps)
         while n > 0:
             count = min(int(unroll), 1 << (n.bit_length() - 1))
-            replay = graphs.get(count)
+            replay = graphs.get((sizes, count))
             if replay is None:
                 def record(count=count):
                     for _ in range(count):
                         self()
-                replay = graphs[count] = be.capture(record)
+                replay = graphs[(sizes, count)] = be.capture(record)
             replay()
             n -= count
 

@@ -167,6 +167,7 @@ class CompiledKernel:
         block: Any = None,
         domain_addr: "Address | None" = None,
         extent: "int | None" = None,
+        dynamic: Any = None,
     ):
         self._bound = bound
         self._launch = launch
@@ -180,6 +181,10 @@ class CompiledKernel:
         # its iteration space.
         self._domain_addr = domain_addr
         self._extent = extent
+        # An Extent (extent.py): the launch is its entry count, set by
+        # set_extent(), times its `per` threads; None until set.
+        self._dynamic = dynamic
+        self._entries = None
         # This compiled kernel independently holds its
         # DATA bindings (swap() can re-point them after compile, so they are not
         # only the Bound's), refcounted here and released in close().
@@ -247,6 +252,24 @@ class CompiledKernel:
         for buf in self._data.values():
             _refcount(buf, -1)
 
+    @property
+    def extent_names(self) -> tuple:
+        """Names of the run-time extents this kernel launches over (extent.py)."""
+        return () if self._dynamic is None else (self._dynamic.name,)
+
+    @property
+    def extent_entries(self) -> "int | None":
+        """Entry count of this kernel's run-time extent (None: not set or none)."""
+        return self._entries
+
+    def set_extent(self, name: str, count: int) -> bool:
+        """Set run-time extent `name` to `count` entries (extent.py); False
+        when this kernel does not launch over it."""
+        if self._dynamic is None or self._dynamic.name != name:
+            return False
+        self._entries = self._dynamic.entries(count)
+        return True
+
     def launch_args(self) -> list:
         """The native buffers the next launch passes, in `data_order`."""
         # DATA is represented by a DataHandle throughout the bind graph. Only
@@ -262,6 +285,14 @@ class CompiledKernel:
 
         """
         args = self.launch_args()
+        if self._dynamic is not None:
+            if self._entries is None:
+                raise CompileError(f"launch: extent {self._dynamic.name!r} was never set (set_extent)")
+            if self._entries == 0:
+                return None
+            n = self._entries * int(self._dynamic.per)
+            b = self._block
+            return self._launch(*args, grid=((n + b - 1) // b,), block=(b,))
         if self._domain_addr is None and self._extent is None:
             return self._launch(*args)
         if self._extent is not None:

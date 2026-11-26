@@ -113,8 +113,15 @@ def make_mfd_topology(
     topology: str = "D8",
     diagonal_partition_correction: bool = False,
     quantized_weight: bool = False,
+    n_neighbours: int = 8,
+    width_weighted: bool = False,
 ) -> dict:
     """Return CuPy kernels that construct a persistent-MFD topology.
+
+    ``n_neighbours`` is the grid's slot count: above 8, the direction bitmask is
+    ``u32`` instead of ``u8``, see :func:`direction_mask`. ``width_weighted``
+    partitions flow by slope times ``grid.width(i, k)`` instead of slope alone,
+    for grids whose faces differ in length.
 
     ``surface`` routes on a depression-filled elevation plus a flat-distance
     field. ``cordonnier_rank`` instead consumes an SFD receiver graph after
@@ -163,12 +170,21 @@ def make_mfd_topology(
         topology=topology,
         diagonal_partition_correction=diagonal_partition_correction,
         quantized_weight=bool(quantized_weight),
+        n_neighbours=int(n_neighbours),
+        width_weighted=bool(width_weighted),
     )
     if method == "cordonnier_fill":
         out["receiver_fill"] = _cupy_mfd_topology.build_receiver_fill(
             n_flat=int(n_flat)
         )
     return out
+
+
+def direction_mask(n_slots: int) -> tuple:
+    """Return the dtype tag and CUDA type of a receiver bitmask of ``n_slots`` slots."""
+    from ._cupy_mfd_topology import direction_mask as mask
+
+    return mask(int(n_slots))
 
 
 def bind_mfd_receiver_rank(
@@ -342,8 +358,8 @@ def make_subset_mfd_accumulation(
     be = require_backend(be)
     if be.family != "cupy":
         raise ValueError("make_subset_mfd_accumulation is cupy-only")
-    if int(n_flat) < 1 or int(n_neighbours) not in (4, 8):
-        raise ValueError("subset MFD requires n_flat > 0 and 4 or 8 neighbours")
+    if int(n_flat) < 1 or int(n_neighbours) < 1:
+        raise ValueError("subset MFD requires n_flat > 0 and n_neighbours > 0")
     from . import _cupy_mfd_accum
 
     return _cupy_mfd_accum.build_persistent_subset_mfd(
@@ -361,8 +377,8 @@ def make_mfd_distance(
     be = require_backend(be)
     if be.family != "cupy":
         raise ValueError("make_mfd_distance is cupy-only")
-    if int(n_flat) < 1 or int(n_neighbours) not in (4, 8):
-        raise ValueError("MFD distance requires n_flat > 0 and 4 or 8 neighbours")
+    if int(n_flat) < 1 or int(n_neighbours) < 1:
+        raise ValueError("MFD distance requires n_flat > 0 and n_neighbours > 0")
     from ._cupy_mfd_distance import build_mfd_distance
 
     return build_mfd_distance(

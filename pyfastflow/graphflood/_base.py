@@ -32,6 +32,7 @@ Author: B.G (10/2026)
 
 from pyfastflow.core.context.program import Dim, ProgramBuilder
 from pyfastflow.core.context.slot import ProgramError
+from pyfastflow.flow import direction_mask
 from pyfastflow.flow._program_cupy import (
     _cupy_only, _grid_leaf_plan, _noop_factory, _reconstruct_epsilon_factory,
 )
@@ -39,6 +40,7 @@ from pyfastflow.grid import make_grid_group, make_grid_parameters
 from pyfastflow.grid._mask import GridMaskAccessor as _GridMaskAccessor
 
 from ._relax import _capped_local_analytical_update_factory, _warmup_update_plan
+from ._routing import n_slots
 from ._routing import (
     _accumulation_factory, _carve_topology_factory, _carve_topology_plan,
     _filled_topology_factory, _filled_topology_plan, _frontier_factory,
@@ -112,9 +114,11 @@ def graphflood_builder(name, *, supports_tree=False):
         b.data(data, "i32", (FLAT,), role="internal")
     for data in ("z_prime", "steepest_slope", "flow_width"):
         b.data(data, "f32", (FLAT,), role="internal")
-    b.data("weights", "f32", (8 * FLAT,), role="internal")
-    for data in ("is_border", "directions", "hydraulic_conditioned"):
+    b.data("weights", "f32",
+           lambda values: (max(8, n_slots(values)) * values["ny"] * values["nx"],), role="internal")
+    for data in ("is_border", "hydraulic_conditioned"):
         b.data(data, "u8", (FLAT,), role="internal")
+    b.data("directions", lambda config: direction_mask(n_slots(config))[0], (FLAT,), role="internal")
     for data in ("basin_saddle", "basin_outlet"):
         b.data(data, "i64", (FLAT,), role="internal")
     b.data("mfd_count", "i32", (3,), role="internal")
@@ -134,8 +138,6 @@ def graphflood_builder(name, *, supports_tree=False):
         if tree is not None:
             if (nx, ny) != (tree.capacity, 1):
                 raise ProgramError(f"tree: dims must be tree.dims {tree.dims}, got nx={nx}, ny={ny}")
-            if tree.n_neighbours > 8:
-                raise ProgramError("tree: GraphFlood stores 8 slots per cell, use a D4 tree")
             if topology != tree.topology:
                 raise ProgramError(f"tree: topology {topology!r} differs from the tree's {tree.topology!r}")
             if (dx, boundary, outlet, nodata) != (1.0, "normal", "edge", False):

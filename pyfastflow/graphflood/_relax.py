@@ -9,6 +9,7 @@ Author: B.G (10/2026)
 """
 
 from pyfastflow.core import KernelBuilder, RoutineBuilder
+from pyfastflow.flow import direction_mask
 from pyfastflow.flow._cupy_mfd_accum import persistent_grid_block
 from pyfastflow.flow._program_cupy import _cupy_only, _grid_leaf_plan
 
@@ -142,7 +143,7 @@ def _bottom_up_analytical_update_factory(be, bundles, config):
     prepare = KernelBuilder(
         f'''extern "C" __global__ void graphflood_reverse_prepare(
                 const float* z, const float* h,
-                const unsigned char* directions, int* remaining,
+                const {direction_mask(nk)[1]}* directions, int* remaining,
                 unsigned char* control, unsigned char* hydraulic_cut,
                 int* frontier, int* count) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -302,7 +303,7 @@ def _bottom_up_analytical_update_factory(be, bundles, config):
                     for (int k = 0; k < {nk}; ++k) {{
                         int donor = $ctx.grid.neighbour(u, k)$;
                         if (donor == -1) continue;
-                        if ((int)control[donor] != {nk - 1} - k) continue;
+                        if ((int)control[donor] != $ctx.grid.reverse(k)$) continue;
                         int old = atomicAdd(&remaining[donor], -1);
                         if (old == 1) {{
                             int sp = atomicAdd(&staged_n, 1);

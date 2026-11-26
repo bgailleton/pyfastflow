@@ -6,7 +6,7 @@ axis 0 (x, columns) holds k = 1, 2 and axis 1 (y, rows) k = 0, 3. Along an
 axis, the normal velocity is u on x and v on y, the tangential one the other
 component; "left" is the west or north side.
 
-``make_side(grid, ghost, real)`` returns a helper
+``make_side(grid, ghost, real, shift)`` returns a helper
 
     void fusw_side(const real* h, const real* u, const real* v,
                    const real* z, const unsigned char* code,
@@ -15,12 +15,13 @@ component; "left" is the west or north side.
                    real* hs, real* un, real* ut, real* zs)
 
 giving the state beyond face k of cell i: its D4 neighbour j when the grid
-has one (periodic edges wrap), else the ghost state of the boundary code of
-cell i when bit k of its face mask ``fmask`` is set, of a wall otherwise
+has one (periodic edges wrap; its bed is read in the frame of i, adding
+``shift(i, j)``, the device expression of ``_common.zoff``), else the
+ghost state of the boundary code of cell i when bit k of its face mask ``fmask`` is set, of a wall otherwise
 (``_boundary.py``; ``factor``: inflow time factor; the face count passed to
 the ghost counts the boundary faces selected by the mask).
 
-``make_axis(order, grid, side, limiter, real)`` returns a helper
+``make_axis(order, grid, side, limiter, real, relative=False)`` returns a helper
 
     void fusw_axis(const real* h, const real* u, const real* v,
                    const real* z, const unsigned char* code,
@@ -39,7 +40,11 @@ giving the reconstructed depth, velocities and bed of cell i on its left
       dh = L(dh1, dh2), dhz = L(dh1 + dz1, dh2 + dz2),
       h_r,l = h +- dh / 2, z_r = z + (dhz - dh) / 2, z_l = z + (dh - dhz) / 2,
       u_r = u + h_l du / (2 h), u_l = u - h_r du / (2 h)
-    (u +- du / 2 on a dry cell), du = L(du1, du2), the same for u_t.
+    (u +- du / 2 on a dry cell), du = L(du1, du2), the same for u_t;
+  - ``relative`` (order 2): zl, zr are the offsets (dh - dhz) / 2 and
+    (dhz - dh) / 2 from the bed of cell i, not the beds (no rounding to the
+    float spacing of z, 1.2e-4 m at 1000 m in f32), and the surface
+    differences are (h1 - h0) + (z1 - z0).
 
 Author: B.G (10/2026)
 """
@@ -49,7 +54,7 @@ from pyfastflow.core import FrozenHelper, HelperBuilder
 from ._common import literal
 
 
-def make_side(grid, ghost, real: str) -> FrozenHelper:
+def make_side(grid, ghost, real: str, shift) -> FrozenHelper:
     return (HelperBuilder(f'''
 __device__ void fusw_side(const {real}* h, const {real}* u, const {real}* v,
                           const {real}* z, const unsigned char* code,
@@ -62,7 +67,7 @@ __device__ void fusw_side(const {real}* h, const {real}* u, const {real}* v,
         *hs = h[j];
         *un = x_axis ? u[j] : v[j];
         *ut = x_axis ? v[j] : u[j];
-        *zs = z[j];
+        *zs = z[j] + {shift('i', 'j')};
         return;
     }}
     int opp = $ctx.grid.neighbour(i, 3 - k)$;
@@ -72,12 +77,12 @@ __device__ void fusw_side(const {real}* h, const {real}* u, const {real}* v,
     $ctx.ghost(
         ((fmask[i] >> k) & 1) ? (int)code[i] : 0, i, (k == 2 || k == 3) ? 1 : -1, h[i],
         x_axis ? u[i] : v[i], x_axis ? v[i] : u[i], z[i],
-        opp >= 0 ? z[opp] : z[i], dx, factor, faces, hs, un, ut, zs)$;
+        opp >= 0 ? z[opp] + {shift('i', 'opp')} : z[i], dx, factor, faces, hs, un, ut, zs)$;
 }}
 ''').compose("grid", grid).compose("ghost", ghost).freeze())
 
 
-def make_axis(order: int, grid, side, limiter, real: str) -> FrozenHelper:
+def make_axis(order: int, grid, side, limiter, real: str, relative: bool = False) -> FrozenHelper:
     c = literal(real)
     signature = f'''
 __device__ void fusw_axis(const {real}* h, const {real}* u, const {real}* v,
@@ -104,13 +109,14 @@ __device__ void fusw_axis(const {real}* h, const {real}* u, const {real}* v,
     {real} t1 = axis == 0 ? v[i] : u[i];
     {real} z1 = z[i];
     {real} dh = $ctx.limiter(h1 - h0, h2 - h1)$;
-    {real} dhz = $ctx.limiter(h1 - h0 + z1 - z0, h2 - h1 + z2 - z1)$;
+    {real} dhz = {"$ctx.limiter((h1 - h0) + (z1 - z0), (h2 - h1) + (z2 - z1))$" if relative else
+                  "$ctx.limiter(h1 - h0 + z1 - z0, h2 - h1 + z2 - z1)$"};
     {real} dn = $ctx.limiter(n1 - n0, n2 - n1)$;
     {real} dt = $ctx.limiter(t1 - t0, t2 - t1)$;
     *hr = h1 + dh * {c(0.5)};
     *hl = h1 - dh * {c(0.5)};
-    *zr = z1 + {c(0.5)} * (dhz - dh);
-    *zl = z1 + {c(0.5)} * (dh - dhz);
+    *zr = {"" if relative else "z1 + "}{c(0.5)} * (dhz - dh);
+    *zl = {"" if relative else "z1 + "}{c(0.5)} * (dh - dhz);
     if (h1 > {c(0)}) {{
         *unr = n1 + *hl * dn * {c(0.5)} / h1;
         *unl = n1 - *hr * dn * {c(0.5)} / h1;

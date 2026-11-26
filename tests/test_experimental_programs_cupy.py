@@ -611,3 +611,176 @@ def test_graphflood_particles_runs(topology, boundary):
         assert np.isfinite(result["residual"]) and result["cells"] > 0
     finally:
         flood.close()
+
+
+def test_perlin_periodic_wraps():
+    from pyfastflow.noise import PerlinNoiseProgram
+    be = Backend.from_name("cupy")
+    noise = PerlinNoiseProgram(be, nx=128, ny=64, frequency=4, octaves=1, amplitude=1.0, seed=3, boundary="periodic_EW")
+    noise.generate()
+    z = noise.noise.to_numpy()
+    noise.close()
+    seam = np.abs(z[:, 0] - z[:, -1]).max()
+    interior = np.abs(z[:, 1:] - z[:, :-1]).max()
+    assert seam <= 1.1 * interior
+    with pytest.raises(Exception, match="whole frequency"):
+        PerlinNoiseProgram(be, nx=16, ny=16, frequency=2.5, boundary="periodic_EW").generate()
+
+
+def _golem_tree(tree, initial):
+    be = tree._be
+    source = np.zeros((1, tree.capacity), np.float32)
+    source[0, : tree.n] = cp.asnumpy(tree.area)
+    golem = GolemNoSedProgram(
+        be, tree._pool, tree=tree, topology=tree.topology, source=source, **tree.dims,
+        uplift=1.0e-3, erodibility=1.0e-3, hillslope_diffusivity=0.0, dt=1.0, m=0.5, n=1.0,
+        newton_iterations=1, diffusion_iterations=4, local_minima="cordonnier_carve",
+    )
+    golem.z.array[...] = tree.from_raster(initial, mode="mean", dtype=cp.float32).reshape(1, -1)
+    return golem
+
+
+@pytest.mark.parametrize("kind", ["quadtree", "voronoi"])
+def test_golem_on_a_tree_drains_all_and_conserves_diffusion(kind):
+    from pyfastflow.quadtree import DynamicQuadtree
+    from pyfastflow.voronoi import Voronoi
+    be = Backend.from_name("cupy")
+    pool = be.PoolCls()
+    side = 64
+    yy, xx = np.mgrid[:side, :side].astype(np.float32)
+    initial = (0.1 * np.abs(yy - side / 2) + 0.3 * np.sin(xx * 2 * np.pi / side)).astype(np.float32)
+    levels = np.where(xx < side / 2, 0, 2).astype(np.int32)
+    if kind == "quadtree":
+        tree = DynamicQuadtree(be, pool, levels, 1.0, 2, topology="D8", boundary="periodic_EW", capacity=side * side)
+    else:
+        tree = Voronoi(be, pool, levels, 1.0, 2, jitter=0.5, boundary="periodic_EW", capacity=side * side, slots=16)
+    golem = _golem_tree(tree, initial)
+    try:
+        golem.initialize()
+        golem.route_and_accumulate()
+        area = cp.asnumpy(tree.area)
+        rec = golem.rec.to_numpy().ravel()[: tree.n]
+        q = golem.drainage_area.to_numpy().ravel()[: tree.n]
+        np.testing.assert_allclose(q[rec == np.arange(tree.n)].sum(), area.sum(), rtol=1.0e-5)
+        before = golem.z.to_numpy().ravel()[: tree.n].copy()
+        for _ in range(3):
+            golem.run_n_step()
+        after = golem.z.to_numpy().ravel()[: tree.n]
+        assert np.isfinite(after).all()
+        outlets = np.isin(np.arange(tree.n), np.flatnonzero(rec == np.arange(tree.n)))
+        np.testing.assert_allclose(after[outlets], before[outlets])
+    finally:
+        golem.close()
+        tree.close()
+
+
+@pytest.mark.parametrize("kind", ["quadtree", "voronoi"])
+def test_tree_hillslope_conserves_volume_without_outlet_exchange(kind):
+    from pyfastflow.quadtree import DynamicQuadtree
+    from pyfastflow.voronoi import Voronoi
+    be = Backend.from_name("cupy")
+    pool = be.PoolCls()
+    side = 64
+    levels = np.where(np.mgrid[:side, :side][1] < side / 2, 0, 2).astype(np.int32)
+    if kind == "quadtree":
+        tree = DynamicQuadtree(be, pool, levels, 2.0, 2, topology="D8", boundary="periodic_EW_NS", capacity=side * side)
+    else:
+        tree = Voronoi(be, pool, levels, 2.0, 2, jitter=0.5, boundary="periodic_EW_NS", capacity=side * side, slots=16)
+    golem = GolemNoSedProgram(be, pool, tree=tree, topology=tree.topology, **tree.dims, hillslope_diffusivity=0.5, dt=1.0,
+                              diffusion_iterations=40, local_minima="none")
+    try:
+        yy, xx = np.mgrid[:side, :side].astype(np.float32)
+        raster = (10.0 * np.sin(xx * 2 * np.pi / side) * np.cos(yy * 2 * np.pi / side)).astype(np.float32)
+        golem.z.array[...] = tree.from_raster(raster, mode="mean", dtype=cp.float32).reshape(1, -1)
+        area = cp.asnumpy(tree.area)
+        before = golem.z.to_numpy().ravel()[: tree.n].astype(np.float64)
+        golem.hillslope()
+        after = golem.z.to_numpy().ravel()[: tree.n].astype(np.float64)
+        assert np.ptp(after) < np.ptp(before)
+        assert abs((after - before) @ area) / area.sum() < 1.0e-4
+    finally:
+        golem.close()
+        tree.close()
+
+
+@pytest.mark.parametrize("kind", ["quadtree", "voronoi"])
+def test_linear_raster_rebuilds_a_plane_and_mesh_covers_the_domain(kind):
+    from pyfastflow.quadtree import DynamicQuadtree, distance_level_map
+    from pyfastflow.visu import cell_edges, cell_mesh, mesh_weights
+    from pyfastflow.voronoi import Voronoi
+    be = Backend.from_name("cupy")
+    pool = be.PoolCls()
+    side = 64
+    mask = np.zeros((side, side), bool)
+    mask[:, side // 2] = True
+    levels = distance_level_map(mask, 3.0, 3, boundary="normal")
+    assert int(levels[0, side // 2]) == 0 and int(levels[0, 0]) > 0
+    wrapped = distance_level_map(np.eye(1, side, 0, dtype=bool).repeat(side, 0), 3.0, 3, boundary="periodic_EW")
+    assert int(wrapped[0, side - 1]) == 0
+    if kind == "quadtree":
+        tree = DynamicQuadtree(be, pool, levels, 30.0, 3, topology="D8", capacity=side * side)
+    else:
+        tree = Voronoi(be, pool, levels, 30.0, 3, jitter=0.5, capacity=side * side, slots=16, faces=True)
+    try:
+        yy, xx = np.mgrid[:side, :side].astype(np.float32) + 0.5
+        plane = 2.0 * xx - yy
+        field = tree.from_raster(plane, mode="site" if kind == "voronoi" else "mean", dtype=cp.float32)
+        rebuilt = tree.linear_raster(field)
+        inner = rebuilt[10:-10, 10:-10] - plane[10:-10, 10:-10]
+        assert np.abs(inner).max() < 1.0e-2 * np.ptp(plane)
+
+        mesh = cell_mesh(tree)
+        a = np.stack((mesh.x, mesh.y), 1)[mesh.triangles]
+        cross = np.cross(a[:, 1] - a[:, 0], a[:, 2] - a[:, 0])
+        np.testing.assert_allclose(0.5 * np.abs(cross).sum(), side * side, rtol=1.0e-9)
+        vertices, weights = mesh_weights(mesh, np.array([[10.2, 20.7], [40.1, 3.3]]))
+        np.testing.assert_allclose((weights * mesh.x[vertices]).sum(1), [10.2, 40.1])
+        assert cell_edges(tree, 1).shape[1:] == (2, 2)
+    finally:
+        tree.close()
+
+
+@pytest.mark.parametrize("kind", ["quadtree", "voronoi"])
+def test_tree_rasters_on_device_and_field_parameter_array(kind):
+    from pyfastflow.quadtree import DynamicQuadtree
+    from pyfastflow.voronoi import Voronoi
+    be = Backend.from_name("cupy")
+    pool = be.PoolCls()
+    side = 64
+    levels = np.where(np.mgrid[:side, :side][1] < side / 2, 0, 2).astype(np.int32)
+    if kind == "quadtree":
+        tree = DynamicQuadtree(be, pool, levels, 1.0, 2, topology="D8", capacity=side * side)
+    else:
+        tree = Voronoi(be, pool, levels, 1.0, 2, jitter=0.5, capacity=side * side, slots=16, faces=True)
+    yy, xx = np.mgrid[:side, :side].astype(np.float32)
+    golem = GolemNoSedProgram(be, pool, tree=tree, topology=tree.topology,
+                              source=np.ones((1, tree.capacity), np.float32), **tree.dims,
+                              uplift=0.0, erodibility=0.0, hillslope_diffusivity=0.0, local_minima="cordonnier_carve")
+    try:
+        z = tree.from_raster(0.1 * yy + 0.01 * xx, mode="mean", dtype=cp.float32)
+        for method in (tree.to_raster, tree.linear_raster):
+            on_device = method(z, device=True)
+            assert isinstance(on_device, cp.ndarray)
+            np.testing.assert_allclose(cp.asnumpy(on_device), method(z), rtol=1.0e-12)
+
+        golem.z.array.reshape(-1)[...] = z
+        source = golem.source.array.reshape(-1)
+        source[...] = 0.0
+        source[: tree.n] = 3.0 * tree.area
+        golem.initialize()
+        golem.route_and_accumulate()
+        rec = golem.rec.to_numpy().ravel()[: tree.n]
+        q = golem.drainage_area.to_numpy().ravel()[: tree.n]
+        total = 3.0 * float(tree.area.sum())
+        np.testing.assert_allclose(q[rec == np.arange(tree.n)].sum(), total, rtol=1.0e-5)
+    finally:
+        golem.close()
+        tree.close()
+
+
+def test_tree_packages_import_without_scipy():
+    import subprocess
+    import sys
+    code = "import sys, pyfastflow.quadtree, pyfastflow.voronoi; print('scipy' in sys.modules)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip().splitlines()[-1] == "False"

@@ -14,8 +14,11 @@ the face (zc without one). sgn is the outward direction of the face along
 its axis (+1 east or south, -1 west or north), ``faces`` the number of
 boundary faces of the cell and ``factor`` the inflow time factor.
 
-The bed beyond the face is zc for walls and sinks and the linear
-extrapolation 2 zc - zopp otherwise. The imposed depth is
+The bed beyond the face is zc for walls, sinks and inflow faces, the linear
+extrapolation 2 zc - zopp for the imposed stage and discharge, and for the
+outlet laws (neumann, critical, normal_depth, rating) that extrapolation where
+it falls, min(zc, 2 zc - zopp): a ghost bed above the cell would stand the
+ghost water above the cell's and feed the domain through its outlet. The imposed depth is
 hfix = max(STAGE(i) - zb, 0) and the imposed unit discharge, positive into
 the domain, is q = factor INFLOW(i) with ``inflow_unit="unit"`` (m2/s per
 face) or factor INFLOW(i) / (faces dx) with ``inflow_unit="discharge"``
@@ -78,6 +81,26 @@ from ._common import literal
 INFLOW_UNITS = ("discharge", "unit")
 
 
+def _discharge_depth(real: str, c) -> str:
+    """Text setting the declared ``h`` to the depth carrying the unit
+    discharge ``q`` through a subcritical boundary face: Newton on
+    2 sqrt(g h) h - a h = q, a = sgn (un + 2 sgn sqrt(g hin)), from
+    2 (q / sqrt(g))^(2/3) + 1, tolerance 0.1 HE_CA, at most
+    NEWTON_ITERATIONS iterations (reads s, un, hin, q, g, he)."""
+    return f'''
+        {{
+            {real} a = s * (un + s * {c(2)} * sqrt(g * hin));
+            h = {c(2)} * pow(q / sqrt(g), {c(2.0 / 3.0)}) + {c(1)};
+            {real} f = {c(2)} * sqrt(g * h) * h - a * h - q;
+            {real} tol = {c(0.1)} * he;
+            int iterations = $ctx.NEWTON_ITERATIONS.get(0)$;
+            for (int it = 0; it < iterations && fabs(f) > tol; ++it) {{
+                h -= f / ({c(3)} * sqrt(g * h) - a);
+                f = {c(2)} * sqrt(g * h) * h - a * h - q;
+            }}
+        }}'''
+
+
 def make_ghost(real: str, inflow_unit: str) -> FrozenHelper:
     if inflow_unit not in INFLOW_UNITS:
         raise ValueError(f"inflow_unit must be one of {INFLOW_UNITS}, got {inflow_unit!r}")
@@ -93,6 +116,8 @@ __device__ void fusw_ghost(int code, int i, int sgn, {real} hin, {real} un, {rea
     {real} s = ({real})sgn;
     *zb = (code == {B["wall"]} || code == {B["sink"]} || code == {B["inflow"]})
         ? zc : {c(2)} * zc - zopp;
+    if (code == {B["neumann"]} || code == {B["critical"]} || code == {B["normal_depth"]} || code == {B["rating"]})
+        *zb = fmin(*zb, zc);
     *hb = hin; *unb = un; *utb = ut;
     if (code == {B["wall"]} || code == {B["sink"]}) {{
         *unb = -un;
@@ -116,16 +141,8 @@ __device__ void fusw_ghost(int code, int i, int sgn, {real} hin, {real} un, {rea
                 *hb = hfix; *unb = ufix; *utb = {c(0)};
             }}
         }} else if (sub) {{
-            {real} a = s * (un + s * {c(2)} * sqrt(g * hin));
             {real} q = fabs(qfix);
-            {real} h = {c(2)} * pow(q / sqrt(g), {c(2.0 / 3.0)}) + {c(1)};
-            {real} f = {c(2)} * sqrt(g * h) * h - a * h - q;
-            {real} tol = {c(0.1)} * he;
-            int iterations = $ctx.NEWTON_ITERATIONS.get(0)$;
-            for (int it = 0; it < iterations && fabs(f) > tol; ++it) {{
-                h -= f / ({c(3)} * sqrt(g * h) - a);
-                f = {c(2)} * sqrt(g * h) * h - a * h - q;
-            }}
+            {real} h;{_discharge_depth(real, c)}
             if (h <= he) {{ *hb = {c(0)}; *unb = {c(0)}; *utb = {c(0)}; }}
             else {{ *hb = h; *unb = qfix / h; *utb = {c(0)}; }}
         }} else {{
@@ -163,15 +180,7 @@ __device__ void fusw_inflow_face({real} hin, {real} un, int sgn, {real} q, {real
     {real} s = ({real})sgn;
     {real} h;
     if (fabs(un) - sqrt(g * hin) <= {c(0)}) {{
-        {real} a = s * (un + s * {c(2)} * sqrt(g * hin));
-        h = {c(2)} * pow(q / sqrt(g), {c(2.0 / 3.0)}) + {c(1)};
-        {real} f = {c(2)} * sqrt(g * h) * h - a * h - q;
-        {real} tol = {c(0.1)} * he;
-        int iterations = $ctx.NEWTON_ITERATIONS.get(0)$;
-        for (int it = 0; it < iterations && fabs(f) > tol; ++it) {{
-            h -= f / ({c(3)} * sqrt(g * h) - a);
-            f = {c(2)} * sqrt(g * h) * h - a * h - q;
-        }}
+        {_discharge_depth(real, c)}
     }} else {{
         h = hn;
     }}

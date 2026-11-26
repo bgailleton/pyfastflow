@@ -15,7 +15,7 @@ _EXPECTED = {
     "Backend", "require_backend", "Parameter", "Pool", "DataHandle",
     "KernelBuilder", "HelperBuilder", "GroupBuilder", "HostBlockBuilder",
     "freeze_helper", "freeze_kernel",
-    "RoutineBuilder", "SequenceBuilder", "ProgramBuilder", "Dim",
+    "RoutineBuilder", "SequenceBuilder", "ProgramBuilder", "REQUIRED", "Dim", "Extent",
     "Node", "FrozenKernel", "FrozenHelper", "FrozenGroup", "SlotKind",
     "CompiledKernel", "CompiledRoutine", "CompiledSequence", "new_uid",
     "share_leaf", "find_param_paths",

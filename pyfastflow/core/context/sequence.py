@@ -306,6 +306,29 @@ class CompiledSequence:
         target.swap(local, buf)
         return self
 
+    @property
+    def extent_names(self) -> tuple:
+        """Names of the run-time extents (extent.py) its blocks launch over."""
+        names = []
+        for compiled in self._compiled_blocks.values():
+            for name in getattr(compiled, "extent_names", ()):
+                if name not in names:
+                    names.append(name)
+        return tuple(names)
+
+    def set_extent(self, name: str, count: int) -> "CompiledSequence":
+        """Set run-time extent `name` to `count` entries on every block
+        launching over it (extent.py); raises when none does."""
+        hit = False
+        for compiled in self._compiled_blocks.values():
+            if name in getattr(compiled, "extent_names", ()):
+                compiled.set_extent(name, count)
+                hit = True
+        if not hit:
+            raise BindError(f"set_extent: no block launches over extent {name!r} "
+                            f"(extents: {list(self.extent_names)})")
+        return self
+
     def __call__(self) -> None:
         """Run every entry in order - see the module docstring's cost-model paragraph."""
         trips: list[int] = []
