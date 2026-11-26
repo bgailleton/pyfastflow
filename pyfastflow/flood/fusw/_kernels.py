@@ -1,4 +1,4 @@
-"""CuPy kernels of FuswProgram and the routine of one time step.
+"""CuPy kernels of FuswProgram and the sequence of one time step.
 
 Faces: x faces (ny, nx + 1), face ``row (nx + 1) + col`` west of cell
 (row, col); y faces (ny + 1, nx), face ``row nx + col`` north of it. A
@@ -129,7 +129,8 @@ Author: B.G (10/2026)
 
 from dataclasses import dataclass
 
-from pyfastflow.core import Extent, KernelBuilder, RoutineBuilder
+from pyfastflow.core import Extent
+from pyfastflow.core.model import Kernel, Sequence
 
 from ._boundary import make_ghost, make_inflow_face
 from . import _edges as em
@@ -162,9 +163,10 @@ PARAM_ALIAS = {
     "FRICTION": "friction_coefficient", "LAMBDA": "elder_lambda", "CS": "smagorinsky_cs",
     "KAPPA": "karman", "CM": "mixing_cm", "CB": "mixing_cb", "SF_UMIN": "secondary_umin",
 }
-"""Program names of the kernel PARAM slots not named by their lower case
-(``ProgramBuilder.add`` alias; every other slot binds the program value of
-its name or lower-case name, the grid slots the grid bundle)."""
+"""Model names of the kernel parameters not named by their lower case
+(``Declarations.sequence`` alias; every other parameter resolves to the
+model value of its name or lower-case name, those under ``grid`` to the
+grid group)."""
 
 
 def _lines(config):
@@ -480,8 +482,8 @@ extern "C" __global__ void fusw_flux(
     }}{reduce}
 }}
 '''
-    return compose(KernelBuilder(text, **launch), bundles, helpers,
-                    ("axis", "side", "flux") + (("inflow",) if t.lines else ()))
+    return compose(text, bundles, helpers,
+                   ("axis", "side", "flux") + (("inflow",) if t.lines else ()), **launch)
 
 
 # ----------------------------------------------------------------------------
@@ -549,8 +551,7 @@ extern "C" __global__ void fusw_lines(
     if (threadIdx.x == 0) line_last[l] = q_total;
 }}
 '''
-    return (KernelBuilder(text, domain=n_lines * LINE_BLOCK, block=LINE_BLOCK)
-            .compose("grid", bundles["grid"]).compose("uniform", helpers["uniform"]).freeze())
+    return Kernel(text, domain=n_lines * LINE_BLOCK, block=LINE_BLOCK, grid=bundles["grid"], uniform=helpers["uniform"])
 
 
 def _rc_kernel(bundles, config, helpers):
@@ -633,8 +634,7 @@ extern "C" __global__ void fusw_rc(
     }}
 }}
 '''
-    return (KernelBuilder(text, domain=units * LINE_BLOCK, block=LINE_BLOCK)
-            .compose("grid", bundles["grid"]).compose("uniform", helpers["uniform"]).freeze())
+    return Kernel(text, domain=units * LINE_BLOCK, block=LINE_BLOCK, grid=bundles["grid"], uniform=helpers["uniform"])
 
 
 # ----------------------------------------------------------------------------
@@ -734,8 +734,7 @@ extern "C" __global__ void fusw_rp(
     }}
 }}
 '''
-    return (KernelBuilder(text, domain=units * LINE_BLOCK, block=LINE_BLOCK)
-            .compose("grid", bundles["grid"]).freeze())
+    return Kernel(text, domain=units * LINE_BLOCK, block=LINE_BLOCK, grid=bundles["grid"])
 
 
 def _wave_text(real, src):
@@ -771,7 +770,7 @@ extern "C" __global__ void fusw_wave(
     }}
 }}
 '''
-    return KernelBuilder(text, **launch).compose("grid", bundles["grid"]).freeze()
+    return Kernel(text, **launch, grid=bundles["grid"])
 
 
 def _local_dt_text(config, real, kind, src):
@@ -1062,7 +1061,7 @@ extern "C" __global__ void fusw_stage(
     names = ("infiltration", "momentum", "friction", "bank", "velocity") + (
         ("heun",) if kind == "second" else ()) + (
         ("axis",) if int(config["order"]) == 2 else () if stored else ("side",))
-    return compose(KernelBuilder(text, **launch), bundles, helpers, names)
+    return compose(text, bundles, helpers, names, **launch)
 
 
 
@@ -1106,7 +1105,7 @@ extern "C" __global__ void fusw_check(double* clock, unsigned int* control, doub
     (void)dt1;{body}
 }}
 '''
-    return KernelBuilder(text, domain=1).compose("grid", bundles["grid"]).freeze()
+    return Kernel(text, domain=1, grid=bundles["grid"])
 
 
 def _series_text(config):
@@ -1167,7 +1166,7 @@ extern "C" __global__ void fusw_finalize(
     control[{K_CMAX1}] = 0u;{_factors_text(config)}
 }}
 '''
-    return KernelBuilder(text, domain=FINALIZE_BLOCK, block=FINALIZE_BLOCK).freeze()
+    return Kernel(text, domain=FINALIZE_BLOCK, block=FINALIZE_BLOCK)
 
 
 def _refresh_kernel(config):
@@ -1182,7 +1181,7 @@ extern "C" __global__ void fusw_refresh(double* clock, unsigned int* control, {_
     clock[{C_SOURCE_RATE}] = 0.0;{_factors_text(config)}
 }}
 '''
-    return KernelBuilder(text, domain=1).freeze()
+    return Kernel(text, domain=1)
 
 
 def record_width(config):
@@ -1223,7 +1222,7 @@ extern "C" __global__ void fusw_record(
     }}
 }}
 '''
-    return KernelBuilder(text, domain=n_probes + 1).freeze()
+    return Kernel(text, domain=n_probes + 1)
 
 
 def _prepare_kernel(bundles, config):
@@ -1260,7 +1259,7 @@ extern "C" __global__ void fusw_prepare({real}* h, {real}* u, {real}* v, double*
     }}
 }}
 '''
-    return KernelBuilder(text, domain=n).compose("grid", bundles["grid"]).freeze()
+    return Kernel(text, domain=n, grid=bundles["grid"])
 
 
 def _codes_kernel(bundles, config):
@@ -1279,7 +1278,7 @@ extern "C" __global__ void fusw_codes(unsigned char* boundary_type) {{
     boundary_type[i] = code;
 }}
 '''
-    return KernelBuilder(text, domain=n).compose("grid", bundles["grid"]).freeze()
+    return Kernel(text, domain=n, grid=bundles["grid"])
 
 
 # ----------------------------------------------------------------------------
@@ -1287,18 +1286,12 @@ extern "C" __global__ void fusw_codes(unsigned char* boundary_type) {{
 # ----------------------------------------------------------------------------
 
 def step_factory(be, bundles, config):
-    """Routine of one time step (see the module docstring)."""
-    return step_builder(be, bundles, config).freeze()
-
-
-def step_builder(be, bundles, config):
-    """Unfrozen RoutineBuilder of one time step, for programs appending
-    their own steps after it."""
+    """Sequence of one time step (see the module docstring)."""
     cupy_only(be)
     if tile_geometry(config) is not None:
         tile_check(config)
     helpers = _helpers(bundles, config)
-    rb = RoutineBuilder()
+    rb = Sequence()
     edges = has_edges(config)
     viscous = config["turbulence"] != "none"
     secondary = config["secondary_flow"] != "none"
@@ -1319,45 +1312,53 @@ def step_builder(be, bundles, config):
                 _flux_kernel(bundles, config, helpers, src, slot, gated))
         sf, nu, fk = built[key]
         if sf is not None:
-            rb.step(f"{name}_sf", sf)
+            rb.add(f"{name}_sf", sf)
         if nu is not None:
-            rb.step(f"{name}_nu", nu)
-        rb.step(name, fk)
+            rb.add(f"{name}_nu", nu)
+        rb.add(name, fk)
 
     if edges and _lines(config) > 0:
-        rb.step("edge_lines", edge_lines_kernel(config))
+        rb.add("edge_lines", edge_lines_kernel(config))
     if _lines(config) > 0:
-        rb.step("lines", _line_kernel(bundles, config, helpers))
+        rb.add("lines", _line_kernel(bundles, config, helpers))
     if has_rc(config):
-        rb.step("rc", _rc_kernel(bundles, config, helpers))
+        rb.add("rc", _rc_kernel(bundles, config, helpers))
     if int(config["order"]) == 1:
         flux("flux", STATE, K_CMAX0, False)
         if config.get("time_stepping", "global") == "local":
-            rb.step("wave", _wave_kernel(bundles, config))
-        rb.step("stage", _stage_kernel(bundles, config, helpers, "euler", False))
+            rb.add("wave", _wave_kernel(bundles, config))
+        rb.add("stage", _stage_kernel(bundles, config, helpers, "euler", False))
     else:
         flux("flux", STATE, K_CMAX0, False)
-        rb.step("first", _stage_kernel(bundles, config, helpers, "first", False))
+        rb.add("first", _stage_kernel(bundles, config, helpers, "first", False))
         flux("flux_stage", STAGE_STATE, K_CMAX1, False)
-        rb.step("check", _check_kernel(bundles, config, False))
+        rb.add("check", _check_kernel(bundles, config, False))
         if config["time_step"] == "cfl" and int(config["max_restarts"]) > 0:
             redo_first = _stage_kernel(bundles, config, helpers, "first", True)
             redo_check = _check_kernel(bundles, config, True)
             for r in range(int(config["max_restarts"])):
                 flux(f"redo{r}_flux", STATE, None, True)
-                rb.step(f"redo{r}_first", redo_first)
+                rb.add(f"redo{r}_first", redo_first)
                 flux(f"redo{r}_flux_stage", STAGE_STATE, K_CMAX1, True)
-                rb.step(f"redo{r}_check", redo_check)
-        rb.step("second", _stage_kernel(bundles, config, helpers, "second", False))
+                rb.add(f"redo{r}_check", redo_check)
+        rb.add("second", _stage_kernel(bundles, config, helpers, "second", False))
     if has_rp(config):
-        rb.step("rp", _rp_kernel(bundles, config))
+        rb.add("rp", _rp_kernel(bundles, config))
     if edges:
-        rb.step("edge_sums", edge_sums_kernel(bundles, config, real_type(config)))
-        rb.step("edge_commit", edge_commit_kernel(config))
-    rb.step("finalize", _finalize_kernel(config))
+        rb.add("edge_sums", edge_sums_kernel(bundles, config, real_type(config)))
+        rb.add("edge_commit", edge_commit_kernel(config))
+    rb.add("finalize", _finalize_kernel(config))
     if int(config["record_capacity"]) > 0:
-        rb.step("record", _record_kernel(config))
+        rb.add("record", _record_kernel(config))
     return rb
+
+
+def step_builder(be, bundles, config):
+    """``step_factory`` as an old-core ``RoutineBuilder`` over the old-core
+    groups ``bundles``, for ProgramBuilder programs appending their own
+    steps after it."""
+    from pyfastflow.core.model.bridge import adopt_groups, export_routine
+    return export_routine(step_factory(be, adopt_groups(bundles), config))
 
 
 def prepare_factory(be, bundles, config):
@@ -1365,8 +1366,7 @@ def prepare_factory(be, bundles, config):
     and the rain / source rates, then cut h, u, v at HE_CA / VE_CA, dry the
     closed cells and sum the rain and source rates of the active cells."""
     cupy_only(be)
-    return (RoutineBuilder().step("refresh", _refresh_kernel(config))
-            .step("cells", _prepare_kernel(bundles, config)).freeze())
+    return Sequence().add("refresh", _refresh_kernel(config)).add("cells", _prepare_kernel(bundles, config))
 
 
 def _tile_sync_kernel(config):
@@ -1389,8 +1389,8 @@ extern "C" __global__ void fusw_tile_sync(
     hs[i] = h[i]; us[i] = u[i]; vs[i] = v[i];
 }}
 '''
-    return KernelBuilder(text, domain=Extent("tile_sync", per=t * t, bucket="quarter_octave",
-                                             limit=ty * tx), block=t * t).freeze()
+    return Kernel(text, domain=Extent("tile_sync", per=t * t, bucket="quarter_octave", limit=ty * tx),
+                  block=t * t)
 
 
 def tile_sync_factory(be, bundles, config):
@@ -1461,9 +1461,8 @@ extern "C" __global__ void fusw_tile_change(
     if (threadIdx.x == 0) tile_rate[t_] = v;
 }}
 '''
-    return (KernelBuilder(text, domain=Extent("tile_near", per=t * t, bucket="quarter_octave",
-                                              limit=ty * tx), block=t * t)
-            .compose("grid", bundles["grid"]).freeze())
+    return Kernel(text, domain=Extent("tile_near", per=t * t, bucket="quarter_octave", limit=ty * tx),
+                  block=t * t, grid=bundles["grid"])
 
 
 def tile_change_factory(be, bundles, config):

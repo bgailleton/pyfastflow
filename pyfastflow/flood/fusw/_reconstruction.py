@@ -49,13 +49,13 @@ giving the reconstructed depth, velocities and bed of cell i on its left
 Author: B.G (10/2026)
 """
 
-from pyfastflow.core import FrozenHelper, HelperBuilder
+from pyfastflow.core.model import Helper
 
 from ._common import literal
 
 
-def make_side(grid, ghost, real: str, shift) -> FrozenHelper:
-    return (HelperBuilder(f'''
+def make_side(grid, ghost, real: str, shift) -> Helper:
+    return Helper(f'''
 __device__ void fusw_side(const {real}* h, const {real}* u, const {real}* v,
                           const {real}* z, const unsigned char* code,
                           const unsigned char* fmask, int i, int k,
@@ -79,10 +79,10 @@ __device__ void fusw_side(const {real}* h, const {real}* u, const {real}* v,
         x_axis ? u[i] : v[i], x_axis ? v[i] : u[i], z[i],
         opp >= 0 ? z[opp] + {shift('i', 'opp')} : z[i], dx, factor, faces, hs, un, ut, zs)$;
 }}
-''').compose("grid", grid).compose("ghost", ghost).freeze())
+''', grid=grid, ghost=ghost)
 
 
-def make_axis(order: int, grid, side, limiter, real: str, relative: bool = False) -> FrozenHelper:
+def make_axis(order: int, grid, side, limiter, real: str, relative: bool = False) -> Helper:
     c = literal(real)
     signature = f'''
 __device__ void fusw_axis(const {real}* h, const {real}* u, const {real}* v,
@@ -92,15 +92,15 @@ __device__ void fusw_axis(const {real}* h, const {real}* u, const {real}* v,
                           {real}* hl, {real}* hr, {real}* unl, {real}* unr,
                           {real}* utl, {real}* utr, {real}* zl, {real}* zr) {{'''
     if int(order) == 1:
-        return HelperBuilder(signature + f'''
+        return Helper(signature + f'''
     (void)code; (void)fmask; (void)dx; (void)factor;
     *hl = *hr = h[i];
     *unl = *unr = axis == 0 ? u[i] : v[i];
     *utl = *utr = axis == 0 ? v[i] : u[i];
     *zl = *zr = z[i];
 }}
-''').freeze()
-    return (HelperBuilder(signature + f'''
+''')
+    return Helper(signature + f'''
     {real} h0, n0, t0, z0, h2, n2, t2, z2;
     $ctx.side(h, u, v, z, code, fmask, i, axis == 0 ? 1 : 0, dx, factor, &h0, &n0, &t0, &z0)$;
     $ctx.side(h, u, v, z, code, fmask, i, axis == 0 ? 2 : 3, dx, factor, &h2, &n2, &t2, &z2)$;
@@ -129,4 +129,4 @@ __device__ void fusw_axis(const {real}* h, const {real}* u, const {real}* v,
         *utl = t1 - dt * {c(0.5)};
     }}
 }}
-''').compose("side", side).compose("limiter", limiter).freeze())
+''', side=side, limiter=limiter)

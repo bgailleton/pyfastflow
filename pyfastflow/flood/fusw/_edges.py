@@ -94,7 +94,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from pyfastflow.core import KernelBuilder, RoutineBuilder
+from pyfastflow.core.model import Kernel, Sequence
 
 from ._common import BOUNDARY_CODES, C_DT, C_INFLOW, real_type
 
@@ -513,7 +513,7 @@ extern "C" __global__ void fusw_edge_sums(
     }}
 }}
 '''
-    return KernelBuilder(text, domain=ne).compose("grid", bundles["grid"]).freeze()
+    return Kernel(text, domain=ne, grid=bundles["grid"])
 
 
 def edge_commit_kernel(config):
@@ -533,7 +533,7 @@ extern "C" __global__ void fusw_edge_commit(double* edge_state, const double* cl
     }}
 }}
 '''
-    return KernelBuilder(text, domain=1).freeze()
+    return Kernel(text, domain=1)
 
 
 def edge_lines_kernel(config):
@@ -572,7 +572,7 @@ extern "C" __global__ void fusw_edge_lines(
     }}
 }}
 '''
-    return KernelBuilder(text, domain=1).freeze()
+    return Kernel(text, domain=1)
 
 
 def rp_geometry_text(config):
@@ -598,4 +598,4 @@ __device__ __forceinline__ void fusw_rp_at(int side, int p, int* f, bool* xf, do
 
 def edge_prime_factory(be, bundles, config):
     """``edge_sums`` alone (the first slopes, at ``initialize``)."""
-    return RoutineBuilder().step("edge_sums", edge_sums_kernel(bundles, config, real_type(config))).freeze()
+    return Sequence().add("edge_sums", edge_sums_kernel(bundles, config, real_type(config)))

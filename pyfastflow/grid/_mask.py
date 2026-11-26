@@ -16,7 +16,10 @@ class GridMaskAccessor:
     def _parameter(self):
         self._program._check_open()
         try:
-            return self._program._bundle_params["grid"][self._leaf]
+            program = self._program
+            params = (program._bundle_params["grid"] if hasattr(program, "_bundle_params")
+                      else program._groups["grid"][1])
+            return params[self._leaf]
         except KeyError as exc:
             raise ProgramError(
                 f"{self._leaf.lower()!r} is unavailable; construct the "

@@ -26,7 +26,7 @@ EPSILON is the speed below which c1 and c2 count as zero. g = GRAVITY.
 Author: B.G (10/2026)
 """
 
-from pyfastflow.core import FrozenHelper, HelperBuilder
+from pyfastflow.core.model import Helper
 
 from ._common import literal
 
@@ -90,7 +90,7 @@ def _reduced(c, real: str, contact: bool) -> str:
     *cfl = fmax(fabs(c1), fabs(c2));'''
 
 
-def make_flux(name: str, real: str) -> FrozenHelper:
+def make_flux(name: str, real: str) -> Helper:
     if name not in FLUXES:
         raise ValueError(f"flux must be one of {FLUXES}, got {name!r}")
     c = literal(real)
@@ -111,7 +111,7 @@ def make_flux(name: str, real: str) -> FrozenHelper:
         body = _speeds(c, real, True) + _branched(c, real, True)
     else:
         body = _speeds(c, real, True) + _reduced(c, real, True)
-    return HelperBuilder(f'''
+    return Helper(f'''
 __device__ void fusw_flux({real} hL, {real} uL, {real} vL, {real} hR, {real} uR, {real} vR,
                           {real}* f1, {real}* f2, {real}* f3, {real}* cfl) {{
     {real} g = ({real})$ctx.GRAVITY.get(0)$;
@@ -125,4 +125,4 @@ __device__ void fusw_flux({real} hL, {real} uL, {real} vL, {real} hR, {real} uR,
     {real} qR = uR * hR;
     (void)eps;{body}
 }}
-''').freeze()
+''')

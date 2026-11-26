@@ -49,6 +49,7 @@ import numpy as np
 
 from pyfastflow.core import KernelBuilder, RoutineBuilder
 from pyfastflow.core.context.program import Dim, ProgramBuilder
+from pyfastflow.core.model.bridge import export
 from pyfastflow.flood.fusw._boundary import make_ghost
 from pyfastflow.flood.fusw._common import BOUNDARY_CODES, OUTLET_TYPES, PRECISIONS, literal, warp_reduce
 from pyfastflow.flood.fusw._friction import FRICTIONS, make_friction
@@ -253,10 +254,10 @@ extern "C" __global__ void vf_rhs(const {real}* {h}, const {real}* {u}, const {r
 }}
 '''
     kb = (KernelBuilder(text, domain=_extent(config)).compose("grid", bundles["grid"])
-          .compose("flux", make_flux(config["flux"], real))
-          .compose("ghost", make_ghost(real, "discharge")))
+          .compose("flux", export(make_flux(config["flux"], real)))
+          .compose("ghost", export(make_ghost(real, "discharge"))))
     if second:
-        kb.compose("limiter", make_limiter(config["limiter"], real))
+        kb.compose("limiter", export(make_limiter(config["limiter"], real)))
     return kb.freeze()
 
 
@@ -318,7 +319,7 @@ extern "C" __global__ void vf_apply({state}, const {real}* rh, const {real}* rx,
 }}
 '''
     return (KernelBuilder(text, domain=_extent(config)).compose("grid", bundles["grid"])
-            .compose("friction", make_friction(config["friction"], real)).freeze())
+            .compose("friction", export(make_friction(config["friction"], real))).freeze())
 
 
 def _step_factory(be, bundles, config):

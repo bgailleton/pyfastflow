@@ -1,9 +1,9 @@
-"""FullSWOF 2D shallow-water solver as a CuPy Program.
+"""FullSWOF 2D shallow-water solver as a CuPy model.
 
 Modules: ``_common`` (precision, boundary codes, device layouts),
 ``_limiters``, ``_riemann``, ``_friction``, ``_infiltration``,
 ``_boundary`` (ghost states), ``_reconstruction`` (face states),
-``_kernels`` (kernels and step routine), ``program`` (FuswProgram),
+``_kernels`` (kernels and step sequence), ``program`` (FuswProgram),
 ``_tiles`` (TileSchedule, active tiles for the steady state).
 
 Author: B.G (10/2026)

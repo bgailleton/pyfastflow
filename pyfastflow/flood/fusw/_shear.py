@@ -43,7 +43,7 @@ beyond a boundary face):
 Author: B.G (10/2026)
 """
 
-from pyfastflow.core import KernelBuilder
+from pyfastflow.core.model import Kernel
 
 from ._common import C_INFLOW, literal, zoff
 
@@ -290,10 +290,8 @@ extern "C" __global__ void fusw_tau_cell(
     if (!$ctx.grid.is_active(i)$ || hi <= he) {{ tau_cx[i] = {c(0)}; tau_cy[i] = {c(0)}; return; }}{body}
 }}
 '''
-    kb = KernelBuilder(text, domain=n).compose("grid", bundles["grid"])
-    kb = kb.compose("friction" if method == "friction" else "side",
-                    helpers["friction" if method == "friction" else "side"])
-    return kb.freeze()
+    part = "friction" if method == "friction" else "side"
+    return Kernel(text, domain=n, grid=bundles["grid"], **{part: helpers[part]})
 
 
 def face_kernel(bundles, config, helpers, real, method):
@@ -347,7 +345,5 @@ extern "C" __global__ void fusw_tau_face_kernel(
         {real}* tau_fyx, {real}* tau_fyy) {{{common_head(real, n)}{face_loop(config, c, call_xy, ("tau_fxx", "tau_fxy"), ("tau_fyx", "tau_fyy"))}
 }}
 '''
-    kb = KernelBuilder(text, domain=n).compose("grid", bundles["grid"]).compose("side", helpers["side"])
-    if method == "friction":
-        kb = kb.compose("friction", helpers["friction"])
-    return kb.freeze()
+    parts = {"friction": helpers["friction"]} if method == "friction" else {}
+    return Kernel(text, domain=n, grid=bundles["grid"], side=helpers["side"], **parts)

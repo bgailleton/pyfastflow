@@ -38,6 +38,7 @@ Author: B.G (10/2026)
 """
 
 from pyfastflow.core import Backend
+from pyfastflow.core.model import Kernel
 
 PRECISIONS = {"f32": "float", "f64": "double"}
 
@@ -119,13 +120,10 @@ def tile_geometry(config):
     return t, -(-int(config["ny"]) // t), -(-int(config["nx"]) // t)
 
 
-def compose(kb, bundles, helpers, names):
-    """Freeze kernel builder ``kb`` with the grid bundle and the helpers
-    ``names`` of ``helpers`` composed."""
-    kb = kb.compose("grid", bundles["grid"])
-    for name in names:
-        kb = kb.compose(name, helpers[name])
-    return kb.freeze()
+def compose(text, bundles, helpers, names, **launch):
+    """The ``Kernel`` of ``text`` (``launch``: domain, block) with the grid
+    group and the helpers ``names`` of ``helpers`` as parts."""
+    return Kernel(text, **launch, grid=bundles["grid"], **{name: helpers[name] for name in names})
 
 
 def east_south_faces(config):

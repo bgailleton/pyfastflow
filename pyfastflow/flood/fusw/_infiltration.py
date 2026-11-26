@@ -15,7 +15,8 @@ cumulative infiltrated depth is ``infiltrated`` (at most h):
     DTHETA + IE_CA, else the series conductivity
     1 / ((1 - ZCRUST DTHETA / V) / KS + (ZCRUST DTHETA / V) / KC).
 
-``declare(b, shape)`` declares on the ProgramBuilder ``b`` the config
+``declare(b, shape)`` declares on ``b`` (a model's ``Declarations`` or a
+ProgramBuilder) the config
 ``infiltration`` and, with a law, the per-cell parameters ``ks``, ``kc``,
 ``dtheta``, ``psi``, ``zcrust``, ``imax`` (``shape``: the cell shape), the
 scalar ``ie_ca`` and the cumulative infiltrated depth
@@ -25,7 +26,7 @@ scalar ``ie_ca`` and the cumulative infiltrated depth
 Author: B.G (10/2026)
 """
 
-from pyfastflow.core import FrozenHelper, HelperBuilder
+from pyfastflow.core.model import Helper
 
 from ._common import literal
 
@@ -45,7 +46,7 @@ def declare(b, shape):
            role="internal", reset=0)
 
 
-def make_infiltration(law: str, real: str) -> FrozenHelper:
+def make_infiltration(law: str, real: str) -> Helper:
     if law not in INFILTRATIONS:
         raise ValueError(f"infiltration must be one of {INFILTRATIONS}, got {law!r}")
     c = literal(real)
@@ -69,6 +70,5 @@ def make_infiltration(law: str, real: str) -> FrozenHelper:
     }}
     {real} capacity = fmin(k + k * (psi + h) * dtheta / v, ({real})$ctx.IMAX.get(i)$);
     return fmin(h, capacity * dt);'''
-    return HelperBuilder(
-        f"__device__ {real} fusw_infiltration({real} h, {real} infiltrated, {real} dt, int i) {{\n    {body}\n}}\n"
-    ).freeze()
+    return Helper(
+        f"__device__ {real} fusw_infiltration({real} h, {real} infiltrated, {real} dt, int i) {{\n    {body}\n}}\n")

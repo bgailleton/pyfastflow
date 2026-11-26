@@ -43,7 +43,8 @@ derivatives of each component), and the dissipation of the Riemann flux
 adds to it (with ``hll`` at cfl 0.5, nu = 0.5 m2/s, h = 1 m, dx = 1 m,
 the larger of the two limits alone was unstable).
 
-``declare(b, shape)`` declares on the ProgramBuilder ``b`` the configs
+``declare(b, shape)`` declares on ``b`` (a model's ``Declarations`` or a
+ProgramBuilder) the configs
 ``turbulence`` and ``wall_search``, the scalar ``karman`` (also the von
 Karman constant of ``_secondary.py``) and, each only with the models
 reading it, the per-cell parameters ``nu0`` (every model) and
@@ -56,7 +57,6 @@ Author: B.G (11/2026)
 
 import numpy as np
 
-from pyfastflow.core import KernelBuilder
 
 from ._common import BOUNDARY_CODES, compose, geometry, literal, real_type
 
@@ -189,8 +189,8 @@ extern "C" __global__ void fusw_turbulence(
     nu[i] = nut;
 }}
 '''
-    return compose(KernelBuilder(text, domain=n), bundles, helpers,
-                    ("friction",) if model in ("elder", "mixing_length") else ())
+    return compose(text, bundles, helpers,
+                   ("friction",) if model in ("elder", "mixing_length") else (), domain=n)
 
 
 def viscous_text(real):

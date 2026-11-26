@@ -47,6 +47,7 @@ import numpy as np
 
 from pyfastflow.core import Extent, HelperBuilder, KernelBuilder, RoutineBuilder
 from pyfastflow.core.context.program import Dim, ProgramBuilder
+from pyfastflow.core.model.bridge import export
 from pyfastflow.flood.fusw._boundary import make_ghost
 from pyfastflow.flood.fusw._common import BOUNDARY_CODES, OUTLET_TYPES, PRECISIONS, literal, warp_reduce
 from pyfastflow.flood.fusw import _friction, _infiltration
@@ -222,7 +223,7 @@ __device__ int tf_mean_rel(const {real}* h, const {real}* u, const {real}* v, co
 
 
 def _ghost(config):
-    return make_ghost(_real(config), "discharge")
+    return export(make_ghost(_real(config), "discharge"))
 
 
 def _slopes_kernel(bundles, config, src, gated):
@@ -271,7 +272,7 @@ extern "C" __global__ void tf_slopes({list_args}const {real}* {h}, const {real}*
 }}
 '''
     return (KernelBuilder(text, **launch).compose("grid", bundles["grid"])
-            .compose("limiter", make_limiter(config["limiter"], real))
+            .compose("limiter", export(make_limiter(config["limiter"], real)))
             .compose("ghost", _ghost(config)).freeze())
 
 
@@ -387,7 +388,7 @@ extern "C" __global__ void tf_rhs({list_args}const {real}* {h}, const {real}* {u
 }}
 '''
     kb = (KernelBuilder(text, **launch).compose("grid", bundles["grid"])
-          .compose("flux", make_flux(config["flux"], real)).compose("ghost", _ghost(config)))
+          .compose("flux", export(make_flux(config["flux"], real))).compose("ghost", _ghost(config)))
     return kb.freeze()
 
 
@@ -570,11 +571,11 @@ extern "C" __global__ void tf_apply({list_args}{state}, const {real}* rh, const 
 }}
 '''
     kb = (KernelBuilder(text, **launch).compose("grid", bundles["grid"])
-          .compose("momentum", make_momentum(real)).compose("bank", _bank_helper(bundles, config))
-          .compose("friction", make_friction(config["friction"], real))
-          .compose("velocity", make_velocity(real)).compose("heun", make_heun(real)))
+          .compose("momentum", export(make_momentum(real))).compose("bank", _bank_helper(bundles, config))
+          .compose("friction", export(make_friction(config["friction"], real)))
+          .compose("velocity", export(make_velocity(real))).compose("heun", export(make_heun(real))))
     if _infiltrates(config):
-        kb = kb.compose("infiltration", _infiltration.make_infiltration(config["infiltration"], real))
+        kb = kb.compose("infiltration", export(_infiltration.make_infiltration(config["infiltration"], real)))
     return kb.freeze()
 
 

@@ -52,14 +52,15 @@ discharges, config ``bank_friction``:
 Across a periodic wrap with a bed drop the neighbour bed is read in the
 frame of the cell (``_common.zoff``).
 
-``declare(b, shape)`` declares on the ProgramBuilder ``b`` the configs
+``declare(b, shape)`` declares on ``b`` (a model's ``Declarations`` or a
+ProgramBuilder) the configs
 ``friction`` and ``bank_friction`` and the per-cell parameter
 ``friction_coefficient`` (``shape``: the cell shape).
 
 Author: B.G (10/2026)
 """
 
-from pyfastflow.core import FrozenHelper, HelperBuilder
+from pyfastflow.core.model import Helper
 
 from ._common import BOUNDARY_CODES, literal, zoff
 
@@ -73,7 +74,7 @@ def declare(b, shape):
     b.param("friction_coefficient", "auto", "f32", value=0.033, shape=shape)
 
 
-def make_bank(config, grid, real: str) -> FrozenHelper:
+def make_bank(config, grid, real: str) -> Helper:
     mode = config["bank_friction"]
     if mode not in BANK_FRICTIONS:
         raise ValueError(f"bank_friction must be one of {BANK_FRICTIONS}, got {mode!r}")
@@ -83,11 +84,11 @@ __device__ void fusw_bank({real} den, {real} hn, {real} dx, const {real}* z,
                           const unsigned char* boundary_type, const unsigned char* boundary_faces,
                           int i, {real}* denx, {real}* deny) {{'''
     if mode == "none":
-        return HelperBuilder(signature + f'''
+        return Helper(signature + f'''
     (void)hn; (void)dx; (void)z; (void)boundary_type; (void)boundary_faces; (void)i;
     *denx = den; *deny = den;
 }}
-''').freeze()
+''')
     shift = zoff(config, real, "i", "j")
     if mode == "area":
         body = f'''
@@ -118,10 +119,10 @@ __device__ void fusw_bank({real} den, {real} hn, {real} dx, const {real}* z,
     *deny = {c(1)} + (den - {c(1)}) * ({c(1)} + (wb[1] + wb[2]) / dx);
 }}
 '''
-    return HelperBuilder(signature + body).compose("grid", grid).freeze()
+    return Helper(signature + body, grid=grid)
 
 
-def make_friction(law: str, real: str) -> FrozenHelper:
+def make_friction(law: str, real: str) -> Helper:
     if law not in FRICTIONS:
         raise ValueError(f"friction must be one of {FRICTIONS}, got {law!r}")
     c = literal(real)
@@ -137,12 +138,11 @@ def make_friction(law: str, real: str) -> FrozenHelper:
         body = f'''if (!(h > {c(0)})) return {c(1)};
     {real} cf = ({real})$ctx.FRICTION.get(i)$;
     return {c(1)} + {term};'''
-    return HelperBuilder(
-        f"__device__ {real} fusw_friction({real} h, {real} speed, {real} dt, int i) {{\n    {body}\n}}\n"
-    ).freeze()
+    return Helper(
+        f"__device__ {real} fusw_friction({real} h, {real} speed, {real} dt, int i) {{\n    {body}\n}}\n")
 
 
-def make_uniform(law: str, real: str) -> FrozenHelper:
+def make_uniform(law: str, real: str) -> Helper:
     if law not in FRICTIONS:
         raise ValueError(f"friction must be one of {FRICTIONS}, got {law!r}")
     c = literal(real)
@@ -153,7 +153,6 @@ def make_uniform(law: str, real: str) -> FrozenHelper:
         "darcy_weisbach": f"return sqrt({c(8)} * {g} * slope / ({real})$ctx.FRICTION.get(i)$) * h * sqrt(h);",
         "laminar": f"return {g} * slope * h * h * h / ({real})$ctx.FRICTION.get(i)$;",
     }[law]
-    return HelperBuilder(
+    return Helper(
         f"__device__ {real} fusw_uniform_q({real} h, {real} slope, int i) {{\n"
-        f"    if (!(h > {c(0)})) return {c(0)};\n    {q}\n}}\n"
-    ).freeze()
+        f"    if (!(h > {c(0)})) return {c(0)};\n    {q}\n}}\n")

@@ -155,7 +155,8 @@ Author: B.G (10/2026)
 
 import numpy as np
 
-from pyfastflow.core.context.program import Dim, ProgramBuilder
+from pyfastflow.core.model import Dim, Model
+from pyfastflow.core.model.bridge import adopt, program_builder
 from pyfastflow.grid import make_grid_group, make_grid_parameters
 from pyfastflow.grid._mask import GridMaskAccessor
 
@@ -209,145 +210,143 @@ def _ratio(sx, sy, fx, fy):
         return np.where(norm > 0.0, np.hypot(sx - fx, sy - fy) / norm, np.nan)
 
 
-def fusw_builder(name="FuswProgram"):
-    """ProgramBuilder holding the FuswProgram recipe (see the module
-    docstring); ``freeze(bases=(FuswHost,))`` gives the program class."""
-    b = ProgramBuilder(name)
-    b.dim("ny").dim("nx")
+def _declare(d):
+    """The FuswProgram declarations on ``d`` (``Model.declare``)."""
+    d.dim("ny").dim("nx")
     # Grid and edges.
-    b.config("ny").config("nx").config("dx", default=1.0)
-    b.config("boundary", choices=("normal", "periodic_EW", "periodic_NS", "periodic_EW_NS"),
+    d.config("ny").config("nx").config("dx", default=1.0)
+    d.config("boundary", choices=("normal", "periodic_EW", "periodic_NS", "periodic_EW_NS"),
              default="normal")
-    b.config("outlet", choices=("edge", "mask"), default="edge")
-    b.config("nodata", choices=(False, True), default=False)
-    b.config("edges", default=None)
-    b.config("segments", default=())
-    b.config("rp_drop_ns", default=0.0)
-    b.config("rp_drop_ew", default=0.0)
+    d.config("outlet", choices=("edge", "mask"), default="edge")
+    d.config("nodata", choices=(False, True), default=False)
+    d.config("edges", default=None)
+    d.config("segments", default=())
+    d.config("rp_drop_ns", default=0.0)
+    d.config("rp_drop_ew", default=0.0)
     # Scheme (the physics terms: declare_terms).
-    b.config("mass_flux_mean", choices=(False, True), default=False)
-    b.config("precision", choices=tuple(PRECISIONS), default="f32")
-    b.config("order", choices=(1, 2), default=2)
-    b.config("limiter", choices=LIMITERS, default="minmod")
-    b.config("flux", choices=FLUXES, default="hll")
-    b.config("face_bed", choices=FACE_BEDS, default="max")
-    b.config("bed_frame", choices=("absolute", "relative"), default="relative")
-    b.config("time_step", choices=("cfl", "fixed"), default="cfl")
-    b.config("max_restarts", default=2)
+    d.config("mass_flux_mean", choices=(False, True), default=False)
+    d.config("precision", choices=tuple(PRECISIONS), default="f32")
+    d.config("order", choices=(1, 2), default=2)
+    d.config("limiter", choices=LIMITERS, default="minmod")
+    d.config("flux", choices=FLUXES, default="hll")
+    d.config("face_bed", choices=FACE_BEDS, default="max")
+    d.config("bed_frame", choices=("absolute", "relative"), default="relative")
+    d.config("time_step", choices=("cfl", "fixed"), default="cfl")
+    d.config("max_restarts", default=2)
     # Boundaries.
-    b.config("outlet_type", choices=OUTLET_TYPES, default="neumann")
-    b.config("inflow_unit", choices=INFLOW_UNITS, default="discharge")
-    b.config("inflow_lines", default=0)
-    b.config("inflow_line_faces", default=0)
+    d.config("outlet_type", choices=OUTLET_TYPES, default="neumann")
+    d.config("inflow_unit", choices=INFLOW_UNITS, default="discharge")
+    d.config("inflow_lines", default=0)
+    d.config("inflow_line_faces", default=0)
     # Forcing in time.
     for name in SERIES:
-        b.config(f"{name}_series", default=0)
-    b.config("series_interp", choices=("step", "linear"), default="step")
+        d.config(f"{name}_series", default=0)
+    d.config("series_interp", choices=("step", "linear"), default="step")
     # Monitoring.
-    b.config("n_probes", default=0)
-    b.config("record_capacity", default=0)
-    b.config("surface_slope", choices=SURFACE_SLOPES, default="gradient")
+    d.config("n_probes", default=0)
+    d.config("record_capacity", default=0)
+    d.config("surface_slope", choices=SURFACE_SLOPES, default="gradient")
     # Steady-state acceleration.
-    b.config("time_stepping", choices=("global", "local"), default="global")
-    b.config("tiles", choices=(False, True), default=False)
-    b.config("tile_size", default=16)
-    b.config("tile_change", choices=("rate", "net"), default="rate")
+    d.config("time_stepping", choices=("global", "local"), default="global")
+    d.config("tiles", choices=(False, True), default=False)
+    d.config("tile_size", default=16)
+    d.config("tile_change", choices=("rate", "net"), default="rate")
 
     for name, value in (
             ("rain", 0.0), ("source", 0.0), ("inflow", 0.0), ("stage", 0.0),
             ("outlet_slope", 0.0), ("outlet_manning", 0.033),
             ("rating_a", 0.0), ("rating_b", 1.5), ("rating_eta0", 0.0)):
-        b.param(name, "auto", "f32", value=value, shape=SHAPE)
+        d.param(name, "auto", "f32", value=value, shape=SHAPE)
     for name, value in (
             ("gravity", 9.81), ("cfl", 0.5), ("dt", 1.0e-3), ("dt_max", 0.0), ("redo_tolerance", 0.0),
             ("he_ca", 1.0e-12), ("ve_ca", 1.0e-12),
             ("epsilon", 1.0e-13), ("rho", 1000.0), ("local_dt_ratio", 10.0)):
-        b.param(name, "auto", "f32", value=value)
-    b.param("newton_iterations", "auto", "i32", value=100)
-    b.param("record_interval", "auto", "i32", value=100)
-    declare_terms(b, SHAPE)
+        d.param(name, "auto", "f32", value=value)
+    d.param("newton_iterations", "auto", "i32", value=100)
+    d.param("record_interval", "auto", "i32", value=100)
+    declare_terms(d, SHAPE)
 
     order2 = lambda config: int(config["order"]) == 2
     # reset: the value of the data at initialize() (reset_data).
-    b.data("z", _real, SHAPE, role="input", shape_source=True)
+    d.data("z", _real, SHAPE, role="input", shape_source=True)
     for name in ("h", "u", "v"):
-        b.data(name, _real, SHAPE, role="state", reset=0)
+        d.data(name, _real, SHAPE, role="state", reset=0)
     for name in ("hs", "us", "vs"):
-        b.data(name, _real, _if(order2, _cells), role="internal", reset=0)
+        d.data(name, _real, _if(order2, _cells), role="internal", reset=0)
     for name in ("fx1", "fx2", "fx3"):
-        b.data(name, _real, (Dim("ny"), Dim("nx") + 1), role="internal", reset=0)
+        d.data(name, _real, (Dim("ny"), Dim("nx") + 1), role="internal", reset=0)
     for name in ("fy1", "fy2", "fy3"):
-        b.data(name, _real, (Dim("ny") + 1, Dim("nx")), role="internal", reset=0)
-    b.data("zx", _real, _if(stored_face_bed, lambda c: (c["ny"], c["nx"] + 1)), role="internal", reset=0)
-    b.data("zy", _real, _if(stored_face_bed, lambda c: (c["ny"] + 1, c["nx"])), role="internal", reset=0)
-    b.data("boundary_type", "u8", SHAPE, role="input")
-    b.data("boundary_faces", "u8", SHAPE, role="input", reset=15)
-    b.data("clock", "f64", (N_CLOCK,), role="internal", reset=0)
-    b.data("control", "u32", (N_CONTROL,), role="internal", reset=0)
-    b.data("budget", "f64", (N_BUDGET,), role="internal", reset=0)
-    b.data("budget_step", "f64", (N_BUDGET,), role="internal", reset=0)
+        d.data(name, _real, (Dim("ny") + 1, Dim("nx")), role="internal", reset=0)
+    d.data("zx", _real, _if(stored_face_bed, lambda c: (c["ny"], c["nx"] + 1)), role="internal", reset=0)
+    d.data("zy", _real, _if(stored_face_bed, lambda c: (c["ny"] + 1, c["nx"])), role="internal", reset=0)
+    d.data("boundary_type", "u8", SHAPE, role="input")
+    d.data("boundary_faces", "u8", SHAPE, role="input", reset=15)
+    d.data("clock", "f64", (N_CLOCK,), role="internal", reset=0)
+    d.data("control", "u32", (N_CONTROL,), role="internal", reset=0)
+    d.data("budget", "f64", (N_BUDGET,), role="internal", reset=0)
+    d.data("budget_step", "f64", (N_BUDGET,), role="internal", reset=0)
     for name in SERIES:
-        b.data(f"{name}_table", "f64",
+        d.data(f"{name}_table", "f64",
                lambda config, name=name: (int(config[f"{name}_series"]), 2), role="internal")
     for name in CELL_OUT:
-        b.data(name, _real, SHAPE, lifetime="temp")
+        d.data(name, _real, SHAPE, lifetime="temp")
     for name in FACE_OUT[:2]:
-        b.data(name, _real, (Dim("ny"), Dim("nx") + 1), lifetime="temp")
+        d.data(name, _real, (Dim("ny"), Dim("nx") + 1), lifetime="temp")
     for name in FACE_OUT[2:]:
-        b.data(name, _real, (Dim("ny") + 1, Dim("nx")), lifetime="temp")
+        d.data(name, _real, (Dim("ny") + 1, Dim("nx")), lifetime="temp")
     for name in diag.FROUDE_CELL + diag.ACC_CELL + diag.ACC_IN[:2]:
-        b.data(name, _real, SHAPE, lifetime="temp")
-    b.data("acc_dt", _real, (1,), lifetime="temp")
+        d.data(name, _real, SHAPE, lifetime="temp")
+    d.data("acc_dt", _real, (1,), lifetime="temp")
     for name in (diag.FROUDE_FACE[0], diag.ACC_FACE[0]):
-        b.data(name, _real, (Dim("ny"), Dim("nx") + 1), lifetime="temp")
+        d.data(name, _real, (Dim("ny"), Dim("nx") + 1), lifetime="temp")
     for name in (diag.FROUDE_FACE[1], diag.ACC_FACE[1]):
-        b.data(name, _real, (Dim("ny") + 1, Dim("nx")), lifetime="temp")
+        d.data(name, _real, (Dim("ny") + 1, Dim("nx")), lifetime="temp")
     lines = lambda config: int(config["inflow_lines"])
-    b.data("line_cells", "i32", lambda config: (_line_capacity(config) if lines(config) else 0,),
+    d.data("line_cells", "i32", lambda config: (_line_capacity(config) if lines(config) else 0,),
            role="internal", reset=0)
-    b.data("line_offsets", "i32", lambda config: (lines(config) + 1 if lines(config) else 0,),
+    d.data("line_offsets", "i32", lambda config: (lines(config) + 1 if lines(config) else 0,),
            role="internal", reset=0)
     for name in ("line_q", "line_slope"):
-        b.data(name, "f64", lambda config: (lines(config),), role="internal", reset=0)
-    b.data("line_last", "f64", lambda config: (lines(config),), role="internal", reset=-1)
-    b.data("line_series", "i32", lambda config: (lines(config),), role="internal", reset=1)
+        d.data(name, "f64", lambda config: (lines(config),), role="internal", reset=0)
+    d.data("line_last", "f64", lambda config: (lines(config),), role="internal", reset=-1)
+    d.data("line_series", "i32", lambda config: (lines(config),), role="internal", reset=1)
     for name in ("inflow_q", "inflow_depth"):
-        b.data(name, _real, _if(lambda config: lines(config) > 0, _cells), role="internal", reset=0)
-    b.data("fx1m", _real, (Dim("ny"), Dim("nx") + 1), role="internal", when=mean_flux, reset=0)
-    b.data("fy1m", _real, (Dim("ny") + 1, Dim("nx")), role="internal", when=mean_flux, reset=0)
-    b.data("edge_index", "i32", lambda config: (2 * (int(config["nx"]) + int(config["ny"])),),
+        d.data(name, _real, _if(lambda config: lines(config) > 0, _cells), role="internal", reset=0)
+    d.data("fx1m", _real, (Dim("ny"), Dim("nx") + 1), role="internal", when=mean_flux, reset=0)
+    d.data("fy1m", _real, (Dim("ny") + 1, Dim("nx")), role="internal", when=mean_flux, reset=0)
+    d.data("edge_index", "i32", lambda config: (2 * (int(config["nx"]) + int(config["ny"])),),
            role="internal", when=has_edges)
-    b.data("edge_meta", "i32", lambda config: (n_units(config) * edges_mod.N_META,),
+    d.data("edge_meta", "i32", lambda config: (n_units(config) * edges_mod.N_META,),
            role="internal", when=has_edges)
-    b.data("edge_param", "f64", lambda config: (n_units(config) * edges_mod.N_PARAM,),
+    d.data("edge_param", "f64", lambda config: (n_units(config) * edges_mod.N_PARAM,),
            role="internal", when=has_edges)
-    b.data("edge_state", "f64", lambda config: (n_units(config) * edges_mod.N_STATE,),
+    d.data("edge_state", "f64", lambda config: (n_units(config) * edges_mod.N_STATE,),
            role="internal", when=has_edges, reset=0)
     for name in ("edge_out_pos", "rc_pattern"):
-        b.data(name, "f64", lambda config: (2 * (int(config["nx"]) + int(config["ny"])),),
+        d.data(name, "f64", lambda config: (2 * (int(config["nx"]) + int(config["ny"])),),
                role="internal", when=has_rc, reset=0)
     tiled = lambda config: tile_geometry(config) is not None
     n_tiles = lambda config: (tile_geometry(config)[1] * tile_geometry(config)[2],)
-    b.data("tile_list", "i32", n_tiles, role="internal", when=tiled)
-    b.data("tile_sync", "i32", n_tiles, role="internal", when=tiled)
-    b.data("tile_near", "i32", n_tiles, role="internal", when=tiled)
-    b.data("tile_rate", "f32", n_tiles, role="internal", when=tiled)
-    b.data("tile_count", "u32", (4,), role="internal", when=tiled)
+    d.data("tile_list", "i32", n_tiles, role="internal", when=tiled)
+    d.data("tile_sync", "i32", n_tiles, role="internal", when=tiled)
+    d.data("tile_near", "i32", n_tiles, role="internal", when=tiled)
+    d.data("tile_rate", "f32", n_tiles, role="internal", when=tiled)
+    d.data("tile_count", "u32", (4,), role="internal", when=tiled)
     net = lambda config: tiled(config) and config["tile_change"] == "net"
-    b.data("tile_href", _real, SHAPE, role="internal", when=net)
-    b.data("tile_rref", "f32", SHAPE, role="internal", when=net, reset=0)
-    b.data("tile_in_s", "u8", n_tiles, role="internal", when=net)
-    b.data("dt_local", _real, SHAPE, role="internal",
+    d.data("tile_href", _real, SHAPE, role="internal", when=net)
+    d.data("tile_rref", "f32", SHAPE, role="internal", when=net, reset=0)
+    d.data("tile_in_s", "u8", n_tiles, role="internal", when=net)
+    d.data("dt_local", _real, SHAPE, role="internal",
            when=lambda config: config["time_stepping"] == "local")
-    b.data("probe_index", "i32", lambda config: (int(config["n_probes"]),), role="internal")
-    b.data("records", "f64",
+    d.data("probe_index", "i32", lambda config: (int(config["n_probes"]),), role="internal")
+    d.data("records", "f64",
            lambda config: (int(config["record_capacity"]), record_width(config)),
            role="internal", reset=0)
 
     def grid_structure(be, *, boundary, outlet, nodata, **_):
         cupy_only(be)
-        return make_grid_group(be, topology="D4", boundary=boundary,
-                               outlet=outlet, nodata=nodata)
+        return adopt(make_grid_group(be, topology="D4", boundary=boundary,
+                                     outlet=outlet, nodata=nodata))
 
     def grid_parameters(be, pool, *, nx, ny, dx, outlet, nodata, **_):
         if float(dx) <= 0.0:
@@ -355,28 +354,28 @@ def fusw_builder(name="FuswProgram"):
         return make_grid_parameters(be, pool, nx, ny, dx, topology="D4",
                                     outlet=outlet, nodata=nodata)
 
-    b.bundle("grid", grid_structure, grid_parameters, dims=("nx", "ny"),
-             config=("dx", "boundary", "outlet", "nodata"))
+    d.group("grid", grid_structure, grid_parameters)
 
     for name, factory in (("_step", step_factory), ("_prepare", prepare_factory),
                           ("_codes", codes_factory), ("_tile_sync", tile_sync_factory),
                           ("_tile_change", tile_change_factory),
                           ("_edge_prime", edges_mod.edge_prime_factory)):
-        b.add(name, factory, alias=PARAM_ALIAS)
+        d.sequence(name, factory, alias=PARAM_ALIAS)
     for location in ("cell", "face"):
         for method in SHEAR_METHODS:
-            b.add(f"_tau_{location}_{method}", shear_factory(location, method), alias=PARAM_ALIAS)
+            d.sequence(f"_tau_{location}_{method}", shear_factory(location, method),
+                   alias=PARAM_ALIAS)
     for name, kernel in (("_froude_cell", diag.froude_cell_kernel),
                          ("_froude_face", diag.froude_face_kernel),
                          ("_acc_cell", diag.acceleration_cell_kernel),
                          ("_acc_face", diag.acceleration_face_kernel)):
-        b.add(name, diagnostic_factory(kernel), alias=PARAM_ALIAS)
-    return b
+        d.sequence(name, diagnostic_factory(kernel), alias=PARAM_ALIAS)
 
 
 class FuswHost:
-    """Host methods of FuswProgram (see the module docstring), the base of
-    the class frozen from ``fusw_builder``."""
+    """Host methods of FuswProgram (see the module docstring), on a
+    ``Model`` (FuswProgram) or on an old-core Program frozen from
+    ``fusw_builder`` with ``bases=(FuswHost,)``."""
 
     def __init__(self, be, pool=None, **options):
         super().__init__(be, pool, **edges_mod.edge_options(None, options))
@@ -833,11 +832,24 @@ class FuswHost:
     nodata_mask = property(lambda self: GridMaskAccessor(self, "NODATA_MASK", "nodata=True"))
 
 
+class FuswProgram(FuswHost, Model):
+    """FullSWOF 2D shallow-water model (module docstring)."""
+
+    @classmethod
+    def declare(cls, d):
+        _declare(d)
+
+
+def fusw_builder(name="FuswProgram"):
+    """Old-core ``ProgramBuilder`` of the FuswProgram declarations
+    (``core.model.bridge.program_builder``), for programs on ProgramBuilder
+    extending it; ``freeze(bases=(FuswHost,))`` gives the program class."""
+    return program_builder(FuswProgram, name)
+
+
 def build_fusw_program() -> type:
-    """Build the FuswProgram class (see the module docstring)."""
-    return fusw_builder().freeze(bases=(FuswHost,))
+    """The FuswProgram class."""
+    return FuswProgram
 
-
-FuswProgram = build_fusw_program()
 
 __all__ = ["FuswProgram", "FuswHost", "build_fusw_program", "fusw_builder", "BOUNDARY_CODES"]

@@ -44,18 +44,10 @@ Author: B.G (11/2026)
 """
 
 import cupy as cp
-import numpy as np
 
-from pyfastflow.core import KernelBuilder, RoutineBuilder
-from pyfastflow.core.context.program import Dim, ProgramBuilder
+from pyfastflow.core.model import Dim, Kernel, Sequence
 from pyfastflow.flood.fusw._common import PRECISIONS, literal, warp_reduce
-from pyfastflow.flow._program_cupy import _grid_leaf_plan
-from pyfastflow.quadtree import check_conditions, condition_flags, condition_names, footprint, transfer
-from pyfastflow.voronoi import FilledRaster
-
-from pyfastflow.flood.quadtree._shared import tree_options
-
-from ._shared import VORONOI_OPTIONS, VoronoiBudget, build_voronoi
+from pyfastflow.flood.mesh import MeshFlood, VoronoiGeometry
 
 SHAPE = (Dim("ny"), Dim("nx"))
 REGULATORS = ("bates", "q_upwind", "q_centered", "s_upwind", "s_centered")
@@ -72,16 +64,8 @@ def _extent(config):
     return int(config["nx"]) * int(config["ny"])
 
 
-def _plan(frozen, _be):
-    names = ("z", "h", "Q", "Q_reg", "Fx", "Fy", "u", "v", "clock", "control", "budget", "source", "dt",
-             "gravity", "manning", "froude_limit", "transfer_fraction", "regulator_theta",
-             "min_flow_depth", "min_depth", "boundary_flux", "outlet_discharge", "rainfall",
-             "cfl", "dt_max")
-    return _grid_leaf_plan(frozen, {name: name for name in names})
-
-
 def _kernel(text, config, bundles):
-    return KernelBuilder(text, domain=_extent(config)).compose("grid", bundles["grid"]).freeze()
+    return Kernel(text, domain=_extent(config), grid=bundles["grid"])
 
 
 def _closed(config, i, j):
@@ -121,12 +105,12 @@ def _dt_kernel(bundles, config):
     {real} top = ({real})$ctx.dt_max.get(0)$;
     if (top <= {c(0)}) top = cfl * ({real})$ctx.grid.DX0.get(0)$;
     clock[{C_DT}] = (double)(rate > {c(0)} ? fmin(top, cfl / rate) : top);'''
-    return KernelBuilder(f'''
+    return Kernel(f'''
 extern "C" __global__ void vi_dt(double* clock, const unsigned int* control) {{
     if (blockIdx.x * blockDim.x + threadIdx.x != 0) return;
     {body}
 }}
-''', domain=1).compose("grid", bundles["grid"]).freeze()
+''', domain=1, grid=bundles["grid"])
 
 
 def _flux_kernel(bundles, config):
@@ -311,14 +295,14 @@ extern "C" __global__ void vi_depth({real}* h, const {real}* Q, const {real}* so
 
 
 def _finalize_kernel():
-    return KernelBuilder(f'''
+    return Kernel(f'''
 extern "C" __global__ void vi_finalize(double* clock, unsigned int* control) {{
     if (blockIdx.x * blockDim.x + threadIdx.x != 0) return;
     clock[{C_TIME}] += clock[{C_DT}];
     control[{K_STEP}] += 1u;
     control[{K_RATE}] = 0u;
 }}
-''', domain=1).freeze()
+''', domain=1)
 
 
 def _velocity_kernel(bundles, config):
@@ -336,67 +320,30 @@ extern "C" __global__ void vi_velocity(const {real}* h, const {real}* Q, {real}*
 
 
 def _step_factory(be, bundles, config):
-    rb = RoutineBuilder()
+    seq = Sequence()
     if config["time_step"] == "cfl":
-        rb.step("rate", _rate_kernel(bundles, config))
-    rb.step("dt", _dt_kernel(bundles, config))
-    rb.step("flux", _flux_kernel(bundles, config))
+        seq.add("rate", _rate_kernel(bundles, config))
+    seq.add("dt", _dt_kernel(bundles, config))
+    seq.add("flux", _flux_kernel(bundles, config))
     if config["regulator"] != "bates":
-        rb.step("vector", _vector_kernel(bundles, config))
-        rb.step("regulate", _regulate_kernel(bundles, config))
-    rb.step("depth", _depth_kernel(bundles, config))
-    rb.step("finalize", _finalize_kernel())
-    return rb.freeze()
+        seq.add("vector", _vector_kernel(bundles, config))
+        seq.add("regulate", _regulate_kernel(bundles, config))
+    seq.add("depth", _depth_kernel(bundles, config))
+    seq.add("finalize", _finalize_kernel())
+    return seq
 
 
 def _velocity_factory(be, bundles, config):
-    return RoutineBuilder().step("velocity", _velocity_kernel(bundles, config)).freeze()
+    return _velocity_kernel(bundles, config)
 
 
-def _build_program():
-    b = ProgramBuilder("VoronoiInertial")
-    b.dim("ny").dim("nx")
-    b.config("ny").config("nx")
-    b.structure("tree", build_voronoi, options=VORONOI_OPTIONS, dims=lambda tree: tree.dims)
-    b.config("precision", choices=tuple(PRECISIONS), default="f32")
-    b.config("regulator", choices=REGULATORS, default="bates")
-    b.config("time_step", choices=("cfl", "fixed"), default="cfl")
-    b.config("outlet_depth", default=None)
-    for name, value in (("dt", 1.0e-3), ("rainfall", 0.0), ("manning", 0.033), ("gravity", 9.81),
-                        ("froude_limit", 1.0), ("transfer_fraction", 0.2), ("regulator_theta", 0.9),
-                        ("min_flow_depth", 1.0e-4), ("min_depth", 0.0), ("boundary_flux", 0.0),
-                        ("outlet_discharge", 0.0), ("cfl", 0.5), ("dt_max", 0.0)):
-        b.param(name, "scalar", "f32", value=value)
-    dtype = lambda config: config["precision"]
-    links = lambda config: (config["tree"].adj_capacity,)
-    regulated = lambda c: c["regulator"] != "bates"
-    b.data("z", dtype, SHAPE, role="input", shape_source=True)
-    b.data("source", dtype, SHAPE, role="input")
-    for name in ("h", "u", "v"):
-        b.data(name, dtype, SHAPE, role="state")
-    b.data("Q", dtype, links, role="state")
-    b.data("Q_reg", dtype, lambda c: links(c) if regulated(c) else (0,), role="internal")
-    for name in ("Fx", "Fy"):
-        b.data(name, dtype, lambda c: (c["ny"], c["nx"]) if regulated(c) else (0, 0), role="internal")
-    b.data("clock", "f64", (2,), role="internal")
-    b.data("control", "u32", (2,), role="internal")
-    b.data("budget", "f64", (2,), role="output")
-    b.bundle("grid", lambda be, *, tree, **_: tree.group,
-             lambda be, pool, *, tree, **_: tree.parameters, dims=("nx", "ny"), config=("tree",))
-    b.add("_step", _step_factory, bind=_plan)
-    b.add("_velocity", _velocity_factory, bind=_plan)
-    # What a regrid moves besides the water (Voronoi.regrid_water).
-    b.transfer("tree", [("source", lambda f: f.source_map)])
-    return b.freeze(bases=(_VoronoiInertialHost,))
-
-
-class _VoronoiInertialHost(VoronoiBudget):
+class VoronoiInertial(MeshFlood):
     """Local-inertia solver on a Voronoi grid regridded from its own solution.
 
-    A Program (``ProgramBuilder.structure``): it builds its grid, ``tree``,
-    from ``dem`` and the grid options and closes it with ``close()``;
-    ``regrid`` moves the water (``Voronoi.regrid_water``) and the sources
-    (``ProgramBuilder.transfer``). ``h``, ``z`` and ``Q`` are device views; the
+    A ``MeshFlood`` (``pyfastflow.flood.mesh``) on a ``VoronoiGeometry``: it
+    builds its grid, ``tree``, from ``dem`` and the grid options and closes it
+    with ``close()``; ``regrid`` moves the water (``Voronoi.regrid_water``) and
+    the sources. ``h``, ``z`` and ``Q`` are device views; the
     parameters are attributes (``accessor(name)`` where a view hides one), the
     rain rate ``rain_rate`` (m/s, ``set_rain``) and the program parameter
     ``rainfall``.
@@ -438,137 +385,65 @@ class _VoronoiInertialHost(VoronoiBudget):
         Non-zero marks a no-data cell, as does a NaN in ``dem``.
     """
 
-    _CUT = B_CUT
+    geometry = VoronoiGeometry()
+    zeroed = ("h", "u", "v", "Q", "Q_reg", "Fx", "Fy", "clock", "control", "budget")
+    C_TIME, C_DT, K_STEP, B_OUT, B_CUT = C_TIME, C_DT, K_STEP, B_OUT, B_CUT
+
+    @classmethod
+    def declare(cls, d):
+        super().declare(d)
+        d.config("precision", choices=tuple(PRECISIONS), default="f32")
+        d.config("regulator", choices=REGULATORS, default="bates")
+        d.config("time_step", choices=("cfl", "fixed"), default="cfl")
+        d.config("outlet_depth", default=None)
+        for name, value in (("dt", 1.0e-3), ("rainfall", 0.0), ("manning", 0.033), ("gravity", 9.81),
+                            ("froude_limit", 1.0), ("transfer_fraction", 0.2), ("regulator_theta", 0.9),
+                            ("min_flow_depth", 1.0e-4), ("min_depth", 0.0), ("boundary_flux", 0.0),
+                            ("outlet_discharge", 0.0), ("cfl", 0.5), ("dt_max", 0.0)):
+            d.param(name, "scalar", "f32", value=value)
+        dtype = lambda config: config["precision"]
+        links = lambda config: (config["tree"].adj_capacity,)
+        regulated = lambda c: c["regulator"] != "bates"
+        d.data("z", dtype, SHAPE, role="input", shape_source=True)
+        d.data("source", dtype, SHAPE, role="input")
+        for name in ("h", "u", "v"):
+            d.data(name, dtype, SHAPE, role="state")
+        d.data("Q", dtype, links, role="state")
+        d.data("Q_reg", dtype, lambda c: links(c) if regulated(c) else (0,), role="internal")
+        for name in ("Fx", "Fy"):
+            d.data(name, dtype, lambda c: (c["ny"], c["nx"]) if regulated(c) else (0, 0), role="internal")
+        d.data("clock", "f64", (2,), role="internal")
+        d.data("control", "u32", (2,), role="internal")
+        d.data("budget", "f64", (2,), role="output")
+        # What a regrid moves besides the water (Voronoi.regrid_water).
+        d.transfer("tree", [("source", lambda f: f.source_map)])
+        d.sequence("_step", _step_factory)
+        d.sequence("_velocity", _velocity_factory)
 
     def __init__(self, be, dem, dx, rain, *, levels=5, max_level=None, jitter=0.5, seed=0, criterion="h",
                  threshold=0.05, coarsen_below=None, refine_neighbours=False, capacity=None, manning=0.033,
                  cfl=0.7, dt=1.0e-3, dt_max=0.0, time_step="cfl", regulator="s_upwind", regulator_theta=0.9,
                  froude_limit=1.0, transfer_fraction=0.2, min_flow_depth=1.0e-4, outlet_depth=0.0,
                  boundary_flux=0.0, outlet_discharge=0.0, precision="f32", outlet_mask=None, nodata_mask=None):
-        check_conditions(criterion, threshold, coarsen_below)
-        dem, nodata = footprint(np.asarray(dem, dtype=np.float64 if precision == "f64" else np.float32), nodata_mask)
         super().__init__(
-            be, **tree_options(dem, levels, dx, max_level, capacity, outlet_mask, nodata), jitter=jitter, seed=seed,
-            precision=precision, regulator=regulator, time_step=time_step, outlet_depth=outlet_depth)
-        self.criterion, self.threshold = criterion, threshold
-        self.refine_neighbours = bool(refine_neighbours)
-        self.coarsen_below, self.rain_rate, self.dx = coarsen_below, float(rain), float(dx)
-        self.real = cp.float64 if precision == "f64" else cp.float32
-        for name, value in (("rainfall", self.rain_rate), ("manning", manning), ("cfl", cfl), ("dt", dt),
-                            ("dt_max", dt_max), ("regulator_theta", regulator_theta),
-                            ("froude_limit", froude_limit), ("transfer_fraction", transfer_fraction),
-                            ("min_flow_depth", min_flow_depth), ("boundary_flux", boundary_flux),
-                            ("outlet_discharge", outlet_discharge)):
-            self.accessor(name).set(value)
-        for name in ("h", "u", "v", "Q", "Q_reg", "Fx", "Fy", "clock", "control", "budget", "source"):
-            self._handle(name).array.fill(0)
-        self.bed = transfer.FromRaster(dem, "mean") if nodata is None else FilledRaster(dem)
-        self.z[...] = self.tree.from_raster(dem, mode=self.bed.op, dtype=self.real)
-        self.stop_reason = None
-        self._rain_reset()
-
-    def reset(self):
-        """Back to dry at time zero on the current grid; the balance restarts."""
-        for name in ("h", "u", "v", "Q", "Q_reg", "Fx", "Fy", "clock", "control", "budget"):
-            self._handle(name).array.fill(0)
-        self.stop_reason = None
-        self._rain_reset()
-
-    def _field(self, name):
-        return self._handle(name).array.reshape(-1)
-
-    @property
-    def h(self):
-        """Water depth per cell, as a device array of ``capacity`` entries."""
-        return self._field("h")
-
-    @property
-    def z(self):
-        """Bed elevation per cell."""
-        return self._field("z")
+            be, dem, dx, rain, levels=levels, max_level=max_level, capacity=capacity, outlet_mask=outlet_mask,
+            nodata_mask=nodata_mask, criterion=criterion, threshold=threshold, coarsen_below=coarsen_below,
+            refine_neighbours=refine_neighbours, precision=precision, mesh={"jitter": jitter, "seed": seed},
+            config={"regulator": regulator, "time_step": time_step, "outlet_depth": outlet_depth},
+            params={"manning": manning, "cfl": cfl, "dt": dt, "dt_max": dt_max, "regulator_theta": regulator_theta,
+                    "froude_limit": froude_limit, "transfer_fraction": transfer_fraction,
+                    "min_flow_depth": min_flow_depth, "boundary_flux": boundary_flux,
+                    "outlet_discharge": outlet_discharge})
 
     @property
     def Q(self):
         """Volume per time out of the row's cell per link, ``adj_capacity`` entries."""
         return self._field("Q")
 
-    @property
-    def time(self):
-        """Simulated time, in s."""
-        return float(self._field("clock")[C_TIME])
-
-    @property
-    def dt(self):
-        """Last time step, in s."""
-        return float(self._field("clock")[C_DT])
-
-    @property
-    def steps(self):
-        """Time steps run."""
-        return int(self._field("control")[K_STEP])
-
-    def to_raster(self, field):
-        """Return a per-cell field as a host array on the finest raster."""
-        return self.tree.to_raster(field)
-
-    def run(self, n=1):
-        """Advance ``n`` time steps."""
-        self._step(int(n))
-
     def velocity(self):
         """Return device arrays ``(u, v)`` per cell, from the face discharges."""
         self._velocity()
         return self._field("u"), self._field("v")
-
-    def area(self):
-        """Cell areas, ``n`` entries."""
-        return (self.dx * self.dx) * self.tree.area.astype(cp.float64)
-
-    def volume(self):
-        """Water volume on the domain, in m3."""
-        return float((self.h[: self.tree.n].astype(cp.float64) * self.area()).sum())
-
-    def outflow(self):
-        """Volume gone through the outlets, in m3."""
-        return float(self._field("budget")[B_OUT])
-
-    def cut(self):
-        """Volume removed by the depth floor and regrids, in m3 (negative: added)."""
-        return float(self._field("budget")[B_CUT])
-
-    def mass_error(self):
-        """Return ``volume - rain + outflow + cut``, in m3; zero for a closed balance."""
-        return self.volume() - self.rain_volume() - self.source_volume() + self.outflow() + self.cut()
-
-    def quantity(self, name):
-        """Return the absolute value of a refinement quantity per current cell."""
-        n = self.tree.n
-        if name == "h":
-            return cp.abs(self.h[:n])
-        u, v = self.velocity()
-        if name == "u":
-            return cp.abs(u[:n])
-        if name == "v":
-            return cp.abs(v[:n])
-        speed = cp.sqrt(u[:n] ** 2 + v[:n] ** 2)
-        return speed * cp.abs(self.h[:n]) if name == "q" else speed
-
-    def indicator(self):
-        """Return the first refinement quantity per current cell."""
-        return self.quantity(condition_names(self.criterion)[0])
-
-    def flags(self):
-        """Return the per-leaf update flags for the current state."""
-        return self._held(condition_flags(self.tree, self.quantity, self.criterion, self.threshold,
-                                          self.coarsen_below, self.refine_neighbours))
-
-    def refine(self, flags=None):
-        """Regrid from ``flags`` (default: the criterion); return the cell count.
-
-        When the update does not fit the capacity the grid stays as it is and
-        ``stop_reason`` tells why.
-        """
-        return self.regrid(self._level_map(self.flags() if flags is None else flags))
 
     def regrid(self, level_map):
         """Replace the grid from a level map and move the state; return the cell count."""
@@ -577,7 +452,7 @@ class _VoronoiInertialHost(VoronoiBudget):
         qx, qy = cp.zeros(tree.capacity, self.real), cp.zeros(tree.capacity, self.real)
         qx[: tree.n], qy[: tree.n] = u[: tree.n] * self.h[: tree.n], v[: tree.n] * self.h[: tree.n]
         try:
-            fx, fy = self._regrid_state(level_map, (qx, qy))
+            fx, fy = self.geometry.regrid_state(self, level_map, (qx, qy))
         except ValueError as error:
             if "exceed" not in str(error):
                 raise
@@ -595,6 +470,3 @@ class _VoronoiInertialHost(VoronoiBudget):
         self.Q[...] = Q
         return n
 
-
-VoronoiInertial = _build_program()
-VoronoiInertial.__doc__ = _VoronoiInertialHost.__doc__

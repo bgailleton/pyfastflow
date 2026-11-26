@@ -56,7 +56,8 @@ The bed shear stress deviates towards +e_n by tan(delta) = A I / |U|,
 A = (2 / kappa^2)(1 - alpha / 2) (Delft3D 9.145), returned by
 ``FuswProgram.secondary_angle``.
 
-``declare(b, shape)`` declares on the ProgramBuilder ``b`` the config
+``declare(b, shape)`` declares on ``b`` (a model's ``Declarations`` or a
+ProgramBuilder) the config
 ``secondary_flow`` and, with the model, the scalars ``beta_c`` and
 ``secondary_umin``, the spiral intensity ``spiral`` (output), its order-2
 stage copy ``spiral_s``, the cell terms ``SECONDARY_OUT`` and the h I face
@@ -65,7 +66,6 @@ fluxes ``fxi`` / ``fyi`` (``shape``: the cell shape).
 Author: B.G (11/2026)
 """
 
-from pyfastflow.core import KernelBuilder
 
 from ._common import compose, geometry, literal, real_type
 from ._turbulence import _gradient_text
@@ -138,7 +138,7 @@ extern "C" __global__ void fusw_secondary(
     sf_tyy[i] = {c(2)} * b * ui * vi;
 }}
 '''
-    return compose(KernelBuilder(text, domain=n), bundles, helpers, ("friction",))
+    return compose(text, bundles, helpers, ("friction",), domain=n)
 
 
 def dispersion_text(real):

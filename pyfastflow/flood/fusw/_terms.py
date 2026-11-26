@@ -53,7 +53,8 @@ Two helpers of the point-wise update that follows, shared by the raster
 The callers add the cut volumes to their own budgets.
 
 ``stage_helpers(grid, config, real)`` returns the helpers of a config.
-``declare_terms(b, shape)`` declares on a ProgramBuilder the configs,
+``declare_terms(b, shape)`` declares on ``b`` (``Declarations`` or a
+ProgramBuilder) the configs,
 parameters and data of the physics terms: friction and bank friction,
 infiltration, slope, turbulence and secondary flow (each module's
 ``declare``; the last two act on the face fluxes and on a transported
@@ -62,27 +63,27 @@ state, not through these slots).
 Author: B.G (11/2026)
 """
 
-from pyfastflow.core import FrozenHelper, HelperBuilder
+from pyfastflow.core.model import Helper
 
 from . import _friction, _infiltration, _secondary, _turbulence
 from ._common import literal
 
 
-def make_momentum(real: str) -> FrozenHelper:
+def make_momentum(real: str) -> Helper:
     c = literal(real)
-    return HelperBuilder(f'''
+    return Helper(f'''
 __device__ void fusw_momentum({real} h, {real} u, {real} v, {real} dt, {real} gd, int i,
                               {real}* qx, {real}* qy) {{
     (void)u; (void)v; (void)i;
     *qx += dt * {c(2)} * gd * h * ({real})$ctx.SLOPE_X.get(0)$;
     *qy += dt * {c(2)} * gd * h * ({real})$ctx.SLOPE_Y.get(0)$;
 }}
-''').freeze()
+''')
 
 
-def make_velocity(real: str) -> FrozenHelper:
+def make_velocity(real: str) -> Helper:
     c = literal(real)
-    return HelperBuilder(f'''
+    return Helper(f'''
 __device__ bool fusw_velocity({real}* hn, {real} qx, {real} qy, {real} he, {real} ve,
                               {real}* un, {real}* vn, {real}* cut) {{
     bool dry = false;
@@ -93,12 +94,12 @@ __device__ bool fusw_velocity({real}* hn, {real} qx, {real} qy, {real} he, {real
     if (fabs(*vn) <= ve) *vn = {c(0)};
     return dry;
 }}
-''').freeze()
+''')
 
 
-def make_heun(real: str) -> FrozenHelper:
+def make_heun(real: str) -> Helper:
     c = literal(real)
-    return HelperBuilder(f'''
+    return Helper(f'''
 __device__ {real} fusw_heun({real} ho, {real} uo, {real} vo, {real} he, {real} ve,
                            {real}* hn, {real}* un, {real}* vn) {{
     {real} mean = {c(0.5)} * (ho + *hn);
@@ -113,7 +114,7 @@ __device__ {real} fusw_heun({real} ho, {real} uo, {real} vo, {real} he, {real} v
     }}
     return mean;
 }}
-''').freeze()
+''')
 
 
 def declare_slope(b):

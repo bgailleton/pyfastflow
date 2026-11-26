@@ -16,14 +16,14 @@
 Author: B.G (10/2026)
 """
 
-from pyfastflow.core import FrozenHelper, HelperBuilder
+from pyfastflow.core.model import Helper
 
 from ._common import literal
 
 LIMITERS = ("minmod", "vanalbada", "vanleer")
 
 
-def make_limiter(name: str, real: str) -> FrozenHelper:
+def make_limiter(name: str, real: str) -> Helper:
     if name not in LIMITERS:
         raise ValueError(f"limiter must be one of {LIMITERS}, got {name!r}")
     c = literal(real)
@@ -41,6 +41,5 @@ def make_limiter(name: str, real: str) -> FrozenHelper:
         body = f'''
     if ((a > {c(0)} && b > {c(0)}) || (a < {c(0)} && b < {c(0)})) return {c(2)} * a * b / (a + b);
     return {c(0)};'''
-    return HelperBuilder(
-        f"__device__ {real} fusw_limiter({real} a, {real} b) {{{body}\n}}\n"
-    ).freeze()
+    return Helper(
+        f"__device__ {real} fusw_limiter({real} a, {real} b) {{{body}\n}}\n")

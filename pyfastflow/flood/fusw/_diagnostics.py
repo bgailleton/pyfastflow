@@ -21,7 +21,7 @@ With g = GRAVITY, dry below HE_CA:
 Author: B.G (10/2026)
 """
 
-from pyfastflow.core import KernelBuilder
+from pyfastflow.core.model import Kernel
 
 from ._common import literal
 from ._shear import ARGS, common_head, face_loop, face_state_text, slope_texts
@@ -49,7 +49,7 @@ extern "C" __global__ void fusw_froude_cell({ARGS.format(r=real)}, {real}* fr_c)
         : sqrt(u[i] * u[i] + v[i] * v[i]) / sqrt(g * hi);
 }}
 '''
-    return KernelBuilder(text, domain=n).compose("grid", bundles["grid"]).freeze()
+    return Kernel(text, domain=n, grid=bundles["grid"])
 
 
 def froude_face_kernel(bundles, config, helpers, real):
@@ -79,8 +79,7 @@ extern "C" __global__ void fusw_froude_face_kernel({ARGS.format(r=real)}, {real}
     (void)rho;{face_loop(config, c, call, ("fr_fx",), ("fr_fy",))}
 }}
 '''
-    return (KernelBuilder(text, domain=n).compose("grid", bundles["grid"])
-            .compose("side", helpers["side"]).freeze())
+    return Kernel(text, domain=n, grid=bundles["grid"], side=helpers["side"])
 
 
 def _acceleration_text(real, c):
@@ -127,8 +126,7 @@ extern "C" __global__ void fusw_acc_cell({ARGS.format(r=real)}, {_ACC_ARGS.forma
     r_c[i] = s > {c(0)} ? sqrt(ax * ax + ay * ay) / (g * s) : {_nan(real)};
 }}
 '''
-    return (KernelBuilder(text, domain=n).compose("grid", bundles["grid"])
-            .compose("side", helpers["side"]).freeze())
+    return Kernel(text, domain=n, grid=bundles["grid"], side=helpers["side"])
 
 
 def acceleration_face_kernel(bundles, config, helpers, real):
@@ -171,5 +169,4 @@ extern "C" __global__ void fusw_acc_face_kernel({ARGS.format(r=real)}, {_ACC_ARG
     (void)rho;{face_loop(config, c, call, ("r_fx",), ("r_fy",))}
 }}
 ''')
-    return (KernelBuilder(text, domain=n).compose("grid", bundles["grid"])
-            .compose("side", helpers["side"]).freeze())
+    return Kernel(text, domain=n, grid=bundles["grid"], side=helpers["side"])

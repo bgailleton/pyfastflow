@@ -73,7 +73,7 @@ face holds still water.
 Author: B.G (10/2026)
 """
 
-from pyfastflow.core import FrozenHelper, HelperBuilder
+from pyfastflow.core.model import Helper
 
 from ._common import BOUNDARY_CODES as B
 from ._common import literal
@@ -101,13 +101,13 @@ def _discharge_depth(real: str, c) -> str:
         }}'''
 
 
-def make_ghost(real: str, inflow_unit: str) -> FrozenHelper:
+def make_ghost(real: str, inflow_unit: str) -> Helper:
     if inflow_unit not in INFLOW_UNITS:
         raise ValueError(f"inflow_unit must be one of {INFLOW_UNITS}, got {inflow_unit!r}")
     c = literal(real)
     q_in = (f"factor * ({real})$ctx.INFLOW.get(i)$" if inflow_unit == "unit"
             else f"factor * ({real})$ctx.INFLOW.get(i)$ / (({real})faces * dx)")
-    return HelperBuilder(f'''
+    return Helper(f'''
 __device__ void fusw_ghost(int code, int i, int sgn, {real} hin, {real} un, {real} ut,
                            {real} zc, {real} zopp, {real} dx, {real} factor, int faces,
                            {real}* hb, {real}* unb, {real}* utb, {real}* zb) {{
@@ -166,12 +166,12 @@ __device__ void fusw_ghost(int code, int i, int sgn, {real} hin, {real} un, {rea
         *unb = hin <= he ? {c(0)} : s * q / hin;
     }}
 }}
-''').freeze()
+''')
 
 
-def make_inflow_face(real: str) -> FrozenHelper:
+def make_inflow_face(real: str) -> Helper:
     c = literal(real)
-    return HelperBuilder(f'''
+    return Helper(f'''
 __device__ void fusw_inflow_face({real} hin, {real} un, int sgn, {real} q, {real} hn,
                                  {real} hc, {real} uc,
                                  {real}* f1, {real}* fn, {real}* hb, {real}* cw) {{
@@ -193,4 +193,4 @@ __device__ void fusw_inflow_face({real} hin, {real} un, int sgn, {real} q, {real
     *hb = h;
     *cw = fmax(fabs(ub) + sqrt(g * h), fabs(uc) + sqrt(g * fmax(hc, {c(0)})));
 }}
-''').freeze()
+''')
