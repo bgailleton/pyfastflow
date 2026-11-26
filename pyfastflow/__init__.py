@@ -13,8 +13,6 @@ Layout:
                `make_*_group` / `make_*_parameters` factories returning pure
                structure plus caller-owned Parameters, no stateful context
                classes.
-  legacy       the pre-rewrite single-backend codebase, dead code kept for
-               reference (see CONTEXT_legacy.md). Not imported here.
   experimental empty landing space for in-progress work.
 
 Author: B.G (08/2026)

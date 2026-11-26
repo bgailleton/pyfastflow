@@ -49,29 +49,10 @@ setup(
             "imgui[glfw]>=1.4.0",
             "glfw>=2.5.0",
         ],
-        "3dterrain": [
-            "moderngl>=5.8.0",
-            "moderngl-window>=2.4.0",
-            "imgui[glfw]>=1.4.0",
-            "glfw>=2.5.0",
-            "rasterio>=1.3.0",
-            "scipy>=1.7.0",
-        ],
     },
     keywords="geomorphology hydraulics flow routing GPU taichi",
     project_urls={
         "Bug Reports": "https://github.com/bgailleton/fastflow_taichi/issues",
         "Source": "https://github.com/bgailleton/fastflow_taichi",
-    },
-    entry_points={
-        "console_scripts": [
-            "pff-raster2npy=pyfastflow.legacy.cli.raster_commands:raster2npy",
-            "pff-upscale=pyfastflow.legacy.cli.rastermanip_commands:raster_upscale",
-            "pff-downscale=pyfastflow.legacy.cli.rastermanip_commands:raster_downscale",
-            "pff-dem2png=pyfastflow.legacy.cli.dem2png_commands:dem2png",
-            "pff-boundary-gui=pyfastflow.legacy.cli.grid_commands:boundary_gui",
-            "pff-precip-gui=pyfastflow.legacy.cli.precip_commands:precipitation_gui",
-            "pff-terrain3d=pyfastflow.legacy.cli.terrain3d_cli:main",
-        ],
     },
 )

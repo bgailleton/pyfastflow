@@ -4,6 +4,8 @@ Advance the solver until it is steady, flag cells from ``h`` or the velocity,
 then replace the grid. The bed is re-aggregated from the source DEM and depth
 moves with a flat water surface and its volume kept, so each solve starts from
 the last. Steadiness comes from :class:`pyfastflow.graphflood.WaterLeft`.
+:class:`VoronoiFlood` is a GraphFloodRelax program that builds and owns its
+grid (``ProgramBuilder.structure``).
 
 Author: B.G (11/2026)
 """
@@ -11,14 +13,35 @@ Author: B.G (11/2026)
 import cupy as cp
 import numpy as np
 
+from ..flood.quadtree._shared import tree_options
+from ..flood.voronoi._shared import VORONOI_OPTIONS
 from ..quadtree import check_conditions, condition_flags, footprint, transfer
 from ..voronoi import FilledRaster, Voronoi
-from .quadtree import QuadtreeFlood, WaterLeft
-from .relax import GraphFloodRelax
+from .quadtree import WaterLeft, _QuadtreeFloodHost
+from .relax import finish_relax, relax_builder
+
+# Options of the grid a VoronoiFlood builds.
+OPTIONS = {**VORONOI_OPTIONS, "slots": 16}
 
 
-class VoronoiFlood(QuadtreeFlood):
+def build_grid(be, pool, *, level_map, dx, max_level, capacity, outlet_mask, nodata_mask, jitter, seed, slots):
+    """Voronoi grid of a VoronoiFlood (``slots`` link slots, faces): top level
+    ``max_level`` (None: the largest of ``level_map``), ``capacity`` cells
+    (None: half the raster)."""
+    top = int(level_map.max()) if max_level is None else int(max_level)
+    capacity = level_map.size // 2 if capacity is None else int(capacity)
+    options = {} if outlet_mask is None else {"outlet_mask": outlet_mask}
+    if nodata_mask is not None:
+        options["nodata_mask"] = nodata_mask
+    return Voronoi(be, pool, level_map, dx, top, jitter=jitter, seed=seed, capacity=capacity,
+                   slots=slots, faces=True, **options)
+
+
+class _VoronoiFloodHost(_QuadtreeFloodHost):
     """Steady-state flood solver alternating GraphFloodRelax and regridding.
+
+    A GraphFloodRelax Program on a Voronoi grid it builds, ``tree``, from
+    ``dem`` and the grid options, and closes with ``close()``.
 
     Parameters
     ----------
@@ -77,41 +100,15 @@ class VoronoiFlood(QuadtreeFlood):
                  outlet_mask=None, nodata_mask=None, bed_percentile=None):
         check_conditions(criterion, threshold, coarsen_below)
         dem, nodata = footprint(np.asarray(dem, dtype=np.float32), nodata_mask)
-        self.be, self.criterion, self.threshold = be, criterion, threshold
-        self.refine_neighbours = bool(refine_neighbours)
-        self.coarsen_below = coarsen_below
-        self.relaxation, self.iterations_per_check = float(relaxation), int(iterations_per_check)
-        self.tol, self.window, self.eps = tol, window, eps
-        self.fast_cycles, self.fast_relaxation = int(fast_cycles), float(fast_relaxation)
-        self.fast_iterations = int(fast_iterations)
-        self.rain, self.dx = float(rain), float(dx)
-        self.pool = be.PoolCls()
-        capacity = dem.size // 2 if capacity is None else int(capacity)
-        level_map = levels if isinstance(levels, np.ndarray) else np.full(dem.shape, levels, np.int32)
-        top = int(level_map.max()) if max_level is None else int(max_level)
-        options = {} if outlet_mask is None else {"outlet_mask": outlet_mask}
-        if nodata is not None:
-            options["nodata_mask"] = nodata
-        self.tree = Voronoi(be, self.pool, level_map, dx, top, jitter=jitter, seed=seed, capacity=capacity,
-                            slots=slots, faces=True, **options)
-        dims = self.tree.dims
-        self.gf = GraphFloodRelax(
-            be, tree=self.tree, topology=self.tree.topology, analytical_solver=solver,
-            mfd_local_minima=local_minima, precipitation=np.full((dims["ny"], dims["nx"]), self.rain, np.float32),
-            friction_coefficient=manning, **dims,
-        )
+        self._start(be, dem, rain, solver, local_minima, manning, jitter=jitter, seed=seed, slots=slots,
+                    **tree_options(dem, levels, dx, max_level, capacity, outlet_mask, nodata))
+        self._settings(dx, rain, criterion, threshold, coarsen_below, refine_neighbours, relaxation,
+                       iterations_per_check, tol, window, eps, fast_cycles, fast_relaxation, fast_iterations)
         if bed_percentile is not None:
             self.bed = transfer.FromRaster(dem, "percentile", q=float(bed_percentile))
         else:
             self.bed = transfer.FromRaster(dem, "mean") if nodata is None else FilledRaster(dem)
-        self.gf.z.array[...] = self._padded_bed()
-        self.gf.reset_h()
-        self.stop_reason = None
-        self.iterations = 0
-        self._fresh = True
-        self._warm = False
-        self.source_map = None
-        self.hold_map = None
+        self._begin()
 
     def set_source(self, raster=None, hold=None):
         """Set the discharge entering the domain, from the next solve on.
@@ -132,17 +129,17 @@ class VoronoiFlood(QuadtreeFlood):
     def _source(self):
         return self.tree.from_raster(self.source_map, mode="sum", dtype=cp.float64)[: self.tree.n]
 
-    def _area(self):
+    def _cell_area(self):
         return (self.dx * self.dx) * self.tree.area.astype(cp.float64)
 
     def _apply_source(self):
         """A cell rains its source over its area, on top of the rain."""
         tree = self.tree
-        rate = cp.full(tree.capacity, self.rain, dtype=cp.float32)
+        rate = cp.full(tree.capacity, self.rain_rate, dtype=cp.float32)
         if self.source_map is not None:
-            rate[: tree.n] += (self._source() / self._area()).astype(cp.float32)
+            rate[: tree.n] += (self._source() / self._cell_area()).astype(cp.float32)
         dims = tree.dims
-        self.gf.precipitation.from_numpy(cp.asnumpy(rate).reshape(dims["ny"], dims["nx"]))
+        self.precipitation.from_numpy(cp.asnumpy(rate).reshape(dims["ny"], dims["nx"]))
 
     def source_total(self):
         """Discharge entering the domain now, in m3/s."""
@@ -160,7 +157,7 @@ class VoronoiFlood(QuadtreeFlood):
         mask = tree._array("SLOTS")[:n].astype(cp.int64)
         start = tree._array("PTR")[:n].astype(cp.int64)
         speed = self.speed()
-        weights = self.gf._handle("weights").array.reshape(tree.capacity, -1)
+        weights = self._handle("weights").array.reshape(tree.capacity, -1)
         u, v = cp.zeros(tree.capacity, cp.float32), cp.zeros(tree.capacity, cp.float32)
         offset = cp.zeros(n, cp.int64)
         for k in range(slots):
@@ -181,26 +178,6 @@ class VoronoiFlood(QuadtreeFlood):
             flags[held & (flags < 0)] = 0
             flags[held & (tree.level > 0) & tree.active] = 1
         return flags
-
-    def advance(self):
-        """Run one check's iterations; return ``(left, reason)``, see :class:`WaterLeft`."""
-        if not self._warm:
-            self.gf.warmup()
-            self._warm = True
-        if self._fresh:
-            self._fast = self.fast_cycles > 0
-            relaxation = self.fast_relaxation if self._fast else self.relaxation
-            self._count = self.fast_iterations if self._fast else self.iterations_per_check
-            self.gf.relaxation.set(relaxation)
-            self._check = WaterLeft(relaxation, self._count, tol=self.tol, window=self.window, eps=self.eps)
-            self._cell_area = self._area()
-            self._check.update(self.h[: self.tree.n], self._cell_area)
-            self.iterations = 0
-            self._fresh = False
-        self.gf.run(self._count)
-        self.iterations += self._count
-        left, reason = self._check.update(self.h[: self.tree.n], self._cell_area)
-        return left, "fast" if self._fast else reason
 
     def refine(self):
         """Regrid from the flags; return the number of cells added, or ``None`` when none could be."""
@@ -229,3 +206,12 @@ class VoronoiFlood(QuadtreeFlood):
             self.fast_cycles = 0
             return None
         return tree.n - before
+
+
+def _build_program():
+    b = relax_builder("VoronoiFlood", structure=(build_grid, OPTIONS))
+    return finish_relax(b.freeze(bases=(_VoronoiFloodHost,)))
+
+
+VoronoiFlood = _build_program()
+VoronoiFlood.__doc__ = _VoronoiFloodHost.__doc__

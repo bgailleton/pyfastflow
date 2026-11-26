@@ -362,7 +362,7 @@ def _build_program():
     b.config("outlet_type", choices=OUTLET_TYPES, default="normal_depth")
     b.param("friction_coefficient", "auto", "f32", value=0.033, shape=SHAPE)
     for name, value in (("rain", 0.0), ("gravity", 9.81), ("cfl", 0.5), ("dt_max", 0.0),
-                        ("he_ca", 1.0e-12), ("ve_ca", 1.0e-12), ("epsilon", 1.0e-13),
+                        ("redo_tolerance", 0.0), ("he_ca", 1.0e-12), ("ve_ca", 1.0e-12), ("epsilon", 1.0e-13),
                         ("stage", 0.0), ("inflow", 0.0), ("outlet_slope", 0.0), ("outlet_manning", 0.033),
                         ("rating_a", 0.0), ("rating_b", 1.5), ("rating_eta0", 0.0)):
         b.param(name, "auto", "f32", value=value)
@@ -428,6 +428,9 @@ class _VoronoiFuswHost(VoronoiBudget):
         Largest cell count; defaults to half the finest raster.
     manning, cfl, dt_max, order, limiter, flux, friction, precision, max_restarts
         Solver settings, see :mod:`pyfastflow.flood.fusw`.
+    redo_tolerance : float
+        Order 2: relative excess of dt over the CFL dt of the intermediate
+        state accepted without a redo, see :class:`pyfastflow.flood.QuadtreeFusw`.
     outlet_mask : ndarray, optional
         Outlet cells for the grid; defaults to the cells on a domain edge.
     nodata_mask : ndarray, optional
@@ -444,15 +447,15 @@ class _VoronoiFuswHost(VoronoiBudget):
     def __init__(self, be, dem, dx, rain, *, levels=5, max_level=None, jitter=0.5, seed=0, criterion="h",
                  threshold=0.05, coarsen_below=None, refine_neighbours=False, capacity=None, manning=0.033,
                  cfl=0.4, dt_max=0.0, order=2, limiter="minmod", flux="hll", friction="manning", precision="f32",
-                 max_restarts=2, outlet_mask=None, outlet_type="normal_depth", outlet_slope=0.01,
-                 outlet_manning=0.033, nodata_mask=None):
+                 max_restarts=2, redo_tolerance=0.0, outlet_mask=None, outlet_type="normal_depth",
+                 outlet_slope=0.01, outlet_manning=0.033, nodata_mask=None):
         check_conditions(criterion, threshold, coarsen_below)
         dem, nodata = footprint(np.asarray(dem, dtype=np.float64 if precision == "f64" else np.float32), nodata_mask)
         super().__init__(
             be, **tree_options(dem, levels, dx, max_level, capacity, outlet_mask, nodata), jitter=jitter, seed=seed,
             order=order, limiter=limiter, flux=flux, friction=friction,
             precision=precision, max_restarts=max_restarts, gravity=9.81, cfl=cfl,
-            dt_max=dt_max, friction_coefficient=manning, outlet_type=outlet_type,
+            redo_tolerance=float(redo_tolerance), dt_max=dt_max, friction_coefficient=manning, outlet_type=outlet_type,
             outlet_slope=outlet_slope, outlet_manning=outlet_manning)
         self.criterion, self.threshold = criterion, threshold
         self.refine_neighbours = bool(refine_neighbours)

@@ -591,7 +591,8 @@ extern "C" __global__ void tf_check(double* clock, unsigned int* control, double
     {real} eps = ({real})$ctx.EPSILON.get(0)$;
     {real} dt2 = dt1;
     if (fabs(c1 * dt1) >= eps) dt2 = fmin(dt1, cfl / c1);
-    if (dt2 < dt1 && control[{K_RESTARTS}] < {int(config["max_restarts"])}u) {{
+    {real} tol = ({real})$ctx.REDO_TOLERANCE.get(0)$;
+    if (dt2 * ({c(1)} + tol) < dt1 && control[{K_RESTARTS}] < {int(config["max_restarts"])}u) {{
         clock[{C_DT}] = (double)dt2;
         control[{K_REDO}] = 1u;
         control[{K_RESTARTS}] += 1u;
@@ -748,7 +749,7 @@ def _build_program():
     # Set during a run.
     for name, value in (("cfl", 0.5), ("dt", 1.0e-3), ("dt_max", 0.0), ("rain", 0.0)):
         b.param(name, "scalar", "f32", value=value)
-    for name, value in (("gravity", 9.81),
+    for name, value in (("gravity", 9.81), ("redo_tolerance", 0.0),
                         ("he_ca", 1.0e-12), ("ve_ca", 1.0e-12), ("epsilon", 1.0e-13),
                         ("stage", 0.0), ("inflow", 0.0), ("outlet_slope", 0.0), ("outlet_manning", 0.033),
                         ("rating_a", 0.0), ("rating_b", 1.5), ("rating_eta0", 0.0)):
@@ -834,6 +835,10 @@ class _QuadtreeFuswHost(RainBudget):
     time_step, dt
         ``"cfl"``: the ``dt`` line of the module docstring. ``"fixed"``: ``dt``, never cut,
         with no restarts.
+    redo_tolerance : float
+        Order 2, ``"cfl"``: relative excess of dt over the CFL dt of the
+        intermediate state accepted without a redo (dt2 (1 + tol) < dt
+        redoes); 1e-5 skips the redos of f32 rounding-level excesses.
     outlet_mask : ndarray, optional
         Outlet cells for the tree; defaults to the domain edges.
         :func:`pyfastflow.quadtree.footprint_outlets` gives the footprint's edges.
@@ -894,7 +899,7 @@ class _QuadtreeFuswHost(RainBudget):
 
     def __init__(self, be, dem, dx, rain, *, levels=5, max_level=None, criterion="h", threshold=0.05,
                  coarsen_below=None, refine_neighbours=False, capacity=None, manning=0.033, cfl=0.4, dt=1.0e-3, dt_max=0.0, time_step="cfl", order=2,
-                 limiter="minmod", flux="hll", friction="manning", precision="f32", max_restarts=2,
+                 redo_tolerance=0.0, limiter="minmod", flux="hll", friction="manning", precision="f32", max_restarts=2,
                  outlet_mask=None, outlet_type="normal_depth", outlet_slope=0.01, outlet_manning=0.033,
                  nodata_mask=None, bed_percentile=None, time_stepping="global", local_dt_ratio=10.0,
                  blocks=False, block_leaves=256, bed_frame="relative", block_change="rate",
@@ -915,6 +920,7 @@ class _QuadtreeFuswHost(RainBudget):
             be, **tree_options(dem, levels, dx, max_level, capacity, outlet_mask, nodata),
             order=order, limiter=limiter, flux=flux, friction=friction,
             precision=precision, max_restarts=max_restarts, time_step=time_step, gravity=9.81,
+            redo_tolerance=float(redo_tolerance),
             friction_coefficient=manning, outlet_type=outlet_type,
             outlet_slope=outlet_slope, outlet_manning=outlet_manning, time_stepping=time_stepping,
             local_dt_ratio=float(local_dt_ratio), blocks=bool(blocks), block_leaves=int(block_leaves),

@@ -283,9 +283,7 @@ pytest -q
 
 ## Project status
 
-The v1-style core and feature factories are the active implementation. Code in
-`pyfastflow.legacy` is retained for reference and older command-line tools; it
-is not the API demonstrated above. Ready-made Programs currently live under
+The v1-style core and feature factories are the active implementation. Ready-made Programs currently live under
 `pyfastflow.experimental` while their user-facing contracts settle.
 
 Useful starting points:
@@ -298,8 +296,7 @@ Useful starting points:
   and
   [`examples/flow_acc_sfd_lm_raw_quadrants.py`](./examples/flow_acc_sfd_lm_raw_quadrants.py):
   hard-coded baselines for measuring the cost of the machinery;
-- [`examples/graphflood`](./examples/graphflood): GraphFlood program examples;
-- [`examples/core/lem`](./examples/core/lem): landscape-evolution examples.
+- [`examples/graphflood`](./examples/graphflood): GraphFlood program examples.
 
 ## License and authors
 

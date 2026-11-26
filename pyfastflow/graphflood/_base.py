@@ -19,6 +19,10 @@ GraphFlood programs have in common:
 ``graphflood_builder(name, supports_tree=True)`` adds the ``tree`` config: a D4
 quadtree replaces the grid bundle, every array has ``tree.capacity`` entries on
 one row, and ``dx``, ``boundary``, ``outlet`` and ``nodata`` belong to the tree.
+``graphflood_builder(name, structure=(build, options))`` makes the program
+build and own that grid instead (``ProgramBuilder.structure`` ``tree``,
+from the ``options`` keyword arguments, ``dx`` among them; it sets ``nx``,
+``ny`` and ``topology``).
 
 ``add_warmup(b)`` adds the analytical hillslope warm-up: ``warmup_relaxation``
 and ``depth_cap`` params and the private pipeline ``_warmup_pass`` (TOPOLOGY
@@ -75,13 +79,20 @@ def _minima_cases(cordonnier, reconstruct):
     return cases
 
 
-def graphflood_builder(name, *, supports_tree=False):
+def graphflood_builder(name, *, supports_tree=False, structure=None):
     """ProgramBuilder with the shared GraphFlood recipe (see module doc)."""
     b = ProgramBuilder(name)
-    if supports_tree:
+    if structure is not None:
+        build, options = structure
+        b.structure("tree", build, options=options,
+                    dims=lambda tree: {**tree.dims, "topology": tree.topology})
+        supports_tree = True
+    elif supports_tree:
         b.config("tree", default=None)
     b.dim("ny").dim("nx")
-    b.config("ny").config("nx").config("dx", default=1.0)
+    b.config("ny").config("nx")
+    if structure is None:
+        b.config("dx", default=1.0)
     b.config("topology", choices=("D4", "D8"), default="D8")
     b.config("boundary", choices=("normal", "periodic_EW", "periodic_NS"),
              default="normal")
@@ -132,8 +143,8 @@ def graphflood_builder(name, *, supports_tree=False):
         b.data(data, "f32", (FLAT,), lifetime="temp")
     b.data("fill_frontier", "i32", (2 * FLAT,), lifetime="temp")
 
-    def grid_structure(be, *, nx, ny, dx, topology, boundary, outlet, nodata,
-                       tree=None):
+    def grid_structure(be, *, nx, ny, topology, boundary, outlet, nodata,
+                       tree=None, dx=1.0):
         _cupy_only(be)
         if tree is not None:
             if (nx, ny) != (tree.capacity, 1):
@@ -146,8 +157,8 @@ def graphflood_builder(name, *, supports_tree=False):
         return make_grid_group(be, topology=topology, boundary=boundary,
                                outlet=outlet, nodata=nodata)
 
-    def grid_params(be, pool, *, nx, ny, dx, topology, boundary, outlet,
-                    nodata, tree=None):
+    def grid_params(be, pool, *, nx, ny, topology, boundary, outlet,
+                    nodata, tree=None, dx=1.0):
         del boundary
         if tree is not None:
             return tree.parameters
@@ -155,7 +166,8 @@ def graphflood_builder(name, *, supports_tree=False):
                                     outlet=outlet, nodata=nodata)
 
     b.bundle("grid", grid_structure, grid_params, dims=("nx", "ny"),
-             config=("dx", "topology", "boundary", "outlet", "nodata")
+             config=(() if structure is not None else ("dx",))
+             + ("topology", "boundary", "outlet", "nodata")
              + (("tree",) if supports_tree else ()))
 
     # Initial surfaces.

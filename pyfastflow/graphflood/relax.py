@@ -29,7 +29,9 @@ Typical use::
 
 On a D4 quadtree, ``GraphFloodRelax(be, tree=tree, topology="D4", **tree.dims)``
 runs the same passes; ``reconstruct_epsilon`` and ``fill_topography`` need the
-raster and are unavailable there.
+raster and are unavailable there. ``relax_builder`` / ``finish_relax`` give
+the recipe and its host methods to programs that own their grid
+(``pyfastflow.graphflood.quadtree``).
 
 Author: B.G (10/2026)
 """
@@ -44,9 +46,9 @@ from ._relax import (
 )
 
 
-def build_graphflood_relax() -> type:
-    """Build the GraphFloodRelax class."""
-    b = add_convergence(add_warmup(graphflood_builder("GraphFloodRelax", supports_tree=True)))
+def relax_builder(name, **options):
+    """ProgramBuilder of GraphFloodRelax; ``options`` go to ``graphflood_builder``."""
+    b = add_convergence(add_warmup(graphflood_builder(name, **options)))
     b.config("analytical_solver", choices=("local", "bottom_up"),
              default="bottom_up")
     b.param("relaxation", "auto", "f32", value=0.1, shape=SHAPE)
@@ -59,16 +61,25 @@ def build_graphflood_relax() -> type:
         "local": "update_depth_local", "bottom_up": "update_depth_bottom_up",
     })
     b.pipeline("run", TOPOLOGY + ("update_depth",))
-    program = b.freeze()
+    return b
 
-    def warmup(self, n=5):
-        """Capped analytical hillslope warm-up (see module doc)."""
-        self._warmup_pass(n)
 
-    program.warmup = warmup
+def _warmup(self, n=5):
+    """Capped analytical hillslope warm-up (see module doc)."""
+    self._warmup_pass(n)
+
+
+def finish_relax(program):
+    """Attach the GraphFloodRelax host methods to the frozen ``program``."""
+    program.warmup = _warmup
     return attach_convergence(finish_program(program))
+
+
+def build_graphflood_relax() -> type:
+    """Build the GraphFloodRelax class."""
+    return finish_relax(relax_builder("GraphFloodRelax", supports_tree=True).freeze())
 
 
 GraphFloodRelax = build_graphflood_relax()
 
-__all__ = ["GraphFloodRelax", "build_graphflood_relax"]
+__all__ = ["GraphFloodRelax", "build_graphflood_relax", "finish_relax", "relax_builder"]
