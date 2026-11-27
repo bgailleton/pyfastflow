@@ -1,4 +1,4 @@
-"""Device helpers of MinVoellmyProgram (``HelperBuilder`` recipes).
+"""Device helpers of MinVoellmyProgram (``Helper`` recipes).
 
   - ``mv_cell(r, c)``: flat index of the cell at row r, column c, wrapped
     across a periodic edge, -1 beyond any other edge;
@@ -21,7 +21,8 @@
 Author: B.G (11/2026)
 """
 
-from pyfastflow.core import HelperBuilder
+from pyfastflow.core.context.errors import ArgumentError
+from pyfastflow.core.model import Helper
 from pyfastflow.flood.fusw._common import literal
 
 PRECISIONS = {"f32": "float", "f64": "double"}
@@ -56,18 +57,18 @@ def make_cell(config):
     pc = b in ("periodic_EW", "periodic_EW_NS")
     row = f"r = (r + {ny}) % {ny};" if pr else "return -1;"
     col = f"c = (c + {nx}) % {nx};" if pc else "return -1;"
-    return HelperBuilder(f'''
+    return Helper(f'''
 __device__ int mv_cell(int r, int c) {{
     if (r < 0 || r >= {ny}) {{ {row} }}
     if (c < 0 || c >= {nx}) {{ {col} }}
     return r * {nx} + c;
 }}
-''').freeze()
+''')
 
 
 def make_bed(grid, cell, per_dx, real):
     c = literal(real)
-    return HelperBuilder(f'''
+    return Helper(f'''
 __device__ void mv_bed(const {real}* b, int r, int c, {real}* gx, {real}* gy, {real}* cb) {{
     {real} dx2 = {c(2)} * ({real})$ctx.grid.DX.get(0)$;
     {real} idx2 = {c(1)} / dx2;
@@ -77,28 +78,28 @@ __device__ void mv_bed(const {real}* b, int r, int c, {real}* gx, {real}* gy, {r
     *gy = (n >= 0 && s >= 0) ? $ctx.per_dx(b[s] - b[n], dx2, idx2)$ : {c(0)};
     *cb = {c(1)} / sqrt({c(1)} + *gx * *gx + *gy * *gy);
 }}
-''').compose("grid", grid).compose("cell", cell).compose("per_dx", per_dx).freeze()
+''', grid=grid, cell=cell, per_dx=per_dx)
 
 
 def make_cbrt(math, real):
     c = literal(real)
     body = f"pow(x, {c(1.0 / 3.0)})" if math == "exact" else "cbrt(x)"
-    return HelperBuilder(f"__device__ {real} mv_cbrt({real} x) {{ return {body}; }}\n").freeze()
+    return Helper(f"__device__ {real} mv_cbrt({real} x) {{ return {body}; }}\n")
 
 
 def make_per_dx(math, real):
     body = "(void)idx; return x / dx;" if math == "exact" else "(void)dx; return x * idx;"
-    return HelperBuilder(
-        f"__device__ {real} mv_per_dx({real} x, {real} dx, {real} idx) {{ {body} }}\n").freeze()
+    return Helper(
+        f"__device__ {real} mv_per_dx({real} x, {real} dx, {real} idx) {{ {body} }}\n")
 
 
 def make_velocity(real):
     c = literal(real)
-    return HelperBuilder(f'''
+    return Helper(f'''
 __device__ {real} mv_vel({real} h, {real} q) {{
     return q / fmax(h, {c(1e-10)});
 }}
-''').freeze()
+''')
 
 
 def make_face(real, open_):
@@ -106,7 +107,7 @@ def make_face(real, open_):
     (``open_``) the outward velocity of the cell when that face is open."""
     c = literal(real)
     if open_:
-        return HelperBuilder(f'''
+        return Helper(f'''
 __device__ {real} mv_uf({real} ua, int ga, {real} ub, int gb, const unsigned char* of,
                         int axis) {{
     if (ga >= 0 && gb >= 0) return (ua + ub) / {c(2)};
@@ -114,13 +115,13 @@ __device__ {real} mv_uf({real} ua, int ga, {real} ub, int gb, const unsigned cha
     if (ga < 0 && gb >= 0 && (of[gb] & (axis ? {BIT_N} : {BIT_W}))) return fmin(ub, {c(0)});
     return {c(0)};
 }}
-''').freeze()
-    return HelperBuilder(f'''
+''')
+    return Helper(f'''
 __device__ {real} mv_uf({real} ua, int ga, {real} ub, int gb) {{
     if (ga >= 0 && gb >= 0) return (ua + ub) / {c(2)};
     return {c(0)};
 }}
-''').freeze()
+''')
 
 
 def uf_call(config, ua, ga, ub, gb, axis):
@@ -131,17 +132,17 @@ def uf_call(config, ua, ga, ub, gb, axis):
 
 def make_upstream(real):
     c = literal(real)
-    return HelperBuilder(f'''
+    return Helper(f'''
 __device__ {real} mv_upq({real} uf, int ga, int gb, {real} qa, {real} qb) {{
     return (uf >= {c(0)} && ga >= 0) || gb < 0 ? qa : qb;
 }}
-''').freeze()
+''')
 
 
 def make_slope(per_dx, real):
     c = literal(real)
     tiny = c(1e-10)
-    return HelperBuilder(f'''
+    return Helper(f'''
 __device__ {real} mv_slope({real} hl, {real} hi, {real} hr, {real} bl, {real} bi, {real} br,
                          int l, int r, {real} dx, {real} idx) {{
     {real} si = bi + hi;
@@ -155,7 +156,7 @@ __device__ {real} mv_slope({real} hl, {real} hi, {real} hr, {real} bl, {real} bi
     }}
     return (d1 * wl + d2 * wr) / (wl + wr);
 }}
-''').compose("per_dx", per_dx).freeze()
+''', per_dx=per_dx)
 
 
 def make_near(cell, config):
@@ -164,7 +165,7 @@ def make_near(cell, config):
     k >= 25)."""
     nx = int(config["nx"])
     tx_n = tiles(config)[0]
-    return HelperBuilder(f'''
+    return Helper(f'''
 __device__ int mv_near_wet(const unsigned char* flag, int r0, int c0, int k) {{
     if (k >= 25) return 0;
     int a = k / 5, e = k % 5;
@@ -173,19 +174,19 @@ __device__ int mv_near_wet(const unsigned char* flag, int r0, int c0, int k) {{
     int g = $ctx.cell(r, c)$;
     return g >= 0 && flag[(g / {nx} / {TY}) * {tx_n} + (g % {nx}) / {TX}];
 }}
-''').compose("cell", cell).freeze()
+''', cell=cell)
 
 
 def make_pressure(pressure, real):
     if pressure not in PRESSURES:
-        raise ValueError(f"pressure must be one of {PRESSURES}, got {pressure!r}")
+        raise ArgumentError(f"pressure must be one of {PRESSURES}, got {pressure!r}")
     c = literal(real)
     g = f"({real})$ctx.GRAVITY.get(0)$"
     body = (f"(void)sigma; return {g} * h * (cb * cb);" if pressure == "modified"
             else f"(void)cb; return {g} * h / fmax({c(1)} + sigma, ({real})$ctx.DMIN.get(0)$);")
-    return HelperBuilder(
+    return Helper(
         f"__device__ {real} mv_pressure({real} h, {real} cb, {real} sigma) {{\n    {body}\n}}\n"
-    ).freeze()
+    )
 
 
 def make_rheology(rheology, centripetal, cbrt, real):
@@ -194,7 +195,7 @@ def make_rheology(rheology, centripetal, cbrt, real):
     momentum ``hc`` (dt h c); sets the flow status. The stop at h <= HMIN
     is the caller's."""
     if rheology not in RHEOLOGIES:
-        raise ValueError(f"rheology must be one of {RHEOLOGIES}, got {rheology!r}")
+        raise ArgumentError(f"rheology must be one of {RHEOLOGIES}, got {rheology!r}")
     c = literal(real)
     g = f"({real})$ctx.GRAVITY.get(0)$"
     cent = (f"\n    p = fmax(p + hc * cb / dt, {c(0)});" if centripetal
@@ -217,18 +218,17 @@ def make_rheology(rheology, centripetal, cbrt, real):
     else *stat = m * m > mu * p * xi * (h * h) / {g} ? 2 : 1;
     if (!turb || vc <= {c(0)}) m -= mu * p / cb * dt;
     return m;'''
-    return HelperBuilder(f'''
+    return Helper(f'''
 __device__ {real} mv_friction({real} h, {real} cb, {real} p, {real} hc, {real} ma,
                               {real} m, {real} dt, int i, unsigned char* stat) {{
     {body}
 }}
-''').compose("cbrt", cbrt).freeze()
+''', cbrt=cbrt)
 
 
-def helpers(bundles, config):
+def helpers(grid, config):
     """Every helper of the kernels, by the name they are composed under."""
     real = real_of(config)
-    grid = bundles["grid"]
     cell = make_cell(config)
     per_dx = make_per_dx(config["math"], real)
     return {

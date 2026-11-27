@@ -64,8 +64,8 @@ def _extent(config):
     return int(config["nx"]) * int(config["ny"])
 
 
-def _kernel(text, config, bundles):
-    return Kernel(text, domain=_extent(config), grid=bundles["grid"])
+def _kernel(text, config, view):
+    return Kernel(text, domain=_extent(config), grid=view["grid"])
 
 
 def _closed(config, i, j):
@@ -75,7 +75,7 @@ def _closed(config, i, j):
     return f"($ctx.grid.nodata({i})$ || $ctx.grid.nodata({j})$)"
 
 
-def _rate_kernel(bundles, config):
+def _rate_kernel(view, config):
     real, c = _real(config), literal(_real(config))
     return _kernel(warp_reduce(real) + f'''
 extern "C" __global__ void vi_rate(const {real}* h, unsigned int* control) {{
@@ -92,10 +92,10 @@ extern "C" __global__ void vi_rate(const {real}* h, unsigned int* control) {{
     if ((threadIdx.x & 31) == 0 && rate > {c(0)})
         atomicMax(&control[{K_RATE}], __float_as_uint((float)rate));
 }}
-''', config, bundles)
+''', config, view)
 
 
-def _dt_kernel(bundles, config):
+def _dt_kernel(view, config):
     real, c = _real(config), literal(_real(config))
     if config["time_step"] == "fixed":
         body = f"clock[{C_DT}] = (double)$ctx.dt.get(0)$;"
@@ -110,10 +110,10 @@ extern "C" __global__ void vi_dt(double* clock, const unsigned int* control) {{
     if (blockIdx.x * blockDim.x + threadIdx.x != 0) return;
     {body}
 }}
-''', domain=1, grid=bundles["grid"])
+''', domain=1, grid=view["grid"])
 
 
-def _flux_kernel(bundles, config):
+def _flux_kernel(view, config):
     real, c = _real(config), literal(_real(config))
     filtered = config["regulator"] != "bates"
     out = "Q_reg" if filtered else "Q"
@@ -165,7 +165,7 @@ extern "C" __global__ void vi_flux(const {real}* z, const {real}* h, {args}, con
         {out}[p] = s * width * q;
     }}
 }}
-''', config, bundles)
+''', config, view)
 
 
 def _vector_body(config, source):
@@ -183,7 +183,7 @@ def _vector_body(config, source):
     fy /= area;'''
 
 
-def _vector_kernel(bundles, config):
+def _vector_kernel(view, config):
     real = _real(config)
     closed = "" if not config["tree"]._has_nodata else f'''
     for (int p = $ctx.grid.nbr_begin(i)$; p < end; ++p) {{
@@ -199,10 +199,10 @@ extern "C" __global__ void vi_vector(const {real}* Q_reg, {real}* Fx, {real}* Fy
     Fx[i] = unknown ? ({real})nanf("") : fx;
     Fy[i] = fy;
 }}
-''', config, bundles)
+''', config, view)
 
 
-def _regulate_kernel(bundles, config):
+def _regulate_kernel(view, config):
     real, c = _real(config), literal(_real(config))
     upwind = config["regulator"] in ("q_upwind", "s_upwind")
     adaptive = config["regulator"] in ("s_upwind", "s_centered")
@@ -248,10 +248,10 @@ extern "C" __global__ void vi_regulate({real}* Q, const {real}* Q_reg, const {re
         Q[p] = s * width * fmin(fmax(blended, -room), room);
     }}
 }}
-''', config, bundles)
+''', config, view)
 
 
-def _depth_kernel(bundles, config):
+def _depth_kernel(view, config):
     real, c = _real(config), literal(_real(config))
     depth = config["outlet_depth"]
     hold = "" if depth is None else f'''
@@ -291,7 +291,7 @@ extern "C" __global__ void vi_depth({real}* h, const {real}* Q, const {real}* so
     if (out != 0.0) atomicAdd(&budget[{B_OUT}], out);
     h[i] = h_new;
 }}
-''', config, bundles)
+''', config, view)
 
 
 def _finalize_kernel():
@@ -305,7 +305,7 @@ extern "C" __global__ void vi_finalize(double* clock, unsigned int* control) {{
 ''', domain=1)
 
 
-def _velocity_kernel(bundles, config):
+def _velocity_kernel(view, config):
     real, c = _real(config), literal(_real(config))
     return _kernel(f'''
 extern "C" __global__ void vi_velocity(const {real}* h, const {real}* Q, {real}* u, {real}* v) {{
@@ -316,25 +316,25 @@ extern "C" __global__ void vi_velocity(const {real}* h, const {real}* Q, {real}*
     u[i] = fx * wet;
     v[i] = fy * wet;
 }}
-''', config, bundles)
+''', config, view)
 
 
-def _step_factory(be, bundles, config):
+def _step_factory(be, view, config):
     seq = Sequence()
     if config["time_step"] == "cfl":
-        seq.add("rate", _rate_kernel(bundles, config))
-    seq.add("dt", _dt_kernel(bundles, config))
-    seq.add("flux", _flux_kernel(bundles, config))
+        seq.add("rate", _rate_kernel(view, config))
+    seq.add("dt", _dt_kernel(view, config))
+    seq.add("flux", _flux_kernel(view, config))
     if config["regulator"] != "bates":
-        seq.add("vector", _vector_kernel(bundles, config))
-        seq.add("regulate", _regulate_kernel(bundles, config))
-    seq.add("depth", _depth_kernel(bundles, config))
+        seq.add("vector", _vector_kernel(view, config))
+        seq.add("regulate", _regulate_kernel(view, config))
+    seq.add("depth", _depth_kernel(view, config))
     seq.add("finalize", _finalize_kernel())
     return seq
 
 
-def _velocity_factory(be, bundles, config):
-    return _velocity_kernel(bundles, config)
+def _velocity_factory(be, view, config):
+    return _velocity_kernel(view, config)
 
 
 class VoronoiInertial(MeshFlood):
@@ -445,19 +445,15 @@ class VoronoiInertial(MeshFlood):
         self._velocity()
         return self._field("u"), self._field("v")
 
-    def regrid(self, level_map):
-        """Replace the grid from a level map and move the state; return the cell count."""
+    def _regrid(self, level_map):
         tree = self.tree
         u, v = self.velocity()
         qx, qy = cp.zeros(tree.capacity, self.real), cp.zeros(tree.capacity, self.real)
         qx[: tree.n], qy[: tree.n] = u[: tree.n] * self.h[: tree.n], v[: tree.n] * self.h[: tree.n]
-        try:
-            fx, fy = self.geometry.regrid_state(self, level_map, (qx, qy))
-        except ValueError as error:
-            if "exceed" not in str(error):
-                raise
-            self.stop_reason = str(error)
-            return tree.n
+        moved = self._regrid_water(level_map, (qx, qy))
+        if moved is None:
+            return False
+        fx, fy = moved
         n, m = tree.n, tree.n_links
         ptr = tree._array("PTR")[: n + 1].astype(cp.int64)
         rows = cp.repeat(cp.arange(n, dtype=cp.int64), ptr[1:] - ptr[:-1])
@@ -468,5 +464,5 @@ class VoronoiInertial(MeshFlood):
         if tree._has_nodata:
             Q[:m] = cp.where(tree.active[rows] & tree.active[cols], Q[:m], 0)
         self.Q[...] = Q
-        return n
+        return True
 

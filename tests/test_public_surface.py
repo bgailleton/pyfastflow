@@ -1,10 +1,9 @@
 """
-Unit 7: the public surface. `pyfastflow.core` and `pyfastflow.core.context`
-export exactly the agreed set of names, and every one resolves. Plus the
-host-block DATA capability (review point 5): a host block takes DATA arguments
-in its signature after ctx, resolved at compile to the bound DataHandle.
+Unit 7: the public surface. `pyfastflow.core` and `pyfastflow.core.model`
+export exactly the agreed set of names, and every one resolves. Plus a host
+step reading data: ``fn(ns)`` reads a handle as ``ns.<name>``.
 
-Author: B.G (09/2026)
+Author: B.G (11/2026)
 """
 
 import importlib
@@ -12,14 +11,11 @@ import importlib
 import pytest
 
 _EXPECTED = {
-    "Backend", "require_backend", "Parameter", "Pool", "DataHandle",
-    "KernelBuilder", "HelperBuilder", "GroupBuilder", "HostBlockBuilder",
-    "freeze_helper", "freeze_kernel",
-    "RoutineBuilder", "SequenceBuilder", "ProgramBuilder", "REQUIRED", "Dim", "Extent",
-    "Node", "FrozenKernel", "FrozenHelper", "FrozenGroup", "SlotKind",
-    "CompiledKernel", "CompiledRoutine", "CompiledSequence", "new_uid",
-    "share_leaf", "find_param_paths",
-    "PyFastFlowError", "BuildError", "ContractError", "FrozenError", "BindError",
+    "Backend", "require_backend", "Parameter", "Pool", "DataHandle", "Extent", "new_uid",
+    "Kernel", "Helper", "Group", "Sequence", "Namespace", "compile_kernel", "compile_sequence",
+    "CompiledKernel", "CompiledSequence", "requirements", "Requirement", "Resolution",
+    "Model", "Declarations", "Dim", "REQUIRED", "BorrowedParams",
+    "PyFastFlowError", "ArgumentError", "BuildError", "ContractError", "RecipeError", "SequenceError", "DeclarationError",
     "CompileError", "ParameterError", "PoolError", "ProgramError",
 }
 
@@ -32,12 +28,19 @@ def test_core_all_is_exact():
         assert getattr(core, name) is not None
 
 
-def test_core_context_all_is_exact():
-    import pyfastflow.core.context as ctx
+_MODEL = {
+    "BorrowedParams", "CompileError", "CompiledKernel", "CompiledSequence", "Declarations", "Dim",
+    "GRAPH_UNROLL", "Group", "Helper", "Kernel", "Model", "Namespace", "REQUIRED", "RecipeError",
+    "Requirement", "Resolution", "Sequence", "SequenceError", "compile_kernel", "compile_sequence", "requirements",
+}
 
-    assert set(ctx.__all__) == _EXPECTED
-    for name in ctx.__all__:
-        assert getattr(ctx, name) is not None
+
+def test_core_model_all_is_exact():
+    import pyfastflow.core.model as model
+
+    assert set(model.__all__) == _MODEL
+    for name in model.__all__:
+        assert getattr(model, name) is not None
 
 
 def test_cupy_mfd_topology_public_recipes():
@@ -55,17 +58,14 @@ def test_cupy_mfd_topology_public_recipes():
         "snapshot_receivers", "receiver_rank", "dirs_weights",
         "indegree_reset", "indegree_count",
     }
-    bound = ranked["receiver_rank"].build()
-    addresses = bound.addresses()
-    assert ("init", "rec") in addresses
-    assert ("forward", "ancestor_in") in addresses
-    assert ("backward", "rank_out") in addresses
-    bound.close()
-    bound = ranked["dirs_weights"].build()
-    addresses = bound.addresses()
+    rank = ranked["receiver_rank"]
+    assert [step[1] for step in rank.steps] == ["init", "jumps"]
+    assert "rec" in rank.steps[0][2].data
+    forward, backward = rank.steps[1][2].steps
+    assert forward[1] == "forward" and "ancestor_in" in forward[2].data
+    assert backward[1] == "backward" and "rank_out" in backward[2].data
     for name in ("z", "rec_initial", "rec", "rank", "dirs", "mfd_w"):
-        assert (name,) in addresses
-    bound.close()
+        assert name in ranked["dirs_weights"].data
 
     with pytest.raises(ValueError, match="method must be one of"):
         make_mfd_topology(be, grid, method="unknown", n_flat=16)
@@ -83,38 +83,28 @@ def _taichi_available():
 
 
 @pytest.mark.skipif(not _taichi_available(), reason="taichi not available")
-def test_host_block_takes_data_argument():
+def test_host_step_reads_data():
+    import numpy as np
     import taichi as ti
 
     ti.init(arch=ti.gpu)
-    from pyfastflow.core.context.backends import Backend
-    from pyfastflow.core.context.host_block import HostBlockBuilder
+    from pyfastflow.core import Backend
+    from pyfastflow.core.model import Namespace, Sequence, compile_sequence
 
     be = Backend.from_name("taichi")
     pool = be.pool()
 
-    def _hb(ctx, counts):
-        # counts is a DATA argument, resolved to the bound DataHandle; the
-        # device->host copy is visible right here in the block's own source.
-        ctx.N.set(int(counts.to_numpy().sum()))
+    def _count(ns):
+        # counts is a DataHandle; the device->host copy is visible right here.
+        ns.N.set(int(ns.counts.to_numpy().sum()))
 
-    hb = HostBlockBuilder(_hb).freeze()
-    # PARAM N is derived (ctx.N.set) and counts is a DATA slot (signature)
-    from pyfastflow.core.context.slot import SlotKind
-
-    assert hb.slots.names(SlotKind.PARAM) == {"N"}
-    assert hb.slots.names(SlotKind.DATA) == {"counts"}
-
-    b = hb.build()
     n_p = be.ParameterCls("N", dtype="i32", mode="scalar", value=0, pool=pool)
     counts = pool.get_data(ti.i32, (5,))
-    counts.from_numpy(__import__("numpy").array([1, 2, 3, 4, 5], dtype="int32"))
-    b.bind("N", n_p)
-    b.bind("counts", counts)
-    run = b.compile()  # host block: name resolution, backend ignored
+    counts.from_numpy(np.array([1, 2, 3, 4, 5], dtype="int32"))
+    run = compile_sequence(Sequence().host("count", _count), be, Namespace({"N": n_p, "counts": counts}))
     run()
     assert int(n_p.read()) == 15
-    b.close()
+    run.close()
     counts.release()
     n_p.destroy()
     pool.clear_all(force=True)

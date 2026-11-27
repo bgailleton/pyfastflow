@@ -1,16 +1,15 @@
 """
-Unit 3: builder slots derived from the template's own contract and signature,
-not restated by hand. Structural (freeze only, no device compile), so no
-backend init is needed.
+Unit 3: a recipe's parameters and data derived from its template's own ctx
+chains and signature, checked at construction. Structural (no device
+compile), so no backend init is needed.
 
-Author: B.G (09/2026)
+Author: B.G (11/2026)
 """
 
 import pytest
 
-from pyfastflow.core.context.builder import GroupBuilder, HelperBuilder, KernelBuilder
-from pyfastflow.core.context.contract import ContractError
-from pyfastflow.core.context.slot import BuildError, SlotKind
+from pyfastflow.core.context.errors import BuildError
+from pyfastflow.core.model import Group, Helper, Kernel, RecipeError
 
 
 # module-level templates so inspect.getsource can recover them
@@ -39,73 +38,70 @@ def _kernel_deadend(ctx, z):
         z[i] = ctx.g.bogus.get(0)
 
 
-def _kernel_only_K(ctx, z):
+def _kernel_into_part(ctx, z):
     for i in z:
-        z[i] = ctx.K.get(0)
+        z[i] = ctx.g.NX.get(0) + ctx.g.r(i)
 
 
-def test_kernel_derives_param_and_data_sets_exactly():
-    f = KernelBuilder(_kernel).freeze()
-    assert f.slots.names(SlotKind.PARAM) == {"K", "DT"}
-    assert f.slots.names(SlotKind.DATA) == {"z", "s"}
+def _kernel_no_ctx(z):
+    pass
+
+
+def test_kernel_derives_params_and_data_exactly():
+    k = Kernel(_kernel)
+    assert k.params == {"K", "DT"}
+    assert k.data == ("z", "s")
 
 
 def test_helper_does_not_turn_call_args_into_data():
-    f = HelperBuilder(_helper).freeze()
-    assert f.slots.names(SlotKind.PARAM) == {"NX"}
-    assert f.slots.names(SlotKind.DATA) == set()  # z, i are device-call arguments
+    h = Helper(_helper)
+    assert h.params == {"NX"}
+    assert not hasattr(h, "data")  # z, i are device-call arguments
 
 
-def test_missing_reports_uncomposed_call_root():
-    kb = KernelBuilder(_kernel_bad_call)
-    assert kb.missing() == {"foo"}
-    with pytest.raises(ContractError, match="foo"):
-        kb.freeze()
+def test_bare_call_root_that_is_no_part_raises():
+    with pytest.raises(RecipeError, match="foo"):
+        Kernel(_kernel_bad_call)
 
 
-def test_full_chain_failure_names_deepest_node():
-    inner = HelperBuilder(_inner).freeze()  # provides NX only
-    kb = KernelBuilder(_kernel_deadend).compose("g", inner)
-    with pytest.raises(ContractError, match="dead-ends"):
-        kb.freeze()
+def test_chain_into_a_part_must_resolve():
+    with pytest.raises(RecipeError, match="bogus"):
+        Kernel(_kernel_deadend, g=Helper(_inner))
 
 
-def test_param_rejects_derived_slots():
-    with pytest.raises(BuildError, match="already a template-derived"):
-        KernelBuilder(_kernel_only_K).param("K").freeze()
+def test_chain_into_a_group_reaches_its_params_and_parts():
+    g = Group(params=("NX",), r=Helper(_inner))
+    k = Kernel(_kernel_into_part, g=g)
+    assert k.params == frozenset() and set(k.parts) == {"g"}
 
 
-def test_param_declares_extra_slot_the_template_omits():
-    # NX is not referenced by the template; param() adds it (a share canonical)
-    f = KernelBuilder(_kernel_only_K).param("NX").freeze()
-    assert f.slots.names(SlotKind.PARAM) == {"K", "NX"}
+def test_dtypes_on_non_data_name_raises():
+    with pytest.raises(RecipeError, match="not data arguments"):
+        Kernel(_kernel, dtypes={"nope": "f32"})
 
 
-def test_data_on_non_signature_name_raises():
-    with pytest.raises(BuildError, match="not a DATA argument"):
-        KernelBuilder(_kernel_only_K).data("nope", dtype="f32").freeze()
+def test_dtypes_attach_to_data_arguments():
+    k = Kernel(_kernel, dtypes={"z": "f32"})
+    assert k.dtypes == {"z": "f32"}
 
 
-def test_data_attaches_dtype_to_signature_arg():
-    f = KernelBuilder(_kernel).data("z", dtype="f32").freeze()
-    assert f.slots["z"].dtype == "f32"
-    assert f.slots["s"].dtype is None
+def test_first_argument_must_be_ctx():
+    with pytest.raises(BuildError, match="ctx"):
+        Kernel(_kernel_no_ctx)
 
 
-def test_helper_data_raises():
-    # framework misuse -> a BuildError subclass (Unit 7), not TypeError
-    with pytest.raises(BuildError):
-        HelperBuilder(_helper).data("z", dtype="f32")
+def test_part_kinds():
+    with pytest.raises(RecipeError, match="expected a Helper or Group"):
+        Kernel(_kernel, g=Kernel(_kernel))
+    with pytest.raises(RecipeError, match="reserved"):
+        Kernel(_kernel, bk=Helper(_inner))
 
 
 def test_group_params_are_all_explicit():
-    inner = HelperBuilder(_inner).freeze()
-    g = GroupBuilder().param("NX").compose("r", inner).freeze()
-    assert g.slots.names(SlotKind.PARAM) == {"NX"}
-    assert set(g.children) == {"r"}
+    g = Group(params=("NX",), r=Helper(_inner))
+    assert g.params == {"NX"}
+    assert set(g.parts) == {"r"}
 
 
-def test_constructor_requires_freeze():
-    f = KernelBuilder(_kernel).freeze()
-    assert f.slots.names(SlotKind.PARAM) == {"K", "DT"}
-    assert f.slots.names(SlotKind.DATA) == {"z", "s"}
+def test_recipe_errors_are_build_errors():
+    assert issubclass(RecipeError, BuildError)

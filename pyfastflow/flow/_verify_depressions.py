@@ -1,5 +1,6 @@
 """Numerical verification for depression handling."""
 
+from pyfastflow.core.context.errors import ArgumentError
 import os
 import sys
 from collections import deque
@@ -125,54 +126,21 @@ def check_all(rec: np.ndarray, nx: int, ny: int, can_out: np.ndarray) -> dict:
     return out
 
 
-def _label_only_sequence(backend, deps, grid_params, n_flat, rec, rec_jump, bid, basin_route=None):
+def _label_only_sequence(backend, deps, grid_params, rec, bid, basin_route):
     """
-    A compiled Sequence (sequence.py) whose only block is `deps`'s
-    basin-labelling block, so the two labelling implementations can be run
-    over one and the same receiver graph and diffed.
-
-    Reuses bound.py's own `bind_leaf` and flow/__init__.py's private
-    `_bind_grid_everywhere` - the same leaf-name binding make_depression_solver
-    uses for its own "label_basins" block - so what is measured here is the
-    labelling block exactly as the solver itself drives it, not a
-    re-implementation of the binding logic.
+    A compiled Sequence running only the basin labelling of ``deps``,
+    seeded from ``rec`` as make_depression_solver seeds it (``basin_route``
+    copied from ``rec``, labelled with ``rec_jump`` read as
+    ``basin_route``), so the two labelling implementations can be run over
+    one and the same receiver graph and diffed.
 
     """
-    from ..core import SequenceBuilder
-    from . import _bind_grid_everywhere, _bind_if_present
+    from ..core.model import Namespace, Sequence, compile_sequence
 
-    # vanilla now labels from the carried basin_route (seeded here from rec),
-    # not from rec directly - see make_depression_solver.
-    is_route = "merge_basin_route" in deps
-
-    sb = SequenceBuilder()
-    if is_route:
-        sb.add("seed", deps["copy_field"])
-        sb.add("label_basins", deps["label_basins"])
-        sb.step("seed")
-        sb.step("label_basins")
-    else:
-        sb.add("label_basins", deps["label_basins"])
-        sb.step("label_basins")
-    frozen = sb.freeze()
-    bound = frozen.build()
-
-    if is_route:
-        bound.bind(("seed", "src"), rec)
-        bound.bind(("seed", "dst"), basin_route)
-        bound.bind_leaf(
-            {"rec_jump": basin_route, "basin_route": basin_route, "bid": bid},
-            prefix=("label_basins",),
-        )
-    else:
-        bound.bind_leaf({"rec": rec, "rec_jump": rec_jump, "bid": bid}, prefix=("label_basins",))
-        _bind_if_present(bound, ("label_basins", "copy_rec_to_recjump", "src"), rec)
-        _bind_if_present(bound, ("label_basins", "copy_rec_to_recjump", "dst"), rec_jump)
-    _bind_grid_everywhere(bound, grid_params)
-
-    compiled = bound.compile()
-    bound.close()
-    return compiled
+    seq = (Sequence().add("seed", deps["copy_field"], src="rec", dst="basin_route")
+           .add("label_basins", deps["label_basins"], rec_jump="basin_route"))
+    return compile_sequence(seq, backend, Namespace({"rec": rec, "bid": bid, "basin_route": basin_route},
+                                                    groups={"grid": grid_params}))
 
 
 def run(backend: str):
@@ -189,11 +157,12 @@ def run(backend: str):
         import quadrants as qd
         qd.init(arch=qd.gpu)
     elif backend != "cupy":
-        raise ValueError(f"unknown backend {backend!r}")
+        raise ArgumentError(f"unknown backend {backend!r}")
 
     from ..core import Backend
     from ..grid import make_grid_group, make_grid_parameters
-    from . import bind_depression_solver, make_depression_solver, make_depressions, make_receivers
+    from ..core.model import Namespace, compile_sequence
+    from . import make_depression_solver, make_depressions, make_receivers
 
     _bk = Backend.from_name(backend); ParamCls, dtypes = _bk.ParameterCls, _bk.dtypes
     i32, i64, f32, u8 = dtypes["i32"], dtypes["i64"], dtypes["f32"], dtypes["u8"]
@@ -232,14 +201,11 @@ def run(backend: str):
     ndep_p = ParamCls("NDEP", dtype="i32", mode="scalar", value=0, pool=pool)
 
     recv = make_receivers(_bk, grid, topology="D8", mode="steepest")
-    recv_bound = recv["receivers"].build()
-    recv_bound.bind_leaf(grid_params)
-    recv_bound.bind("z", z)
-    recv_bound.bind("rec", rec)
-    recv_kernel = recv_bound.compile(_bk)
+    recv_kernel = compile_sequence(recv["receivers"], _bk,
+                                   Namespace({"z": z, "rec": rec}, groups={"grid": grid_params}))
 
     buffers = dict(
-        rec=rec, z=z, bid=bid, rec_jump=rec_jump, z_prime=z_prime,
+        rec=rec, z=z, ndep=ndep_p, bid=bid, rec_jump=rec_jump, z_prime=z_prime,
         is_border=is_border, basin_saddle=basin_saddle, basin_saddlenode=basin_saddlenode,
         outlet=outlet, rerouted=rerouted, tag=tag, tag_alt=tag_alt,
         rec_scratch=rec_scratch, basin_route=basin_route, b_rcv=b_rcv,
@@ -248,19 +214,12 @@ def run(backend: str):
     solvers = {}
     labellers = {}
     for method, reroute in COMBOS:
-        deps = make_depressions(_bk, grid, ndep_p, method=method, reroute=reroute, n_flat=n)
-        frozen, _ = make_depression_solver(
-            _bk, deps, grid_params, method=method, reroute=reroute, n_flat=n, block_size=BLOCK,
-        )
-        bound = bind_depression_solver(
-            frozen, grid_params, ndep_p=ndep_p, method=method, reroute=reroute, **buffers,
-        )
-        solvers[(method, reroute)] = bound.compile(_bk)
-        bound.close()
+        deps = make_depressions(_bk, grid, method=method, reroute=reroute, n_flat=n)
+        solvers[(method, reroute)] = compile_sequence(
+            make_depression_solver(_bk, deps, method=method, reroute=reroute), _bk,
+            Namespace(buffers, groups={"grid": grid_params}))
         if reroute == "carve":
-            labellers[method] = _label_only_sequence(
-                backend, deps, grid_params, n, rec, rec_jump, bid, basin_route
-            )
+            labellers[method] = _label_only_sequence(_bk, deps, grid_params, rec, bid, basin_route)
 
     terrains = (
         ("smooth", make_smooth_terrain(nx, ny, SEED)),
@@ -324,7 +283,6 @@ def run(backend: str):
     for _labeller in labellers.values():
         _labeller.close()
     recv_kernel.close()
-    recv_bound.close()
     ndep_p.destroy()
     for h in (z, rec, rec_scratch, rec_jump, bid, z_prime, is_border, basin_saddle,
               basin_saddlenode, outlet, tag, tag_alt, rerouted, basin_route, b_rcv):
@@ -337,6 +295,6 @@ if __name__ == "__main__":
     n_flat, rows = run(backend_arg)
     print(f"{backend_arg}: n_flat={n_flat} side={SIDE}")
     for terrain, method, reroute, trips, checks in rows:
-        trip_str = f" passes={list(trips)}" if trips else ""
+        trip_str = f" passes={trips}" if trips else ""
         detail = " ".join(f"{k}={v}" for k, v in checks.items())
         print(f"{backend_arg} {terrain:7s} {method:14s} {reroute:19s}{trip_str} {detail}")

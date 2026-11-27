@@ -1,18 +1,19 @@
-"""Surface operations for GraphFlood."""
+"""Surface operations for GraphFlood.
+
+The ``*_NAMES`` dicts give the model names a factory's recipe reads.
+
+Author: B.G (11/2026)
+"""
 
 import math
-from pyfastflow.core import KernelBuilder, SequenceBuilder
-from pyfastflow.flow import (
-    depression_binding_plan, make_depression_solver, make_depressions,
-    make_mfd_topology,
-)
-from pyfastflow.flow._program_cupy import BLOCK, _cupy_only, _grid_leaf_plan
+from pyfastflow.core.model import Kernel, Sequence
+from pyfastflow.flow import make_depression_solver, make_depressions, make_mfd_topology
+from pyfastflow.flow._program_cupy import _cupy_only
 
-def _make_surface_factory(be, _bundles, config):
+def _make_surface_factory(be, _view, config):
     _cupy_only(be)
     n = config["nx"] * config["ny"]
-    return KernelBuilder(
-        f'''extern "C" __global__ void make_hydraulic_surface(
+    return Kernel(f'''extern "C" __global__ void make_hydraulic_surface(
                 const float* z, const float* h, float* surface,
                 double* hydraulic_surface) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -21,30 +22,24 @@ def _make_surface_factory(be, _bundles, config):
                 surface[i] = (float)eta;
                 hydraulic_surface[i] = eta;
             }}
-        }}''',
-        domain=n,
-    ).freeze()
+        }}''', domain=n)
 
-def _refresh_hydraulic_surface_factory(be, _bundles, config):
+def _refresh_hydraulic_surface_factory(be, _view, config):
     """Refresh double precision eta after a minima method changes h."""
     _cupy_only(be)
     n = config["nx"] * config["ny"]
-    return KernelBuilder(
-        f'''extern "C" __global__ void refresh_hydraulic_surface(
+    return Kernel(f'''extern "C" __global__ void refresh_hydraulic_surface(
                 const float* z, const float* h,
                 double* hydraulic_surface) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < {n})
                 hydraulic_surface[i] = (double)z[i] + (double)h[i];
-        }}''',
-        domain=n,
-    ).freeze()
+        }}''', domain=n)
 
-def _route_factory(be, bundles, config):
+def _route_factory(be, view, config):
     _cupy_only(be)
     n = config["nx"] * config["ny"]
-    return KernelBuilder(
-        f'''extern "C" __global__ void graphflood_receivers_f64(
+    return Kernel(f'''extern "C" __global__ void graphflood_receivers_f64(
                 const double* surface, int* rec) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= {n}) return;
@@ -64,60 +59,42 @@ def _route_factory(be, bundles, config):
                 }}
             }}
             rec[i] = receiver;
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
+        }}''', domain=n, grid=view["grid"])
 
-def _snapshot_factory(be, bundles, config):
+def _snapshot_factory(be, view, config):
     _cupy_only(be)
     return make_mfd_topology(
-        be, bundles["grid"], method="cordonnier_rank",
+        be, view["grid"], method="cordonnier_rank",
         n_flat=config["nx"] * config["ny"], topology=config["topology"],
         quantized_weight=config.get("quantized_weight", False),
     )["snapshot_receivers"]
 
-def _carve_factory(be, bundles, config):
+def _carve_factory(be, view, config):
     _cupy_only(be)
-    n = config["nx"] * config["ny"]
-    deps = make_depressions(
-        be, bundles["grid"], bundles.param("ndep"), method="optimized",
-        reroute="carve", n_flat=n,
-    )
-    return make_depression_solver(
-        be, deps, bundles.bundle_params("grid"), method="optimized",
-        reroute="carve", n_flat=n, block_size=BLOCK,
-    )[0]
+    deps = make_depressions(be, view["grid"], method="optimized", reroute="carve",
+                            n_flat=config["nx"] * config["ny"])
+    return make_depression_solver(be, deps, method="optimized", reroute="carve")
 
-def _carve_plan(frozen, _be):
-    plan = depression_binding_plan(frozen, method="optimized", reroute="carve")
-    return {target: (
-                "surface" if value == "z" else
-                "basin_outlet" if value == "outlet" else value
-            )
-            for target, value in plan.items()}
 
-def _rank_factory(be, bundles, config):
+CARVE_NAMES = {"z": "surface", "outlet": "basin_outlet"}
+
+
+def _rank_factory(be, view, config):
     _cupy_only(be)
     return make_mfd_topology(
-        be, bundles["grid"], method="cordonnier_rank",
+        be, view["grid"], method="cordonnier_rank",
         n_flat=config["nx"] * config["ny"], topology=config["topology"],
         quantized_weight=config.get("quantized_weight", False),
     )["receiver_rank"]
 
-def _rank_plan(_frozen, _be):
-    return {
-        "init.rec": "rec", "init.ancestor": "rank_ancestor", "init.rank": "rank",
-        "forward.ancestor_in": "rank_ancestor", "forward.rank_in": "rank",
-        "forward.ancestor_out": "rank_ancestor_alt", "forward.rank_out": "rank_alt",
-        "backward.ancestor_in": "rank_ancestor_alt", "backward.rank_in": "rank_alt",
-        "backward.ancestor_out": "rank_ancestor", "backward.rank_out": "rank",
-    }
+RANK_NAMES = {"ancestor": "rank_ancestor", "ancestor_alt": "rank_ancestor_alt"}
 
-def _cordonnier_surface_factory(be, _bundles, config, *, fill_depth):
+
+def _cordonnier_surface_factory(be, _view, config, *, fill_depth):
     """Build Cordonnier's path-maximum routing potential."""
     _cupy_only(be)
     n = config["nx"] * config["ny"]
-    init = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_fill_init(
+    init = Kernel(f'''extern "C" __global__ void graphflood_fill_init(
                 const float* surface, const int* rec,
                 int* ancestor, int* rank, float* spill) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -125,10 +102,8 @@ def _cordonnier_surface_factory(be, _bundles, config, *, fill_depth):
             ancestor[i] = rec[i];
             rank[i] = rec[i] == i ? 0 : 1;
             spill[i] = surface[i];
-        }}''', domain=n,
-    ).freeze()
-    jump = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_fill_jump(
+        }}''', domain=n)
+    jump = Kernel(f'''extern "C" __global__ void graphflood_fill_jump(
                 const int* ancestor_in, const int* rank_in,
                 const float* spill_in, int* ancestor_out, int* rank_out,
                 float* spill_out) {{
@@ -144,16 +119,14 @@ def _cordonnier_surface_factory(be, _bundles, config, *, fill_depth):
                 rank_out[i] = rank_in[i] + rank_in[a];
                 spill_out[i] = fmaxf(spill_in[i], spill_in[a]);
             }}
-        }}''', domain=n,
-    ).freeze()
+        }}''', domain=n)
     h_argument = "float* h, " if fill_depth else ""
     h_update = (
         "if (added_depth > 0.0f) h[i] += added_depth;"
         if fill_depth else ""
     )
     apply_name = "graphflood_apply_fill" if fill_depth else "graphflood_apply_carve"
-    apply = KernelBuilder(
-        f'''extern "C" __global__ void {apply_name}(
+    apply = Kernel(f'''extern "C" __global__ void {apply_name}(
                 {h_argument}float* surface, const float* spill,
                 const int* rec_initial, const int* rec,
                 unsigned char* conditioned) {{
@@ -165,85 +138,57 @@ def _cordonnier_surface_factory(be, _bundles, config, *, fill_depth):
                               || rec_initial[i] != rec[i]) ? 1u : 0u;
             {h_update}
             surface[i] = filled;
-        }}''', domain=n,
-    ).freeze()
+        }}''', domain=n)
     rounds = math.ceil(math.log2(max(2, n))) + 1
     if rounds % 2:
         rounds += 1
-    return (SequenceBuilder()
-            .add("init", init).add("forward", jump).add("backward", jump)
-            .add("apply", apply).step("init")
-            .loop(("forward", "backward"), max_times=rounds // 2)
-            .step("apply").freeze())
+    pair = dict(ancestor_in="rank_ancestor", rank_in="rank", spill_in="z_prime",
+                ancestor_out="rank_ancestor_alt", rank_out="rank_alt", spill_out="steepest_slope")
+    back = {key: pair[key.replace("_out", "_in") if key.endswith("_out") else key.replace("_in", "_out")]
+            for key in pair}
+    jumps = Sequence().add("forward", jump, **pair).add("backward", jump, **back)
+    conditioned = "is_border" if fill_depth else "hydraulic_conditioned"
+    return (Sequence().add("init", init, ancestor="rank_ancestor", spill="z_prime")
+            .loop("jumps", jumps, rounds // 2)
+            .add("apply", apply, spill="z_prime", conditioned=conditioned))
 
-def _cordonnier_fill_factory(be, bundles, config):
+def _cordonnier_fill_factory(be, view, config):
     """Physically fill z+h to Cordonnier's path maximum."""
     return _cordonnier_surface_factory(
-        be, bundles, config, fill_depth=True,
+        be, view, config, fill_depth=True,
     )
 
-def _cordonnier_carve_factory(be, bundles, config):
+def _cordonnier_carve_factory(be, view, config):
     """Build the same routing potential without changing water depth."""
     return _cordonnier_surface_factory(
-        be, bundles, config, fill_depth=False,
+        be, view, config, fill_depth=False,
     )
 
-def _cordonnier_fill_plan(_frozen, _be):
-    return {
-        "init.surface": "surface", "init.rec": "rec",
-        "init.ancestor": "rank_ancestor", "init.rank": "rank",
-        "init.spill": "z_prime",
-        "forward.ancestor_in": "rank_ancestor",
-        "forward.rank_in": "rank", "forward.spill_in": "z_prime",
-        "forward.ancestor_out": "rank_ancestor_alt",
-        "forward.rank_out": "rank_alt",
-        "forward.spill_out": "steepest_slope",
-        "backward.ancestor_in": "rank_ancestor_alt",
-        "backward.rank_in": "rank_alt",
-        "backward.spill_in": "steepest_slope",
-        "backward.ancestor_out": "rank_ancestor",
-        "backward.rank_out": "rank", "backward.spill_out": "z_prime",
-        "apply.h": "h", "apply.surface": "surface",
-        "apply.spill": "z_prime", "apply.rec_initial": "rec_initial",
-        "apply.rec": "rec", "apply.conditioned": "is_border",
-    }
-
-def _cordonnier_carve_plan(frozen, be):
-    plan = _cordonnier_fill_plan(frozen, be)
-    plan.pop("apply.h")
-    plan["apply.conditioned"] = "hydraulic_conditioned"
-    return plan
-
-def _reset_h_factory(be, _bundles, config):
+def _reset_h_factory(be, _view, config):
     _cupy_only(be)
     n = config["nx"] * config["ny"]
-    return KernelBuilder(
-        f'''extern "C" __global__ void graphflood_reset_h(float* h) {{
+    return Kernel(f'''extern "C" __global__ void graphflood_reset_h(float* h) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < {n}) h[i] = 0.0f;
-        }}''', domain=n,
-    ).freeze()
+        }}''', domain=n)
 
-def _copy_fill_depth_factory(be, _bundles, config):
+def _copy_fill_depth_factory(be, _view, config):
     """Turn the reconstructed surface into initial physical water depth."""
     _cupy_only(be)
     n = config["nx"] * config["ny"]
-    return KernelBuilder(
-        f'''extern "C" __global__ void graphflood_copy_fill_depth(
+    return Kernel(f'''extern "C" __global__ void graphflood_copy_fill_depth(
                 const float* z, const float* filled, float* h) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= {n}) return;
             float depth = filled[i] - z[i];
             h[i] = depth > 0.0f ? depth : 0.0f;
-        }}''', domain=n,
-    ).freeze()
+        }}''', domain=n)
 
-def _merge_fill_depth_factory(be, _bundles, config):
+def _merge_fill_depth_factory(be, _view, config):
     """Add reconstructed storage without losing sub-ULP existing depth."""
     _cupy_only(be)
     n = config["nx"] * config["ny"]
-    return KernelBuilder(
-        f'''extern "C" __global__ void graphflood_merge_fill_depth(
+    return Kernel(f'''extern "C" __global__ void graphflood_merge_fill_depth(
                 const float* z, const float* filled, float* h,
                 unsigned char* conditioned) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -251,34 +196,16 @@ def _merge_fill_depth_factory(be, _bundles, config):
             float depth = filled[i] - z[i];
             conditioned[i] = depth > h[i] ? 1u : 0u;
             if (depth > h[i]) h[i] = depth;
-        }}''', domain=n,
-    ).freeze()
+        }}''', domain=n)
 
-def _fill_surface_plan(source, destination, distance="fill_epsilon_distance"):
-    def plan_for(frozen, _be):
-        values = {
-            "z": source, "filled": destination, "parent": "fill_parent",
-            "frontier": "fill_frontier", "counters": "fill_counters",
-            "queued_gen": "fill_queued_gen", "active": "active.handle",
-            "P": "pass_index", "ACTIVE": "active",
-            "dist": distance, "anc": "fill_epsilon_ancestor",
-            "dist_in": distance,
-            "dist_out": "fill_epsilon_distance_work",
-            "anc_in": "fill_epsilon_ancestor",
-            "anc_out": "fill_epsilon_ancestor_work",
-            "rec": "rec",
-        }
-        plan = _grid_leaf_plan(frozen, values)
-        plan.update({
-            "hops_forward.dist_in": distance,
-            "hops_forward.dist_out": "fill_epsilon_distance_work",
-            "hops_forward.anc_in": "fill_epsilon_ancestor",
-            "hops_forward.anc_out": "fill_epsilon_ancestor_work",
-            "hops_backward.dist_in": "fill_epsilon_distance_work",
-            "hops_backward.dist_out": distance,
-            "hops_backward.anc_in": "fill_epsilon_ancestor_work",
-            "hops_backward.anc_out": "fill_epsilon_ancestor",
-        })
-        return plan
-
-    return plan_for
+def fill_surface_names(source, destination, distance="fill_epsilon_distance"):
+    """Names of the reconstruction (``_reconstruct_epsilon_factory``) from
+    ``source`` into ``destination``, the epsilon distance into ``distance``."""
+    return {
+        "z": source, "filled": destination, "parent": "fill_parent",
+        "frontier": "fill_frontier", "counters": "fill_counters",
+        "queued_gen": "fill_queued_gen", "epsilon_distance": distance,
+        "epsilon_distance_work": "fill_epsilon_distance_work",
+        "epsilon_ancestor": "fill_epsilon_ancestor",
+        "epsilon_ancestor_work": "fill_epsilon_ancestor_work",
+    }

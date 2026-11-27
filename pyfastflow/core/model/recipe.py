@@ -39,7 +39,7 @@ from functools import lru_cache
 from ..context.bk import RESERVED_BK_NAME
 from ..context.contract import extract_cupy_contract, extract_python_contract
 from ..context.ctx import CTX_PARAM_NAME
-from ..context.slot import BuildError
+from ..context.errors import BuildError
 
 ACCESSORS = ("get", "set_node")
 

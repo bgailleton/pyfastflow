@@ -1,10 +1,14 @@
-"""CuPy implementation of DataHandle."""
+"""CuPy implementation of DataHandle.
+
+Author: B.G (11/2026)
+"""
 
 from typing import Any
 
 import cupy as cp
 import numpy as np
 
+from ..context.errors import ArgumentError
 from .base import DataHandle, new_uid
 
 
@@ -25,7 +29,7 @@ class CupyDataHandle(DataHandle):
             try:
                 return np.dtype(tags[dtype])
             except KeyError as exc:
-                raise ValueError(f"unknown dtype tag {dtype!r}") from exc
+                raise ArgumentError(f"unknown dtype tag {dtype!r}") from exc
         return np.dtype(dtype)
 
     @classmethod
@@ -39,7 +43,7 @@ class CupyDataHandle(DataHandle):
         try:
             return names[np.dtype(dtype).name]
         except KeyError as exc:
-            raise ValueError(f"unsupported dtype {dtype!r}") from exc
+            raise ArgumentError(f"unsupported dtype {dtype!r}") from exc
 
     def __init__(self, dtype: Any, shape: tuple[int, ...]):
         """Allocate a CuPy array of the requested dtype and shape."""

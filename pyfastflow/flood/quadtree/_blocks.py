@@ -34,6 +34,7 @@ f32: ``bed_frame="relative"``, the default), then ``BlockSchedule(flood, tau, ch
 Author: B.G (11/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 import cupy as cp
 
 from .fusw import block_geometry
@@ -45,12 +46,12 @@ class BlockSchedule:
     def __init__(self, flood, tau=1.0e-6, check=50, window=1000):
         config = flood._config
         if block_geometry(config) is None:
-            raise ValueError("BlockSchedule needs a QuadtreeFusw with blocks=True")
+            raise ArgumentError("BlockSchedule needs a QuadtreeFusw with blocks=True")
         if int(check) < 1:
-            raise ValueError("BlockSchedule: check must be >= 1")
+            raise ArgumentError("BlockSchedule: check must be >= 1")
         self.net = config["block_change"] == "net"
         if self.net and int(window) < int(check):
-            raise ValueError("BlockSchedule: window must be >= check")
+            raise ArgumentError("BlockSchedule: window must be >= check")
         self.flood, self.tau, self.check, self.window = flood, float(tau), int(check), int(window)
         self.primed, self.since, self.log = False, 0, []
         self._near = None

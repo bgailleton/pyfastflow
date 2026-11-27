@@ -1,32 +1,30 @@
 """CuPy topology builders for persistent multiple-flow accumulation."""
 
+from pyfastflow.core.context.errors import ArgumentError
 import math
 
-from ..core import FrozenKernel, KernelBuilder, SequenceBuilder, new_uid
+from ..core import new_uid
+from ..core.model import Kernel, Sequence
 from ._cupy_receivers import build_distance_slope_helpers
 
 
 def direction_mask(n_slots: int) -> tuple:
     """Return the dtype tag and CUDA type of a per-cell receiver bitmask of ``n_slots`` slots."""
     if n_slots > 32:
-        raise ValueError(f"receiver bitmasks hold at most 32 slots, got {n_slots}")
+        raise ArgumentError(f"receiver bitmasks hold at most 32 slots, got {n_slots}")
     return ("u8", "unsigned char") if n_slots <= 8 else ("u32", "unsigned int")
 
 
 def _build_indegree(*, grid, n_flat: int, tag: str, n_neighbours: int = 8) -> dict:
     mask_type = direction_mask(n_neighbours)[1]
-    reset: FrozenKernel = KernelBuilder(
-        f"""
+    reset = Kernel(f"""
 extern "C" __global__ void {tag}_indegree_reset(int* indegree) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < {n_flat}) indegree[i] = 0;
 }}
-""",
-        domain=n_flat,
-    ).freeze()
+""", domain=n_flat)
 
-    count_kb = KernelBuilder(
-        f"""
+    count = Kernel(f"""
 extern "C" __global__ void {tag}_indegree_count(const {mask_type}* dirs, int* indegree) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -38,11 +36,8 @@ extern "C" __global__ void {tag}_indegree_count(const {mask_type}* dirs, int* in
         atomicAdd(&indegree[j], 1);
     }}
 }}
-""",
-        domain=n_flat,
-    )
-    count_kb.compose("grid", grid)
-    return {"indegree_reset": reset, "indegree_count": count_kb.freeze()}
+""", domain=n_flat, grid=grid)
+    return {"indegree_reset": reset, "indegree_count": count}
 
 
 def build_surface_mfd_topology(
@@ -98,10 +93,8 @@ extern "C" __global__ void {tag}_dirs_weights(
     dirs[i] = mask;
 }}
 """
-    kb = KernelBuilder(body, domain=n_flat)
-    kb.compose("grid", grid).compose("slope", slope)
-    kb.share_identical("grid")
-    out = {"dirs_weights": kb.freeze()}
+    kb = Kernel(body, domain=n_flat, grid=grid, slope=slope)
+    out = {"dirs_weights": kb}
     out.update(_build_indegree(grid=grid, n_flat=n_flat, tag=tag, n_neighbours=n_neighbours))
     return out
 
@@ -115,8 +108,7 @@ def build_receiver_rank(*, n_flat: int):
     and ``ancestor`` buffers.
     """
     tag = f"mfr{new_uid()}"
-    init = KernelBuilder(
-        f"""
+    init = Kernel(f"""
 extern "C" __global__ void {tag}_rank_init(
     const int* rec, int* ancestor, int* rank)
 {{
@@ -125,11 +117,8 @@ extern "C" __global__ void {tag}_rank_init(
     ancestor[i] = rec[i];
     rank[i] = rec[i] == i ? 0 : 1;
 }}
-""",
-        domain=n_flat,
-    ).freeze()
-    jump = KernelBuilder(
-        f"""
+""", domain=n_flat)
+    jump = Kernel(f"""
 extern "C" __global__ void {tag}_rank_jump(
     const int* ancestor_in, const int* rank_in,
     int* ancestor_out, int* rank_out)
@@ -140,20 +129,16 @@ extern "C" __global__ void {tag}_rank_jump(
     ancestor_out[i] = ancestor_in[a];
     rank_out[i] = rank_in[i] + rank_in[a];
 }}
-""",
-        domain=n_flat,
-    ).freeze()
+""", domain=n_flat)
 
     rounds = math.ceil(math.log2(max(2, int(n_flat)))) + 1
     if rounds % 2:
         rounds += 1
-    sb = SequenceBuilder()
-    sb.add("init", init)
-    sb.add("forward", jump)
-    sb.add("backward", jump)
-    sb.step("init")
-    sb.loop(body=["forward", "backward"], max_times=rounds // 2)
-    return sb.freeze()
+    swap = Sequence().add("forward", jump, ancestor_in="ancestor", rank_in="rank",
+                          ancestor_out="ancestor_alt", rank_out="rank_alt")
+    swap.add("backward", jump, ancestor_in="ancestor_alt", rank_in="rank_alt",
+             ancestor_out="ancestor", rank_out="rank")
+    return Sequence().add("init", init).loop("jumps", swap, rounds // 2)
 
 
 def build_receiver_fill(*, n_flat: int):
@@ -163,8 +148,7 @@ def build_receiver_fill(*, n_flat: int):
     potential: elevation decreases first, then receiver distance across flats.
     """
     tag = f"mff{new_uid()}"
-    init = KernelBuilder(
-        f"""
+    init = Kernel(f"""
 extern "C" __global__ void {tag}_fill_init(
     const int* rec, const float* z, int* ancestor, int* rank, float* filled)
 {{
@@ -174,9 +158,8 @@ extern "C" __global__ void {tag}_fill_init(
     rank[i] = rec[i] == i ? 0 : 1;
     filled[i] = z[i];
 }}
-""", domain=n_flat).freeze()
-    jump = KernelBuilder(
-        f"""
+""", domain=n_flat)
+    jump = Kernel(f"""
 extern "C" __global__ void {tag}_fill_jump(
     const int* ancestor_in, const int* rank_in, const float* filled_in,
     int* ancestor_out, int* rank_out, float* filled_out)
@@ -194,14 +177,16 @@ extern "C" __global__ void {tag}_fill_jump(
         filled_out[i] = fmaxf(filled_in[i], filled_in[a]);
     }}
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
 
     rounds = math.ceil(math.log2(max(2, int(n_flat)))) + 1
     if rounds % 2:
         rounds += 1
-    return (SequenceBuilder().add("init", init)
-            .add("forward", jump).add("backward", jump).step("init")
-            .loop(("forward", "backward"), max_times=rounds // 2).freeze())
+    swap = Sequence().add("forward", jump, ancestor_in="ancestor", rank_in="rank", filled_in="filled",
+                          ancestor_out="ancestor_alt", rank_out="rank_alt", filled_out="filled_alt")
+    swap.add("backward", jump, ancestor_in="ancestor_alt", rank_in="rank_alt", filled_in="filled_alt",
+             ancestor_out="ancestor", rank_out="rank", filled_out="filled")
+    return Sequence().add("init", init).loop("jumps", swap, rounds // 2)
 
 
 def build_filled_rank_mfd_topology(
@@ -261,10 +246,8 @@ extern "C" __global__ void {tag}_dirs_weights(
     dirs[i] = mask;
 }}
 """
-    kb = KernelBuilder(body, domain=n_flat)
-    kb.compose("grid", grid).compose("distance", slope)
-    kb.share_identical("grid")
-    out = {"dirs_weights": kb.freeze()}
+    kb = Kernel(body, domain=n_flat, grid=grid, distance=slope)
+    out = {"dirs_weights": kb}
     out.update(_build_indegree(grid=grid, n_flat=n_flat, tag=tag, n_neighbours=n_neighbours))
     return out
 
@@ -299,15 +282,12 @@ def build_ranked_mfd_topology(
         if quantized_weight else
         "mfd_w[i * nk + k] = sum_s > 0.0f ? slopes[k] / sum_s : 0.0f;"
     )
-    snapshot: FrozenKernel = KernelBuilder(
-        f"""
+    snapshot = Kernel(f"""
 extern "C" __global__ void {tag}_snapshot_receivers(const int* rec, int* rec_initial) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < {n_flat}) rec_initial[i] = rec[i];
 }}
-""",
-        domain=n_flat,
-    ).freeze()
+""", domain=n_flat)
 
     body = f"""
 extern "C" __global__ void {tag}_dirs_weights(
@@ -353,13 +333,11 @@ extern "C" __global__ void {tag}_dirs_weights(
     dirs[i] = mask;
 }}
 """
-    kb = KernelBuilder(body, domain=n_flat)
-    kb.compose("grid", grid).compose("slope", slope)
-    kb.share_identical("grid")
+    kb = Kernel(body, domain=n_flat, grid=grid, slope=slope)
     out = {
         "snapshot_receivers": snapshot,
         "receiver_rank": build_receiver_rank(n_flat=n_flat),
-        "dirs_weights": kb.freeze(),
+        "dirs_weights": kb,
     }
     out.update(_build_indegree(grid=grid, n_flat=n_flat, tag=tag, n_neighbours=n_neighbours))
     return out

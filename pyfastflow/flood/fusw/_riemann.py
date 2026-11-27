@@ -26,6 +26,7 @@ EPSILON is the speed below which c1 and c2 count as zero. g = GRAVITY.
 Author: B.G (10/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 from pyfastflow.core.model import Helper
 
 from ._common import literal
@@ -92,7 +93,7 @@ def _reduced(c, real: str, contact: bool) -> str:
 
 def make_flux(name: str, real: str) -> Helper:
     if name not in FLUXES:
-        raise ValueError(f"flux must be one of {FLUXES}, got {name!r}")
+        raise ArgumentError(f"flux must be one of {FLUXES}, got {name!r}")
     c = literal(real)
     if name == "rusanov":
         body = f'''

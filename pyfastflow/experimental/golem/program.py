@@ -1,50 +1,161 @@
-"""Assembly of the sediment-free, CuPy-only GOLEM program."""
+"""Assembly of the sediment-free, CuPy-only GOLEM model.
 
-from pyfastflow.core import KernelBuilder
-from pyfastflow.core.context.program import Dim, ProgramBuilder
-from pyfastflow.core.context.slot import ProgramError
-from pyfastflow.flow import (
-    depression_binding_plan,
-    make_accumulation,
-    make_depression_solver,
-    make_depressions,
-    make_receivers,
-)
-from pyfastflow.flow._program_cupy import (
-    BLOCK,
-    _cupy_only,
-    _grid_leaf_plan,
-    _noop_factory,
-    _reconstruct_epsilon_factory,
-    _reconstruct_epsilon_plan,
-)
+The steps shared with :mod:`.sed` (routing, local minima, accumulation,
+uplift, outlet capture and restoration) and the pipelines are declared by
+:func:`declare_steps` and :func:`declare_pipelines`.
+
+Author: B.G (11/2026)
+"""
+
+from pyfastflow.core.context.errors import ProgramError
+from pyfastflow.core.model import BorrowedParams, Dim, Kernel, Model
+from pyfastflow.flow import make_accumulation, make_receivers
+from pyfastflow.flow._program_cupy import _cupy_only, noop
+from pyfastflow.flow.sfd import _resolve_factory
 from pyfastflow.grid import make_grid_group, make_grid_parameters
 from pyfastflow.grid._mask import GridMaskAccessor
 
-from ._fluvial import fluvial_factory, fluvial_plan
-from ._hillslope import hillslope_factory, hillslope_plan
+from ._fluvial import FLUVIAL_NAMES, fluvial_factory
+from ._hillslope import HILLSLOPE_NAMES, hillslope_factory
+
+#: Names the pointer-jump accumulation reads, by the Golem models' data and parameters.
+ACCUMULATION_NAMES = {"q": "drainage_area", "SOURCE": "source", "work": "pj_work",
+                      "work2": "pj_work2", "q_work": "pj_q_work"}
+LOCAL_MINIMA = ("none", "reconstruct_epsilon", "cordonnier_carve", "cordonnier_jump")
 
 
-def _pointer_jump_plan(_frozen, _be):
-    return {
-        "q_init.SOURCE": "source", "q_init.q": "drainage_area",
-        "copy_rec_to_work.rec": "rec", "copy_rec_to_work.work": "pj_work",
-        "step_a_copy.q_curr": "drainage_area", "step_a_copy.q_next": "pj_q_work",
-        "step_a_core.rec_curr": "pj_work", "step_a_core.rec_next": "pj_work2",
-        "step_a_core.q_curr": "drainage_area", "step_a_core.q_next": "pj_q_work",
-        "step_b_copy.q_curr": "pj_q_work", "step_b_copy.q_next": "drainage_area",
-        "step_b_core.rec_curr": "pj_work2", "step_b_core.rec_next": "pj_work",
-        "step_b_core.q_curr": "pj_q_work", "step_b_core.q_next": "drainage_area",
-    }
+def declare_common(d, *, tree):
+    """Dims, grid configs, routing parameters and the routing/depression storage of both models."""
+    d.dim("ny").dim("nx")
+    d.config("ny").config("nx").config("dx", default=1.0)
+    d.config("topology", choices=("D4", "D8"), default="D8")
+    d.config("boundary", choices=("normal", "periodic_EW", "periodic_NS"), default="normal")
+    d.config("outlet", choices=("edge", "mask"), default="edge")
+    d.config("nodata", choices=(False, True), default=False)
+    d.config("local_minima", choices=LOCAL_MINIMA, default="cordonnier_carve")
+    d.config("diffusion_iterations", default=20)
+    if tree:
+        d.config("tree", default=None)
+    shape = (Dim("ny"), Dim("nx"))
+    flat = (Dim("ny") * Dim("nx"),)
+    for name, value in (("dt", 1.0), ("m", 0.4), ("n", 1.0), ("slope_floor", 1.0e-6), ("source", 1.0),
+                        ("uplift", 0.0), ("hillslope_diffusivity", 0.0)):
+        # ``auto`` stores a uniform parameter as a constant and accepts a
+        # full-grid field when spatially variable physics is needed.
+        d.param(name, "auto", "f32", value=value, shape=shape)
+    for name in ("ndep", "pass_index", "active"):
+        d.param(name, "scalar", "i32", value=0)
+    d.data("z", "f32", shape, role="state", shape_source=True)
+    d.data("outlet_z", "f32", shape, role="state")
+    d.data("rec", "i32", shape, role="output")
+    for name in ("drainage_area", "filled", "epsilon_distance"):
+        d.data(name, "f32", shape, role="output")
+    for name in ("bid", "rec_jump", "basin_saddlenode", "basin_route", "b_rcv", "parent",
+                 "epsilon_ancestor", "epsilon_ancestor_work", "counters", "queued_gen"):
+        d.data(name, "i32", flat, role="internal")
+    for name in ("z_prime", "epsilon_distance_work"):
+        d.data(name, "f32", flat, role="internal")
+    for name in ("is_border", "rerouted"):
+        d.data(name, "u8", flat, role="internal")
+    for name in ("basin_saddle", "basin_outlet"):
+        d.data(name, "i64", flat, role="internal")
+    d.data("frontier", "i32", (2 * Dim("ny") * Dim("nx"),), role="internal")
+    # Solver workspaces return to the model pool after their operation.
+    for name in ("pj_work", "pj_work2"):
+        d.data(name, "i32", flat, lifetime="temp")
+    for name in ("pj_q_work", "diffusion_z0", "diffusion_a", "diffusion_b"):
+        d.data(name, "f32", flat, lifetime="temp")
+    d.group("grid", _grid_structure, _grid_parameters)
 
 
-def build_golem_nosed_program() -> type:
-    """Build the experimental sediment-free GOLEM Program type.
+def _grid_structure(be, *, nx, ny, dx, topology, boundary, outlet, nodata, tree=None, **_):
+    _cupy_only(be)
+    if tree is not None:
+        if (nx, ny) != (tree.capacity, 1):
+            raise ProgramError(f"tree: dims must be tree.dims {tree.dims}, got nx={nx}, ny={ny}")
+        if topology != tree.topology:
+            raise ProgramError(f"tree: topology {topology!r} differs from the tree's {tree.topology!r}")
+        if (dx, boundary, outlet, nodata) != (1.0, "normal", "edge", False):
+            raise ProgramError("tree: dx, boundary, outlet and nodata belong to the tree")
+        return tree.group
+    return make_grid_group(be, topology=topology, boundary=boundary, outlet=outlet, nodata=nodata)
+
+
+def _grid_parameters(be, pool, *, nx, ny, dx, topology, outlet, nodata, tree=None, **_):
+    if tree is not None:
+        return BorrowedParams(tree.parameters)
+    return make_grid_parameters(be, pool, nx, ny, dx, topology=topology, outlet=outlet, nodata=nodata)
+
+
+def _kernel(tag, name, args, body, view, config):
+    n = config["nx"] * config["ny"]
+    body = body.format(n=n).lstrip("\n")
+    return Kernel(f'''extern "C" __global__ void {tag}_{name}({args}) {{
+                int i = blockIdx.x * blockDim.x + threadIdx.x;
+{body}
+            }}''', domain=n, grid=view["grid"])
+
+
+def _route(be, view, config):
+    _cupy_only(be)
+    return make_receivers(be, view["grid"], topology=config["topology"], mode="steepest")["receivers"]
+
+
+def _accumulate(be, view, config):
+    _cupy_only(be)
+    return make_accumulation(be, view["grid"], method="pointer_jump_push",
+                             n_flat=config["nx"] * config["ny"])["sequence"]
+
+
+def _scale_drainage_area(tag):
+    def factory(be, view, config):
+        if config.get("tree") is not None:
+            return noop()
+        return _kernel(tag, "scale_drainage_area", "float* area", '''
+                if (i >= {n}) return;
+                if (!$ctx.grid.is_active(i)$) {{ area[i] = 0.0f; return; }}
+                float dx = $ctx.grid.dx(i)$;
+                area[i] *= dx * dx;''', view, config)
+    return factory
+
+
+def declare_steps(d, tag):
+    """The sequences both models share; their kernels are named ``tag_*``."""
+    def kernel(name, args, body):
+        return lambda be, view, config: _kernel(tag, name, args, body, view, config)
+
+    d.sequence("route", _route)
+    d.sequence("resolve_minima", _resolve_factory, alias={"outlet": "basin_outlet"})
+    d.sequence("accumulate", _accumulate, alias=ACCUMULATION_NAMES)
+    d.sequence("scale_drainage_area", _scale_drainage_area(tag), alias={"area": "drainage_area"})
+    d.sequence("apply_uplift", kernel("apply_uplift", "float* z", '''
+                if (i >= {n} || !$ctx.grid.is_active(i)$ || $ctx.grid.can_out(i)$)
+                    return;
+                z[i] += $ctx.UPLIFT.get(i)$ * fmaxf($ctx.DT.get(i)$, 0.0f);'''))
+    d.sequence("capture_outlet_z", kernel("capture_outlets", "\n                    const float* z, float* outlet_z", '''
+                if (i < {n} && $ctx.grid.can_out(i)$) outlet_z[i] = z[i];'''))
+    d.sequence("restore_outlet_z", kernel("restore_outlets", "\n                    float* z, const float* outlet_z", '''
+                if (i < {n} && $ctx.grid.can_out(i)$) z[i] = outlet_z[i];'''))
+
+
+def declare_pipelines(d):
+    """``initialize``, ``route_and_accumulate`` and ``run_n_step`` over the
+    shared steps and the model's own ``fluvial`` and ``hillslope``."""
+    route = ("route", "resolve_minima", "accumulate", "scale_drainage_area")
+    d.pipeline("initialize", ("capture_outlet_z", "restore_outlet_z"))
+    d.pipeline("route_and_accumulate", route)
+    d.pipeline("run_n_step", ("apply_uplift", "restore_outlet_z", *route,
+                              "fluvial", "restore_outlet_z", "hillslope", "restore_outlet_z"))
+
+
+class GolemNoSedProgram(Model):
+    """The sediment-free GOLEM model.
 
     ``z`` is the bare rock surface.  ``initialize`` captures its outlet
     elevations; subsequently every operator respects those fixed values.
     ``run_n_step`` performs uplift, SFD routing/accumulation, implicit
-    stream-power incision, and implicit linear hillslope diffusion.
+    stream-power incision, and implicit linear hillslope diffusion;
+    ``route_and_accumulate`` the routing alone.
 
     To run on a quadtree or Voronoi grid, pass it with its dimensions; every
     array then has ``tree.capacity`` entries on one row, and the tree stays open
@@ -56,243 +167,35 @@ def build_golem_nosed_program() -> type:
     ``dx``, ``boundary``, ``outlet`` and ``nodata`` then belong to the tree and
     must keep their defaults. Physics parameters must be uniform. After replacing
     the cells, set ``source`` again and call ``initialize``, as the outlets changed.
+
+    Author: B.G (11/2026)
     """
-    b = ProgramBuilder("GolemNoSedProgram")
-    b.dim("ny").dim("nx")
-    b.config("ny").config("nx").config("dx", default=1.0)
-    b.config("topology", choices=("D4", "D8"), default="D8")
-    b.config(
-        "boundary", choices=("normal", "periodic_EW", "periodic_NS"),
-        default="normal",
-    )
-    b.config("outlet", choices=("edge", "mask"), default="edge")
-    b.config("nodata", choices=(False, True), default=False)
-    b.config(
-        "local_minima",
-        choices=("none", "reconstruct_epsilon", "cordonnier_carve", "cordonnier_jump"),
-        default="cordonnier_carve",
-    )
-    b.config("diffusion_iterations", default=20)
-    b.config("newton_iterations", default=8)
-    b.config("tree", default=None)
 
-    shape = (Dim("ny"), Dim("nx"))
-    flat = Dim("ny") * Dim("nx")
-    # ``auto`` stores a uniform parameter as a constant and accepts a full-grid
-    # field when spatially variable physics is needed.
-    b.param("uplift", "auto", "f32", value=0.0, shape=shape)
-    b.param("erodibility", "auto", "f32", value=0.0, shape=shape)
-    b.param("hillslope_diffusivity", "auto", "f32", value=0.0, shape=shape)
-    b.param("dt", "auto", "f32", value=1.0, shape=shape)
-    b.param("m", "auto", "f32", value=0.4, shape=shape)
-    b.param("n", "auto", "f32", value=1.0, shape=shape)
-    b.param("slope_floor", "auto", "f32", value=1.0e-6, shape=shape)
-    b.param("source", "auto", "f32", value=1.0, shape=shape)
-    b.param("ndep", "scalar", "i32", value=0)
-    b.param("pass_index", "scalar", "i32", value=0)
-    b.param("active", "scalar", "i32", value=0)
+    outlet_mask = property(lambda self: GridMaskAccessor(self, "OUTLET_MASK", "outlet='mask'"))
+    nodata_mask = property(lambda self: GridMaskAccessor(self, "NODATA_MASK", "nodata=True"))
 
-    b.data("z", "f32", shape, role="state", shape_source=True)
-    b.data("outlet_z", "f32", shape, role="state")
-    b.data("rec", "i32", shape, role="output")
-    b.data("drainage_area", "f32", shape, role="output")
-    b.data("erosion_rate", "f32", shape, role="output")
-    b.data("filled", "f32", shape, role="output")
-    b.data("epsilon_distance", "f32", shape, role="output")
-
-    def grid_structure(be, *, nx, ny, dx, topology, boundary, outlet, nodata, tree):
-        _cupy_only(be)
-        if tree is not None:
-            if (nx, ny) != (tree.capacity, 1):
-                raise ProgramError(f"tree: dims must be tree.dims {tree.dims}, got nx={nx}, ny={ny}")
-            if topology != tree.topology:
-                raise ProgramError(f"tree: topology {topology!r} differs from the tree's {tree.topology!r}")
-            if (dx, boundary, outlet, nodata) != (1.0, "normal", "edge", False):
-                raise ProgramError("tree: dx, boundary, outlet and nodata belong to the tree")
-            return tree.group
-        return make_grid_group(
-            be, topology=topology, boundary=boundary, outlet=outlet,
-            nodata=nodata,
-        )
-
-    def grid_params(be, pool, *, nx, ny, dx, topology, boundary, outlet, nodata, tree):
-        del boundary
-        if tree is not None:
-            return tree.parameters
-        return make_grid_parameters(
-            be, pool, nx, ny, dx, topology=topology, outlet=outlet,
-            nodata=nodata,
-        )
-
-    b.bundle("grid", grid_structure, grid_params, dims=("nx", "ny"),
-             config=("dx", "topology", "boundary", "outlet", "nodata", "tree"))
-
-    # Persistent depression-reconstruction storage mirrors SFDFlowProgram.
-    for name in (
-        "bid", "rec_jump", "basin_saddlenode", "basin_route", "b_rcv",
-        "parent", "epsilon_ancestor", "epsilon_ancestor_work",
-    ):
-        b.data(name, "i32", (flat,), role="internal")
-    for name in ("z_prime", "epsilon_distance_work"):
-        b.data(name, "f32", (flat,), role="internal")
-    for name in ("is_border", "rerouted"):
-        b.data(name, "u8", (flat,), role="internal")
-    for name in ("basin_saddle", "basin_outlet"):
-        b.data(name, "i64", (flat,), role="internal")
-    b.data("frontier", "i32", (2 * flat,), role="internal")
-    b.data("counters", "i32", (flat,), role="internal")
-    b.data("queued_gen", "i32", (flat,), role="internal")
-
-    # Solver workspaces are temporary and return to the program pool after
-    # their operation finishes.
-    for name in ("pj_work", "pj_work2", "fluvial_rec_a", "fluvial_rec_b"):
-        b.data(name, "i32", (flat,), lifetime="temp")
-    for name in (
-        "pj_q_work", "fluvial_z0", "fluvial_guess", "fluvial_z_a",
-        "fluvial_z_b", "fluvial_alpha_a", "fluvial_alpha_b",
-        "diffusion_z0", "diffusion_a", "diffusion_b",
-    ):
-        b.data(name, "f32", (flat,), lifetime="temp")
-
-    def route_factory(mode):
-        def factory(be, bundles, config):
-            _cupy_only(be)
-            return make_receivers(
-                be, bundles["grid"], topology=config["topology"], mode=mode,
-            )["receivers"]
-        return factory
-
-    b.add("route", route_factory("steepest"), bind={
-        "grid": "grid", "z": "z", "rec": "rec",
-    })
-
-    def cordonnier_factory(reroute):
-        def factory(be, bundles, config):
-            _cupy_only(be)
-            deps = make_depressions(
-                be, bundles["grid"], bundles.param("ndep"),
-                method="optimized", reroute=reroute,
-                n_flat=config["nx"] * config["ny"],
-            )
-            return make_depression_solver(
-                be, deps, bundles.bundle_params("grid"), method="optimized",
-                reroute=reroute, n_flat=config["nx"] * config["ny"],
-                block_size=BLOCK,
-            )[0]
-        return factory
-
-    def depression_plan(frozen, reroute):
-        plan = depression_binding_plan(frozen, method="optimized", reroute=reroute)
-        return {key: "basin_outlet" if value == "outlet" else value
-                for key, value in plan.items()}
-
-    b.add("resolve_carve", cordonnier_factory("carve"),
-          bind=lambda f, be: depression_plan(f, "carve"))
-    b.add("resolve_jump", cordonnier_factory("jump"),
-          bind=lambda f, be: depression_plan(f, "jump"))
-    b.add("resolve_reconstruct_epsilon", _reconstruct_epsilon_factory,
-          bind=_reconstruct_epsilon_plan)
-    b.add("resolve_none", _noop_factory, bind={})
-    b.dispatch("resolve_minima", on="local_minima", cases={
-        "none": "resolve_none",
-        "reconstruct_epsilon": "resolve_reconstruct_epsilon",
-        "cordonnier_carve": "resolve_carve",
-        "cordonnier_jump": "resolve_jump",
-    })
-
-    def accumulation_factory(be, bundles, config):
-        _cupy_only(be)
-        return make_accumulation(
-            be, bundles["grid"], method="pointer_jump_push",
-            n_flat=config["nx"] * config["ny"],
-        )["sequence"].freeze()
-
-    b.add("accumulate", accumulation_factory, bind=_pointer_jump_plan)
-
-    def scale_area_factory(be, bundles, config):
-        _cupy_only(be)
-        if config["tree"] is not None:
-            return _noop_factory(be, bundles, config)
-        n_cells = config["nx"] * config["ny"]
-        return KernelBuilder(
-            f'''extern "C" __global__ void golem_scale_drainage_area(float* area) {{
-                int i = blockIdx.x * blockDim.x + threadIdx.x;
-                if (i >= {n_cells}) return;
-                if (!$ctx.grid.is_active(i)$) {{ area[i] = 0.0f; return; }}
-                float dx = $ctx.grid.dx(i)$;
-                area[i] *= dx * dx;
-            }}''', domain=n_cells,
-        ).compose("grid", bundles["grid"]).freeze()
-
-    def scale_area_plan(frozen, _be):
-        return _grid_leaf_plan(frozen, {"area": "drainage_area"})
-
-    b.add("scale_drainage_area", scale_area_factory, bind=scale_area_plan)
-
-    def uplift_factory(be, bundles, config):
-        _cupy_only(be)
-        n_cells = config["nx"] * config["ny"]
-        return KernelBuilder(
-            f'''extern "C" __global__ void golem_apply_uplift(float* z) {{
-                int i = blockIdx.x * blockDim.x + threadIdx.x;
-                if (i >= {n_cells} || !$ctx.grid.is_active(i)$ || $ctx.grid.can_out(i)$)
-                    return;
-                z[i] += $ctx.UPLIFT.get(i)$ * fmaxf($ctx.DT.get(i)$, 0.0f);
-            }}''', domain=n_cells,
-        ).compose("grid", bundles["grid"]).freeze()
-
-    b.add("apply_uplift", uplift_factory,
-          bind={"grid": "grid", "z": "z", "UPLIFT": "uplift", "DT": "dt"})
-
-    def capture_outlets_factory(be, bundles, config):
-        _cupy_only(be)
-        n_cells = config["nx"] * config["ny"]
-        return KernelBuilder(
-            f'''extern "C" __global__ void golem_capture_outlets(
-                    const float* z, float* outlet_z) {{
-                int i = blockIdx.x * blockDim.x + threadIdx.x;
-                if (i < {n_cells} && $ctx.grid.can_out(i)$) outlet_z[i] = z[i];
-            }}''', domain=n_cells,
-        ).compose("grid", bundles["grid"]).freeze()
-
-    def restore_outlets_factory(be, bundles, config):
-        _cupy_only(be)
-        n_cells = config["nx"] * config["ny"]
-        return KernelBuilder(
-            f'''extern "C" __global__ void golem_restore_outlets(
-                    float* z, const float* outlet_z) {{
-                int i = blockIdx.x * blockDim.x + threadIdx.x;
-                if (i < {n_cells} && $ctx.grid.can_out(i)$) z[i] = outlet_z[i];
-            }}''', domain=n_cells,
-        ).compose("grid", bundles["grid"]).freeze()
-
-    b.add("capture_outlet_z", capture_outlets_factory,
-          bind={"grid": "grid", "z": "z", "outlet_z": "outlet_z"})
-    b.add("restore_outlet_z", restore_outlets_factory,
-          bind={"grid": "grid", "z": "z", "outlet_z": "outlet_z"})
-    b.add("fluvial", fluvial_factory, bind=fluvial_plan)
-    b.add("hillslope", hillslope_factory, bind=hillslope_plan)
-
-    b.pipeline("initialize", ("capture_outlet_z", "restore_outlet_z"))
-    b.pipeline("route_and_accumulate", (
-        "route", "resolve_minima", "accumulate", "scale_drainage_area",
-    ))
-    b.pipeline("run_n_step", (
-        "apply_uplift", "restore_outlet_z",
-        "route", "resolve_minima", "accumulate", "scale_drainage_area",
-        "fluvial", "restore_outlet_z", "hillslope", "restore_outlet_z",
-    ))
-
-    program = b.freeze()
-    program.outlet_mask = property(
-        lambda self: GridMaskAccessor(self, "OUTLET_MASK", "outlet='mask'"),
-    )
-    program.nodata_mask = property(
-        lambda self: GridMaskAccessor(self, "NODATA_MASK", "nodata=True"),
-    )
-    return program
+    @classmethod
+    def declare(cls, d):
+        declare_common(d, tree=True)
+        d.config("newton_iterations", default=8)
+        shape = (Dim("ny"), Dim("nx"))
+        flat = (Dim("ny") * Dim("nx"),)
+        d.param("erodibility", "auto", "f32", value=0.0, shape=shape)
+        d.data("erosion_rate", "f32", shape, role="output")
+        for name in ("fluvial_rec_a", "fluvial_rec_b"):
+            d.data(name, "i32", flat, lifetime="temp")
+        for name in ("fluvial_z0", "fluvial_guess", "fluvial_z_a", "fluvial_z_b",
+                     "fluvial_alpha_a", "fluvial_alpha_b"):
+            d.data(name, "f32", flat, lifetime="temp")
+        declare_steps(d, "golem")
+        d.sequence("fluvial", fluvial_factory, alias=FLUVIAL_NAMES)
+        d.sequence("hillslope", hillslope_factory, alias=HILLSLOPE_NAMES)
+        declare_pipelines(d)
 
 
-GolemNoSedProgram = build_golem_nosed_program()
+def build_golem_nosed_program() -> type:
+    """The sediment-free GOLEM model class."""
+    return GolemNoSedProgram
+
 
 __all__ = ["GolemNoSedProgram", "build_golem_nosed_program"]

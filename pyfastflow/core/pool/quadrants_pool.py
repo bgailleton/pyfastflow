@@ -1,4 +1,7 @@
-"""Quadrants backend pool."""
+"""Quadrants backend pool.
+
+Author: B.G (11/2026)
+"""
 
 from ._bucketed_pool import BucketedPool
 from .quadrants_handle import QuadrantsDataHandle

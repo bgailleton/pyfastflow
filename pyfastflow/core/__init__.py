@@ -1,51 +1,60 @@
-"""
-New backend-agnostic core (Parameter/Helper/Kernel/Pool ABCs + backends).
+"""The backend-agnostic core: recipes, sequences and models (``core.model``)
+over backends and Parameters (``core.context``) and the device-buffer pool
+(``core.pool``). Feature packages import these names from
+``pyfastflow.core``.
 
-The public surface is re-exported from `core.context`; feature packages import
-these names from `pyfastflow.core`. See core/context/__init__.py.
-
-Author: B.G (07/2026)
+Author: B.G (11/2026)
 """
 
 from .context import (
+    ArgumentError,
     Backend,
-    require_backend,
-    BindError,
     BuildError,
-    CompileError,
-    CompiledKernel,
-    CompiledRoutine,
-    CompiledSequence,
     ContractError,
     DataHandle,
-    Dim,
-    REQUIRED,
+    DeclarationError,
     Extent,
-    FrozenError,
-    FrozenGroup,
-    FrozenHelper,
-    FrozenKernel,
-    GroupBuilder,
-    HelperBuilder,
-    HostBlockBuilder,
-    KernelBuilder,
-    freeze_helper,
-    freeze_kernel,
-    Node,
     Parameter,
     ParameterError,
     Pool,
     PoolError,
-    ProgramBuilder,
     ProgramError,
     PyFastFlowError,
-    RoutineBuilder,
-    SequenceBuilder,
-    SlotKind,
-    find_param_paths,
-    share_leaf,
     new_uid,
+    require_backend,
 )
-from .context import __all__ as _CONTEXT_ALL
+from .model import (
+    REQUIRED,
+    BorrowedParams,
+    CompiledKernel,
+    CompiledSequence,
+    CompileError,
+    Declarations,
+    Dim,
+    Group,
+    Helper,
+    Kernel,
+    Model,
+    Namespace,
+    RecipeError,
+    Requirement,
+    Resolution,
+    Sequence,
+    SequenceError,
+    compile_kernel,
+    compile_sequence,
+    requirements,
+)
 
-__all__ = list(_CONTEXT_ALL)
+__all__ = [
+    # backends / values / storage
+    "Backend", "require_backend", "Parameter", "Pool", "DataHandle", "Extent", "new_uid",
+    # recipes, sequences, compile
+    "Kernel", "Helper", "Group", "Sequence", "Namespace", "compile_kernel", "compile_sequence",
+    "CompiledKernel", "CompiledSequence", "requirements", "Requirement", "Resolution",
+    # models
+    "Model", "Declarations", "Dim", "REQUIRED", "BorrowedParams",
+    # error hierarchy
+    "PyFastFlowError", "ArgumentError", "BuildError", "ContractError", "RecipeError", "SequenceError", "DeclarationError",
+    "CompileError", "ParameterError", "PoolError", "ProgramError",
+]

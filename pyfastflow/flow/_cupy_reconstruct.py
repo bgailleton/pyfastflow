@@ -1,31 +1,31 @@
 """CUDA templates for fill-and-reconstruct routing."""
 
-from ..core import KernelBuilder, new_uid
+from ..core import new_uid
+from ..core.model import Kernel
 
 _POS_SENTINEL = 1.0e9
 
 
 def build_fill_reconstruct_init(*, grid, n_flat: int):
     """
-    init_filled KernelBuilder, data args (z, filled, parent): on a can_out
+    init_filled ``Kernel``, data args (z, filled, parent): on a can_out
     node, filled[i] = z[i] and parent[i] = i (self-receiving, the base-level
     convention); elsewhere filled[i] = +inf sentinel, parent[i] = -1 (never
-    yet claimed). Composes its own `grid` occurrence.
+    yet claimed). Its part ``grid`` is `grid`.
 
     Parameters
     ----------
-    grid : FrozenGroup
+    grid : Group
     n_flat : int
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     t = f"pfi{new_uid()}"
     return (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_init_filled(const float* z, float* filled, int* parent) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -37,15 +37,13 @@ __global__ void {t}_init_filled(const float* z, float* filled, int* parent) {{
         parent[i] = -1;
     }}
 }}
-""", domain=n_flat)
-        .compose("grid", grid)
-        .freeze()
+""", domain=n_flat, grid=grid)
     )
 
 
 def build_fill_reconstruct_sweeps(*, nx: int, ny: int):
     """
-    Four KernelBuilders, each data args (z, filled, parent): one raster
+    Four ``Kernel`` recipes, each data args (z, filled, parent): one raster
     sweep per direction, one thread per row/column walking it serially - no
     atomics needed, since distinct rows/columns never touch the same cell.
     Keyed "row_lr", "row_rl", "col_tb", "col_bt".
@@ -58,13 +56,13 @@ def build_fill_reconstruct_sweeps(*, nx: int, ny: int):
     -------
     dict
         {"row_lr": ..., "row_rl": ..., "col_tb": ..., "col_bt": ...}, all
-        KernelBuilders.
+        ``Kernel`` recipes.
 
     """
     t = f"pfs{new_uid()}"
 
     def _kb(body, domain):
-        return KernelBuilder(body, domain=domain).freeze()
+        return Kernel(body, domain=domain)
 
     row_lr = _kb(
         f"""
@@ -137,7 +135,7 @@ __global__ void {t}_sweep_col_bt(const float* z, float* filled, int* parent) {{
 
 def build_fill_reconstruct_frontier_init(*, n_flat: int):
     """
-    frontier_init KernelBuilder, data args (z, filled, frontier, counters):
+    frontier_init ``Kernel``, data args (z, filled, frontier, counters):
     every cell not yet sealed after the sweeps (filled[i] > z[i]) is pushed
     into `frontier`'s first half (indices [0, n_flat)) and counted into
     `counters[0]`.
@@ -148,13 +146,12 @@ def build_fill_reconstruct_frontier_init(*, n_flat: int):
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     t = f"pff{new_uid()}"
     return (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_frontier_init(const float* z, const float* filled, int* frontier, int* counters) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -163,13 +160,13 @@ __global__ void {t}_frontier_init(const float* z, const float* filled, int* fron
         frontier[pos] = i;
     }}
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
 
 
 def build_fill_reconstruct_relax(*, grid, n_flat: int):
     """
-    relax KernelBuilder, data args (z, filled, parent, frontier, counters,
+    relax ``Kernel``, data args (z, filled, parent, frontier, counters,
     queued_gen): one grid-stride pass over the `counters[$ctx.P.get(0)$]`-
     sized input half of `frontier`, relaxing each active cell against its
     neighbours and pushing any neighbour whose candidate could still improve
@@ -178,8 +175,8 @@ def build_fill_reconstruct_relax(*, grid, n_flat: int):
     improve its neighbour. This implementation reads ``filled[j]`` directly
     for that check.
 
-    `P` is this kernel's own wired PARAM slot (mode "scalar" - a host block
-    bumps it between passes). Composes its own `grid` occurrence.
+    `P` is a parameter of the namespace (mode "scalar" - a host block
+    bumps it between passes). Its part ``grid`` is `grid`.
 
     `active` is the raw backing pointer of a caller's scalar Parameter
     (`active_p.handle().array`, same classification as `counters`/`queued_gen` -
@@ -192,18 +189,17 @@ def build_fill_reconstruct_relax(*, grid, n_flat: int):
 
     Parameters
     ----------
-    grid : FrozenGroup
+    grid : Group
     n_flat : int
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     t = f"pfr{new_uid()}"
     return (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_relax(const float* z, float* filled, int* parent, int* frontier,
                            int* counters, int* queued_gen, int* active) {{
     int p = $ctx.P.get(0)$;
@@ -247,7 +243,5 @@ __global__ void {t}_relax(const float* z, float* filled, int* parent, int* front
         }}
     }}
 }}
-""", domain=n_flat)
-        .compose("grid", grid)
-        .freeze()
+""", domain=n_flat, grid=grid)
     )

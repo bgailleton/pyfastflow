@@ -1,13 +1,13 @@
 """CUDA white- and Perlin-noise templates for CuPy."""
 
-from ..core import freeze_helper as _helper, new_uid
+from ..core import new_uid
+from ..core.model import Helper
 
 
 def build_hash_u32():
     """Build the standalone integer hash helper."""
     t = f"pn{new_uid()}"
-    return _helper(
-        f"""
+    return Helper(f"""
 __device__ unsigned int {t}_hash_u32(unsigned int x) {{
     unsigned int h = x;
     h ^= h >> 16u;
@@ -17,22 +17,20 @@ __device__ unsigned int {t}_hash_u32(unsigned int x) {{
     h ^= h >> 16u;
     return h;
 }}
-"""
-    )
+""")
 
 
 def build_group(group, *, kind, periodic_x=False, periodic_y=False):
-    """Compose the selected CuPy noise helpers onto ``group``."""
+    """Add the selected CuPy noise helpers to the parts mapping ``group``."""
     t = f"pn{new_uid()}"
 
-    row = _helper(f"__device__ int {t}_row(int i) {{ return i / $ctx.NX.get(0)$; }}")
-    col = _helper(f"__device__ int {t}_col(int i) {{ return i % $ctx.NX.get(0)$; }}")
+    row = Helper(f"__device__ int {t}_row(int i) {{ return i / $ctx.NX.get(0)$; }}")
+    col = Helper(f"__device__ int {t}_col(int i) {{ return i % $ctx.NX.get(0)$; }}")
     hash_u32 = build_hash_u32()
-    group.compose("hash_u32", hash_u32)
+    group["hash_u32"] = hash_u32
 
     if kind == "white":
-        white_unit = _helper(
-            f"""
+        white_unit = Helper(f"""
 __device__ float {t}_white_unit(int i) {{
     // column first, row second - the argument order white_noise.py hashes in
     int c = $ctx.col(i)$;
@@ -43,25 +41,19 @@ __device__ float {t}_white_unit(int i) {{
     unsigned int hashed = $ctx.hash_u32(key)$;
     return (float)hashed / 4294967296.0f;
 }}
-""",
-            helpers={"row": row, "col": col, "hash_u32": hash_u32},
-        )
-        at = _helper(
-            f"""
+""", row=row, col=col, hash_u32=hash_u32)
+        at = Helper(f"""
 __device__ float {t}_at(int i) {{
     return ($ctx.white_unit(i)$ - 0.5f) * 2.0f * $ctx.AMPLITUDE.get(0)$;
 }}
-""",
-            helpers={"white_unit": white_unit},
-        )
-        group.compose("at", at)
-        group.compose("white_unit", white_unit)
+""", white_unit=white_unit)
+        group["at"] = at
+        group["white_unit"] = white_unit
         return
 
-    fade = _helper(f"__device__ float {t}_fade(float t) {{ return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f); }}")
-    lerp = _helper(f"__device__ float {t}_lerp(float t, float a, float b) {{ return a + t * (b - a); }}")
-    grad = _helper(
-        f"""
+    fade = Helper(f"__device__ float {t}_fade(float t) {{ return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f); }}")
+    lerp = Helper(f"__device__ float {t}_lerp(float t, float a, float b) {{ return a + t * (b - a); }}")
+    grad = Helper(f"""
 __device__ float {t}_grad(int hash_val, float dx, float dy) {{
     int idx = hash_val & 7;
     float gx = 0.0f;
@@ -76,10 +68,8 @@ __device__ float {t}_grad(int hash_val, float dx, float dy) {{
     else               {{ gx =  0.0f; gy = -1.0f; }}
     return gx * dx + gy * dy;
 }}
-"""
-    )
-    perlin_at = _helper(
-        f"""
+""")
+    perlin_at = Helper(f"""
 __device__ float {t}_perlin_at(float x, float y, int wrap_x, int wrap_y) {{
     float x_floor = floorf(x);
     float y_floor = floorf(y);
@@ -119,11 +109,8 @@ __device__ float {t}_perlin_at(float x, float y, int wrap_x, int wrap_y) {{
     float hi = $ctx.lerp(u, gab, gbb)$;
     return $ctx.lerp(v, lo, hi)$;
 }}
-""",
-        helpers={"fade": fade, "lerp": lerp, "grad": grad},
-    )
-    at = _helper(
-        f"""
+""", fade=fade, lerp=lerp, grad=grad)
+    at = Helper(f"""
 __device__ float {t}_at(int i) {{
     float nx_f = (float)$ctx.NX.get(0)$;
     float ny_f = (float)$ctx.NY.get(0)$;
@@ -149,8 +136,6 @@ __device__ float {t}_at(int i) {{
     if (max_value > 0.0f) return (total / max_value) * $ctx.AMPLITUDE.get(0)$;
     return 0.0f;
 }}
-""",
-        helpers={"row": row, "col": col, "perlin_at": perlin_at},
-    )
-    group.compose("at", at)
-    group.compose("perlin_at", perlin_at)
+""", row=row, col=col, perlin_at=perlin_at)
+    group["at"] = at
+    group["perlin_at"] = perlin_at

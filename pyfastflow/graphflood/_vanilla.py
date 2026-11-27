@@ -3,20 +3,19 @@
 Author: B.G (10/2026)
 """
 
-from pyfastflow.core import KernelBuilder, RoutineBuilder
-from pyfastflow.flow._program_cupy import _cupy_only, _grid_leaf_plan
+from pyfastflow.core.model import Kernel, Sequence
+from pyfastflow.flow._program_cupy import _cupy_only
 
 from ._friction import build_friction_velocity
 
 
-def _update_factory(be, bundles, config):
+def _update_factory(be, view, config):
     """h += (Qi - Qo) dt / dx^2 with Qo the friction outflow at the frozen
     steepest slope of the current MFD topology."""
     _cupy_only(be)
     n = config["nx"] * config["ny"]
     friction = build_friction_velocity(config["friction_law"])
-    return KernelBuilder(
-        f'''extern "C" __global__ void graphflood_update_depth(
+    return Kernel(f'''extern "C" __global__ void graphflood_update_depth(
                 float* h, const float* Qi, float* Qo,
                 const float* steepest_slope, const float* flow_width) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -37,20 +36,15 @@ def _update_factory(be, bundles, config):
             float dx = $ctx.grid.dx(i)$;
             float next = h[i] + (Qi[i] - qout) / (dx * dx) * $ctx.DT.get(0)$;
             h[i] = next > 0.0f ? next : 0.0f;
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).compose("friction", friction).freeze()
+        }}''', domain=n, grid=view["grid"], friction=friction)
 
 
-def _update_plan(frozen, _be):
-    return _grid_leaf_plan(frozen, {
-        "h": "h", "Qi": "Qi", "Qo": "Qo",
-        "steepest_slope": "steepest_slope", "flow_width": "flow_width",
-        "MANNING": "friction_coefficient", "EXPO": "friction_exponent",
-        "DT": "dt",
-    })
+#: Model names the depth updates read.
+UPDATE_NAMES = {"MANNING": "friction_coefficient", "EXPO": "friction_exponent",
+                "dirs": "directions"}
 
 
-def _transient_factory(be, bundles, config):
+def _transient_factory(be, view, config):
     """Conservative local MFD transport with no depression conditioning.
 
     topology: MFD on the live hydraulic surface (weights proportional to
@@ -62,8 +56,7 @@ def _transient_factory(be, bundles, config):
     n = config["nx"] * config["ny"]
     nk = 8 if config["topology"] == "D8" else 4
 
-    topology = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_transient_topology(
+    topology = Kernel(f'''extern "C" __global__ void graphflood_transient_topology(
                 const double* hydraulic_surface, unsigned char* dirs,
                 float* weights, float* steepest_slope, float* flow_width) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -99,11 +92,9 @@ def _transient_factory(be, bundles, config):
             dirs[i] = mask;
             steepest_slope[i] = (float)best_slope;
             flow_width[i] = best_width;
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
+        }}''', domain=n, grid=view["grid"])
 
-    outflow = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_transient_outflow(
+    outflow = Kernel(f'''extern "C" __global__ void graphflood_transient_outflow(
                 const float* h, const unsigned char* dirs,
                 const float* steepest_slope, const float* flow_width,
                 float* Qo) {{
@@ -118,11 +109,9 @@ def _transient_factory(be, bundles, config):
             float manning = fmaxf($ctx.MANNING.get(i)$, 1.0e-9f);
             float alpha = fmaxf(1.0f + $ctx.EXPO.get(i)$, 1.0e-3f);
             Qo[i] = width / manning * powf(depth, alpha) * sqrtf(slope);
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
+        }}''', domain=n, grid=view["grid"])
 
-    limit = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_transient_limit(
+    limit = Kernel(f'''extern "C" __global__ void graphflood_transient_limit(
                 const float* h, float* Qo) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= {n}) return;
@@ -132,11 +121,9 @@ def _transient_factory(be, bundles, config):
             float available = area * fmaxf(h[i], 0.0f) / dt
                             + fmaxf($ctx.PRECIPITATION.get(i)$, 0.0f) * area;
             Qo[i] = fminf(Qo[i], available);
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
+        }}''', domain=n, grid=view["grid"])
 
-    update = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_transient_update(
+    update = Kernel(f'''extern "C" __global__ void graphflood_transient_update(
                 float* h, float* Qi, float* Qo,
                 const unsigned char* dirs, const float* weights) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -165,20 +152,8 @@ def _transient_factory(be, bundles, config):
             }}
             float dt = fmaxf($ctx.DT.get(0)$, 1.0e-12f);
             h[i] = fmaxf(h[i] + (qin - Qo[i]) * dt / area, 0.0f);
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
+        }}''', domain=n, grid=view["grid"])
 
-    return (RoutineBuilder().step("topology", topology)
-            .step("outflow", outflow).step("limit", limit)
-            .step("update", update).freeze())
-
-
-def _transient_plan(frozen, _be):
-    return _grid_leaf_plan(frozen, {
-        "hydraulic_surface": "hydraulic_surface", "h": "h",
-        "Qi": "Qi", "Qo": "Qo", "dirs": "directions",
-        "weights": "weights", "steepest_slope": "steepest_slope",
-        "flow_width": "flow_width", "MANNING": "friction_coefficient",
-        "EXPO": "friction_exponent", "PRECIPITATION": "precipitation",
-        "DT": "dt",
-    })
+    return (Sequence().add("topology", topology)
+            .add("outflow", outflow).add("limit", limit)
+            .add("update", update))

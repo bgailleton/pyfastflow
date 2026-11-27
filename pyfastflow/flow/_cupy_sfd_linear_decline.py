@@ -5,7 +5,8 @@ neighbours, so receiver links must remain adjacent, including periodic wraps.
 No grid-wide device barrier or donor CSR is needed.
 """
 
-from pyfastflow.core import KernelBuilder, RoutineBuilder, new_uid
+from pyfastflow.core import new_uid
+from pyfastflow.core.model import Kernel, Sequence
 
 def build_sfd_linear_decline(*, grid, n_flat: int, n_neighbours: int):
     """Build a CuPy implicit solve for ``E = phi*S - psi*Q``.
@@ -22,14 +23,14 @@ def build_sfd_linear_decline(*, grid, n_flat: int, n_neighbours: int):
     workers, threads = 4, 256
     resident = workers * threads
 
-    reset = KernelBuilder(f'''
+    reset = Kernel(f'''
 extern "C" __global__ void {tag}_reset(int* queue, int* count) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < {n}) queue[i] = -1;
     if (i < 4) count[i] = 0;
-}}''', domain=max(n, 4)).freeze()
+}}''', domain=max(n, 4))
 
-    prepare = KernelBuilder(f'''
+    prepare = Kernel(f'''
 extern "C" __global__ void {tag}_prepare(
         const int* rec, const float* z, float* old_z,
         int* remaining, float* sum_q0, float* sum_qp,
@@ -56,9 +57,9 @@ extern "C" __global__ void {tag}_prepare(
         int pos = atomicAdd(&count[1], 1);
         queue[pos] = i;
     }}
-}}''', domain=n).compose("grid", grid).freeze()
+}}''', domain=n, grid=grid)
 
-    downstream = KernelBuilder(f'''
+    downstream = Kernel(f'''
 extern "C" __global__ void {tag}_downstream(
         const int* rec, const float* z, const float* phi, const float* psi,
         float* sum_q0, float* sum_qp, float* q0, float* qp,
@@ -127,9 +128,9 @@ extern "C" __global__ void {tag}_downstream(
         __syncwarp();
         if (lane == 0) atomicAdd(&count[2], batch);
     }}
-}}''', domain=resident, block=threads).compose("grid", grid).freeze()
+}}''', domain=resident, block=threads, grid=grid)
 
-    prepare_upstream = KernelBuilder(f'''
+    prepare_upstream = Kernel(f'''
 extern "C" __global__ void {tag}_prepare_upstream(
         const int* rec, int* queue, int* count) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -140,9 +141,9 @@ extern "C" __global__ void {tag}_prepare_upstream(
         int pos = atomicAdd(&count[1], 1);
         queue[pos] = i;
     }}
-}}''', domain=n).compose("grid", grid).freeze()
+}}''', domain=n, grid=grid)
 
-    upstream = KernelBuilder(f'''
+    upstream = Kernel(f'''
 extern "C" __global__ void {tag}_upstream(
         const int* rec, float* z, const float* old_z,
         const float* phi, const float* psi,
@@ -221,16 +222,16 @@ extern "C" __global__ void {tag}_upstream(
         __syncwarp();
         if (lane == 0) atomicAdd(&count[2], batch);
     }}
-}}''', domain=resident, block=threads).compose("grid", grid).freeze()
+}}''', domain=resident, block=threads, grid=grid)
 
-    routine = RoutineBuilder()
+    seq = Sequence()
     for name, kernel in (("reset_downstream", reset),
                          ("prepare", prepare), ("downstream", downstream),
                          ("reset_upstream", reset),
                          ("prepare_upstream", prepare_upstream),
                          ("upstream", upstream)):
-        routine.step(name, kernel)
-    return routine.freeze()
+        seq.add(name, kernel)
+    return seq
 
 
 __all__ = ["build_sfd_linear_decline"]

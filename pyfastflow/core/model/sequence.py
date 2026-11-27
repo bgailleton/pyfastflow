@@ -6,10 +6,12 @@
     A ``Kernel`` launch, or the steps of another ``Sequence``. ``rename``
     maps names its recipes read to the names they resolve to in the
     namespace (``rec_jump="basin_route"``); renames of nested sequences
-    apply first.
+    apply first. A ``Sequence`` object added at several places with the
+    same names compiles once.
 ``seq.host(name, fn)``
-    ``fn(ns)`` called on the host with the namespace (``ns.<name>`` is a
-    value: ``ns.counter.read()``, ``ns.h.to_numpy()``).
+    ``fn(ns)`` called on the host with the namespace (``ns[name]``, or
+    ``ns.<name>`` for a name that is not a ``Namespace`` member, is a value:
+    ``ns["counter"].read()``, ``ns.h.to_numpy()``).
 ``seq.loop(name, body, times, until=None)``
     ``body`` (a ``Sequence``) run ``times`` times (an int, or ``fn(ns)``
     evaluated once on entry), stopping after an iteration for which
@@ -28,14 +30,28 @@ cost of a host step or loop.
 ``swap(key, handle)`` re-points the data arguments of ``key`` in every
 kernel, ``set_extent(name, count)`` sets a run-time extent on every kernel
 launching over it, ``last_trip_counts`` are the iterations each loop took
-on the last call, ``close()`` closes every kernel.
+on the last call: ``{path: (count, ...)}``, ``path`` the names of the
+enclosing sequence steps and loops and of the loop itself joined by dots
+(``"resolve"``, ``"outer.inner"``), one count per time the loop was entered
+in that call; ``resolved()`` is ``{step path: CompiledKernel.resolved()}``
+for every kernel step; ``close()`` closes every kernel.
+
+``requirements(recipe)`` lists what a ``Kernel`` or ``Sequence`` reads from
+the namespace it is compiled against, after the renames of its steps:
+``{key: Requirement(kind, dtype, group)}`` with ``kind`` "data" (a kernel
+data argument, ``dtype`` its required dtype or None) or "param" (``dtype``
+None: a template does not fix it); a parameter read under a part that is a
+``Group`` declaring it has ``group`` that part's name and the key
+``"<group>.<name>"``. Names read by host steps are not listed.
 
 Author: B.G (11/2026)
 """
 
-from ..context.slot import BuildError
-from .compile import CompileError, compile_kernel
-from .recipe import Kernel
+from collections import namedtuple
+
+from ..context.errors import BuildError
+from .compile import CompileError, _params, _short, compile_kernel
+from .recipe import Group, Kernel, RecipeError
 
 GRAPH_KEYS = 4
 
@@ -91,7 +107,29 @@ class Sequence:
         return f"Sequence({[s[1] for s in self.steps]})"
 
 
-def _flatten(seq, ns, be, out, kernels):
+def _chain(ns):
+    out = []
+    while ns._base is not None:
+        out.append(tuple(sorted(ns._rename.items())))
+        ns = ns._base
+    return id(ns), tuple(out)
+
+
+def _rebase(entries, prefix):
+    """``entries`` with every kernel and loop path (relative to their sequence) under ``prefix``."""
+    out = []
+    for entry in entries:
+        if entry[0] == "kernel":
+            entry = ("kernel", entry[1], prefix + entry[2])
+        elif entry[0] == "loop":
+            _, body, times, until, ns, path = entry
+            entry = ("loop", _rebase(body, prefix), times, until, ns, prefix + path)
+        out.append(entry)
+    return out
+
+
+def _flatten(seq, ns, be, out, kernels, cache):
+    """Append the entries of ``seq``, kernel and loop paths relative to ``seq``."""
     for step in seq.steps:
         kind, name = step[0], step[1]
         if kind == "kernel":
@@ -100,15 +138,20 @@ def _flatten(seq, ns, be, out, kernels):
             except CompileError as exc:
                 raise CompileError(f"step {name!r}: {exc}") from None
             kernels.append(k)
-            out.append(("kernel", k))
+            out.append(("kernel", k, (name,)))
         elif kind == "sequence":
-            _flatten(step[2], ns.view(step[3]), be, out, kernels)
+            view = ns.view(step[3])
+            key = (id(step[2]), _chain(view))
+            if key not in cache:
+                cache[key] = []
+                _flatten(step[2], view, be, cache[key], kernels, cache)
+            out.extend(_rebase(cache[key], (name,)))
         elif kind == "host":
             out.append(("host", step[2], ns))
         else:
             body = []
-            _flatten(step[2], ns, be, body, kernels)
-            out.append(("loop", body, step[3], step[4], ns))
+            _flatten(step[2], ns, be, body, kernels, cache)
+            out.append(("loop", _rebase(body, (name,)), step[3], step[4], ns, (name,)))
 
 
 class CompiledSequence:
@@ -120,7 +163,7 @@ class CompiledSequence:
         self._be = be
         self._graphs = {}
         self.device_only = all(e[0] == "kernel" for e in entries)
-        self.last_trip_counts = ()
+        self.last_trip_counts = {}
 
     @property
     def kernels(self):
@@ -147,6 +190,21 @@ class CompiledSequence:
             hit |= k.set_extent(name, count)
         return hit
 
+    def resolved(self):
+        """``{step path: CompiledKernel.resolved()}`` for every kernel step,
+        the path the names of its enclosing steps and its own joined by dots."""
+        out = {}
+
+        def walk(entries):
+            for entry in entries:
+                if entry[0] == "kernel":
+                    out[".".join(entry[2])] = entry[1].resolved()
+                elif entry[0] == "loop":
+                    walk(entry[1])
+
+        walk(self._entries)
+        return out
+
     def _run(self, entries, trips):
         for entry in entries:
             if entry[0] == "kernel":
@@ -154,7 +212,7 @@ class CompiledSequence:
             elif entry[0] == "host":
                 entry[1](entry[2])
             else:
-                _, body, times, until, ns = entry
+                _, body, times, until, ns, path = entry
                 times = int(times(ns)) if callable(times) else int(times)
                 taken = 0
                 for _ in range(max(0, times)):
@@ -162,12 +220,12 @@ class CompiledSequence:
                     taken += 1
                     if until is not None and bool(until(ns)):
                         break
-                trips.append(taken)
+                trips.setdefault(path, []).append(taken)
 
     def __call__(self):
-        trips = []
+        trips = {}
         self._run(self._entries, trips)
-        self.last_trip_counts = tuple(trips)
+        self.last_trip_counts = {".".join(path): tuple(counts) for path, counts in trips.items()}
 
     def run(self, n=1, unroll=0):
         """Run ``n`` times, through captured graphs when possible (module docstring)."""
@@ -211,7 +269,7 @@ def compile_sequence(recipe, be, ns):
         raise SequenceError(f"expected a non-empty Sequence or a Kernel, got {recipe!r}")
     entries, kernels = [], []
     try:
-        _flatten(recipe, ns, be, entries, kernels)
+        _flatten(recipe, ns, be, entries, kernels, {})
     except BaseException:
         for k in kernels:
             k.close()
@@ -219,4 +277,52 @@ def compile_sequence(recipe, be, ns):
     return CompiledSequence(entries, kernels, be)
 
 
-__all__ = ["CompiledSequence", "Sequence", "SequenceError", "compile_sequence"]
+Requirement = namedtuple("Requirement", "kind dtype group")
+"""One name a recipe reads (``requirements``)."""
+
+
+def _declaring_group(kernel, name, scope):
+    """The innermost part of ``scope`` that is a Group declaring ``name``, or None."""
+    node, found = kernel, None
+    for seg in scope:
+        node = node.parts[seg]
+        if isinstance(node, Group) and name in node.params:
+            found = seg
+    return found
+
+
+def requirements(recipe):
+    """What ``recipe`` (a Kernel or Sequence) reads from its namespace (module docstring)."""
+    out = {}
+
+    def add(key, req):
+        old = out.get(key)
+        if old is not None and old.kind != req.kind:
+            raise RecipeError(f"requirements: {key!r} is read both as {old.kind} and as {req.kind}")
+        if old is not None and None not in (old.dtype, req.dtype) and _short(old.dtype) != _short(req.dtype):
+            raise RecipeError(f"requirements: data {key!r} is required as {old.dtype} and as {req.dtype}")
+        if old is None or old.dtype is None:
+            out[key] = req
+
+    def walk(node, rename):
+        if isinstance(node, Kernel):
+            for name in node.data:
+                add(rename(name), Requirement("data", node.dtypes.get(name), None))
+            for name, scope in _params(node):
+                group, target = _declaring_group(node, name, scope), rename(name)
+                add(f"{group}.{target}" if group else target, Requirement("param", None, group))
+            return
+        for step in node.steps:
+            if step[0] in ("kernel", "sequence"):
+                inner = step[3]
+                walk(step[2], lambda x, inner=inner: rename(inner.get(x, x)))
+            elif step[0] == "loop":
+                walk(step[2], rename)
+
+    if not isinstance(recipe, (Kernel, Sequence)):
+        raise SequenceError(f"requirements: expected a Kernel or Sequence, got {type(recipe).__name__}")
+    walk(recipe, lambda x: x)
+    return out
+
+
+__all__ = ["CompiledSequence", "Requirement", "Sequence", "SequenceError", "compile_sequence", "requirements"]

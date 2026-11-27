@@ -1,4 +1,7 @@
-"""Reserved device intrinsics for Taichi and Quadrants templates."""
+"""Reserved device intrinsics for Taichi and Quadrants templates.
+
+Author: B.G (11/2026)
+"""
 
 from typing import Any
 

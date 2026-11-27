@@ -10,7 +10,7 @@ against numpy; no-data and outlet flags; ``to_raster`` against a KD-tree and
 its field rules, with a kernel compiled before it; second-order convergence of a
 Poisson problem where a quadtree converges at first order;
 ``SFDFlowProgram(tree=...)`` receivers and drained area on all accumulation and
-depression choices, across a regrid, with the grid surviving the Program.
+depression choices, across a regrid, with the grid surviving the model.
 
 Author: B.G (11/2026)
 """
@@ -22,7 +22,10 @@ import scipy.sparse.linalg as sparse_linalg
 from scipy.spatial import Voronoi as Qhull
 from scipy.spatial import cKDTree
 
-from pyfastflow.core import Backend, KernelBuilder
+from pyfastflow.core import Backend
+from pyfastflow.core.model import Kernel
+from pyfastflow.core.model.compile import Namespace
+from pyfastflow.core.model.sequence import compile_sequence
 from pyfastflow.flow import MFDFlowProgram, SFDFlowProgram
 from pyfastflow.graphflood import GraphFloodRelax
 from pyfastflow.quadtree import DynamicQuadtree, Quadtree
@@ -213,8 +216,6 @@ extern "C" __global__ void probe(int* nb, int* nr, float* di, float* wi, float* 
 
 def check_helpers(v, tag):
     cap, ns, n = v.capacity, v.n_neighbours, v.n
-    k = KernelBuilder(PROBE, domain=cap).compose("grid", v.group).freeze().build()
-    k.bind_leaf(v.parameters, prefix=("grid",))
     arrs = {}
     for name, dt, size in (("nb", "i32", cap * ns), ("nr", "i32", cap * ns), ("di", "f32", cap * ns), ("wi", "f32", cap * ns),
                            ("fw", "f32", cap * ns), ("rv", "i32", cap * ns), ("db", "f32", cap * ns), ("jj", "i32", cap * ns),
@@ -222,12 +223,10 @@ def check_helpers(v, tag):
                            ("lv", "i32", cap), ("co", "i32", cap), ("ac", "i32", cap), ("nd", "i32", cap), ("ncnt", "i32", cap),
                            ("nsum", "i32", cap), ("nw", "f32", cap), ("nl", "f32", cap), ("sizes", "i32", 2)):
         arrs[name] = pool.get_data(dt, (size,))
-        k.bind(name, arrs[name])
-    c = k.compile(be)
+    c = compile_sequence(Kernel(PROBE, domain=cap, grid=v.group), be, Namespace(arrs, groups={"grid": v.parameters}))
     c()
     o = {name: h.to_numpy() for name, h in arrs.items()}
     c.close()
-    k.close()
     for h in arrs.values():
         pool.release_data(h)
 
@@ -397,19 +396,16 @@ v.close()
 print("regrid")
 first, second = graded_map(512, 512, 5, 6), graded_map(512, 512, 5, 7)
 v = Voronoi(be, pool, first, 1.0, 5, capacity=60000, slots=16)
-tail = KernelBuilder('''extern "C" __global__ void total(const float* src, float* out) {
+ones, totals = pool.get_data("f32", (v.capacity,)), pool.get_data("f32", (v.capacity,))
+ones.array[:] = 1.0
+tail = Kernel('''extern "C" __global__ void total(const float* src, float* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= $ctx.grid.n()$) return;
     float s = 0.0f;
     for (int k = 0; k < $ctx.grid.N_NEIGHBOURS.get(0)$; ++k) { if ($ctx.grid.neighbour(i, k)$ >= 0) s += $ctx.grid.width(i, k)$ * src[i]; }
     out[i] = s;
-}''', domain=v.capacity).compose("grid", v.group).freeze().build()
-tail.bind_leaf(v.parameters, prefix=("grid",))
-ones, totals = pool.get_data("f32", (v.capacity,)), pool.get_data("f32", (v.capacity,))
-ones.array[:] = 1.0
-tail.bind("src", ones)
-tail.bind("out", totals)
-compiled = tail.compile(be)
+}''', domain=v.capacity, grid=v.group)
+compiled = compile_sequence(tail, be, Namespace({"src": ones, "out": totals}, groups={"grid": v.parameters}))
 try:
     v.close()
     raise SystemExit("grid closed while bound")
@@ -476,7 +472,6 @@ try:
 except NotImplementedError:
     pass
 compiled.close()
-tail.close()
 pool.release_data(ones)
 pool.release_data(totals)
 fresh.close()

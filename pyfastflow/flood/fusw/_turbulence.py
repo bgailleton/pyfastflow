@@ -43,8 +43,7 @@ derivatives of each component), and the dissipation of the Riemann flux
 adds to it (with ``hll`` at cfl 0.5, nu = 0.5 m2/s, h = 1 m, dx = 1 m,
 the larger of the two limits alone was unstable).
 
-``declare(b, shape)`` declares on ``b`` (a model's ``Declarations`` or a
-ProgramBuilder) the configs
+``declare(b, shape)`` declares on ``b`` (a model's ``Declarations``) the configs
 ``turbulence`` and ``wall_search``, the scalar ``karman`` (also the von
 Karman constant of ``_secondary.py``) and, each only with the models
 reading it, the per-cell parameters ``nu0`` (every model) and
@@ -139,7 +138,7 @@ def _wall_text(config, real, c, h):
             }}{edges}"""
 
 
-def turbulence_kernel(bundles, config, helpers, src, gate):
+def turbulence_kernel(view, config, helpers, src, gate):
     """Kernel writing nu of the state ``src`` (h, u, v names)."""
     model = config["turbulence"]
     nx, ny, n, px, py = geometry(config)
@@ -189,7 +188,7 @@ extern "C" __global__ void fusw_turbulence(
     nu[i] = nut;
 }}
 '''
-    return compose(text, bundles, helpers,
+    return compose(text, view, helpers,
                    ("friction",) if model in ("elder", "mixing_length") else (), domain=n)
 
 

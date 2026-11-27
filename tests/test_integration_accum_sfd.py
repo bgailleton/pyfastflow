@@ -24,7 +24,7 @@ import importlib
 import numpy as np
 import pytest
 
-from pyfastflow.core.context.backends import Backend
+from pyfastflow.core import Backend
 from pyfastflow.flow._verify_accum import numpy_topological_accum
 from pyfastflow.flow._verify_depressions import make_noisy_terrain
 
@@ -94,42 +94,15 @@ def _edge_can_out(boundary: str, nx: int, ny: int) -> np.ndarray:
     return m.ravel()
 
 
-def _bind_pjp(bound, closure, *, source_p, q, work, work2, q_work, rec):
-    bound.bind(("q_init", "SOURCE"), source_p)
-    bound.bind(("q_init", "q"), q)
-    bound.bind(("copy_rec_to_work", "rec"), rec)
-    bound.bind(("copy_rec_to_work", "work"), work)
-    if closure:
-        bound.bind_leaf(
-            {"rec_curr": work, "rec_next": work2, "q_curr": q, "q_next": q_work},
-            prefix=("step_a",), strict=True,
-        )
-        bound.bind_leaf(
-            {"rec_curr": work2, "rec_next": work, "q_curr": q_work, "q_next": q},
-            prefix=("step_b",), strict=True,
-        )
-    else:
-        bound.bind_leaf({"q_curr": q, "q_next": q_work}, prefix=("step_a_copy",), strict=True)
-        bound.bind_leaf(
-            {"rec_curr": work, "rec_next": work2, "q_curr": q, "q_next": q_work},
-            prefix=("step_a_core",), strict=True,
-        )
-        bound.bind_leaf({"q_curr": q_work, "q_next": q}, prefix=("step_b_copy",), strict=True)
-        bound.bind_leaf(
-            {"rec_curr": work2, "rec_next": work, "q_curr": q_work, "q_next": q},
-            prefix=("step_b_core",), strict=True,
-        )
-
-
 @pytest.mark.parametrize("boundary,nodata,custom_outlet", _CONFIGS, ids=_IDS)
 def test_accum_sfd(backend, boundary, nodata, custom_outlet):
-    from pyfastflow.flow import bind_depression_solver, make_accumulation, make_depression_solver, make_depressions, make_receivers
+    from pyfastflow.core.model import Namespace, compile_sequence
+    from pyfastflow.flow import make_accumulation, make_depression_solver, make_depressions, make_receivers
     from pyfastflow.grid import make_grid_group, make_grid_parameters
 
     bk = Backend.from_name(backend)
     Param, dt = bk.ParameterCls, bk.dtypes
     i32, i64, f32, u8 = dt["i32"], dt["i64"], dt["f32"], dt["u8"]
-    closure = backend in ("taichi", "quadrants")
     nx = ny = SIDE
     n = nx * ny
     nn = 8
@@ -161,18 +134,14 @@ def test_accum_sfd(backend, boundary, nodata, custom_outlet):
     rec = pool.get_data(i32, (n,))
 
     recv = make_receivers(bk, grid, topology="D8", mode="steepest")
-    rb = recv["receivers"].build()
-    rb.bind_leaf(gp)
-    rb.bind("z", z)
-    rb.bind("rec", rec)
-    recv_solver = rb.compile(bk)
+    recv_solver = compile_sequence(recv["receivers"], bk, Namespace({"z": z, "rec": rec}, groups={"grid": gp}))
     recv_solver()
     rec0 = rec.to_numpy().astype(np.int32)
 
     # carve, optimized
     ndep_p = Param("NDEP", dtype="i32", mode="scalar", value=0, pool=pool)
     carve_bufs = dict(
-        rec=rec, z=z,
+        rec=rec, z=z, ndep=ndep_p,
         bid=pool.get_data(i32, (n,)), rec_jump=pool.get_data(i32, (n,)),
         z_prime=pool.get_data(f32, (n,)), is_border=pool.get_data(u8, (n,)),
         basin_saddle=pool.get_data(i64, (n,)), basin_saddlenode=pool.get_data(i32, (n,)),
@@ -182,20 +151,13 @@ def test_accum_sfd(backend, boundary, nodata, custom_outlet):
         b_rcv=pool.get_data(i32, (n,)),
     )
     rec.from_numpy(rec0)
-    deps = make_depressions(bk, grid, ndep_p, method="optimized", reroute="carve", n_flat=n)
-    frozen, _ = make_depression_solver(
-        bk, deps, gp, method="optimized", reroute="carve", n_flat=n, block_size=BLOCK,
-    )
-    bound = bind_depression_solver(
-        frozen, gp, ndep_p=ndep_p, method="optimized", reroute="carve", **carve_bufs,
-    )
-    solver = bound.compile(bk)
-    bound.close()
+    deps = make_depressions(bk, grid, method="optimized", reroute="carve", n_flat=n)
+    seq = make_depression_solver(bk, deps, method="optimized", reroute="carve")
+    solver = compile_sequence(seq, bk, Namespace(carve_bufs, groups={"grid": gp}))
     solver()
     assert int(ndep_p.read()) == 0, "carve/optimized left unresolved pits"
     solver.close()
     recv_solver.close()
-    rb.close()
     rec_np = rec.to_numpy().astype(np.int64)
 
     # numpy reference over the exact resolved graph, source = 1.0
@@ -207,7 +169,6 @@ def test_accum_sfd(backend, boundary, nodata, custom_outlet):
     # rake_compress
     iter_p = Param("ITER", dtype="i32", mode="scalar", value=0, pool=pool)
     acc_rc = make_accumulation(bk, grid, method="rake_compress", n_flat=n, n_neighbours=nn)
-    b_rc = acc_rc["sequence"].freeze().build()
     q_rc = pool.get_data(f32, (n,))
     donors = pool.get_data(i32, (n * nn,))
     ndonors = pool.get_data(i32, (n,))
@@ -215,25 +176,22 @@ def test_accum_sfd(backend, boundary, nodata, custom_outlet):
     ndonors_alt = pool.get_data(i32, (n,))
     q_alt = pool.get_data(f32, (n,))
     src = pool.get_data(i32, (n,))
-    b_rc.bind_leaf({
+    rc_solver = compile_sequence(acc_rc["sequence"], bk, Namespace({
         "rec": rec, "q": q_rc, "donors": donors, "ndonors": ndonors,
         "donors_alt": donors_alt, "ndonors_alt": ndonors_alt,
-        "q_alt": q_alt, "src": src,
-    })
-    b_rc.bind_leaf({"SOURCE": source_p, "ITER": iter_p})
-    rc_solver = b_rc.compile(bk)
+        "q_alt": q_alt, "src": src, "SOURCE": source_p, "ITER": iter_p,
+    }, groups={"grid": gp}))
     rc_solver()
     q_rake = q_rc.to_numpy().astype(np.float64)
 
     # pointer_jump_push
     acc_pjp = make_accumulation(bk, grid, method="pointer_jump_push", n_flat=n)
-    b_pjp = acc_pjp["sequence"].freeze().build()
     q_pjp = pool.get_data(f32, (n,))
     work = pool.get_data(i32, (n,))
     work2 = pool.get_data(i32, (n,))
     q_work = pool.get_data(f32, (n,))
-    _bind_pjp(b_pjp, closure, source_p=source_p, q=q_pjp, work=work, work2=work2, q_work=q_work, rec=rec)
-    pjp_solver = b_pjp.compile(bk)
+    pjp_solver = compile_sequence(acc_pjp["sequence"], bk, Namespace(
+        {"SOURCE": source_p, "q": q_pjp, "work": work, "work2": work2, "q_work": q_work, "rec": rec}))
     pjp_solver()
     q_jump = q_pjp.to_numpy().astype(np.float64)
 
@@ -247,7 +205,5 @@ def test_accum_sfd(backend, boundary, nodata, custom_outlet):
     assert outlet_mass == float(n_live), f"mass balance: {outlet_mass} at outlets vs {n_live} live cells"
 
     rc_solver.close()
-    b_rc.close()
     pjp_solver.close()
-    b_pjp.close()
     pool.clear_all(force=True)

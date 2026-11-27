@@ -31,7 +31,7 @@ the higher neighbours)| / sum Qacc on gated cells, the outlet balance
 coverage: fraction of the active area whose visit count grew by at least
 ``convergence_coverage_min`` since the last check.
 
-Host side (attached by ``attach_convergence``): ``reset_convergence()``,
+Host side (attached to a model class by ``attach_convergence``): ``reset_convergence()``,
 ``convergence()`` (one check, returns the metrics) and
 ``run_until_converged(check_every, ...)``, which stops on
 ``ConvergenceRule``: the chosen dh quantile below ``tol`` (metres), or no new
@@ -44,7 +44,6 @@ import math
 import time
 
 from pyfastflow.core import ProgramError
-from pyfastflow.flow._program_cupy import _grid_leaf_plan
 
 from ._base import FLAT
 from ._particle import _kernel, newton_depth_helper
@@ -211,22 +210,22 @@ extern "C" __global__ void graphflood_convergence(
 '''
 
 
-def add_convergence(b, particles=False):
+def declare_convergence(d, particles=False):
     """Add the convergence params, buffers and ``measure_convergence``.
 
     ``particles``: measure the discharge field Qacc and add staleness,
     outlet balance and coverage (needs Qacc, pushed, visits and reach).
     """
-    b.param("convergence_percentile", "auto", "f32", value=90.0)
-    b.param("convergence_memory", "auto", "f32", value=0.8)
-    b.param("convergence_q_min", "scalar", "f32", value=0.0)
-    b.param("convergence_first", "scalar", "i32", value=1)
+    d.param("convergence_percentile", "auto", "f32", value=90.0)
+    d.param("convergence_memory", "auto", "f32", value=0.8)
+    d.param("convergence_q_min", "scalar", "f32", value=0.0)
+    d.param("convergence_first", "scalar", "i32", value=1)
     for data in ("conv_h_prev", "conv_drift_mean", "conv_drift_abs"):
-        b.data(data, "f32", (FLAT,), role="internal")
-    b.data("conv_steepest", "u8", (FLAT,), role="internal")
-    b.data("conv_acc", "f64", (N_ACC,), role="internal")
-    b.data("conv_hist", "u32", (BINS + 1,), role="internal")
-    leaves = {
+        d.data(data, "f32", (FLAT,), role="internal")
+    d.data("conv_steepest", "u8", (FLAT,), role="internal")
+    d.data("conv_acc", "f64", (N_ACC,), role="internal")
+    d.data("conv_hist", "u32", (BINS + 1,), role="internal")
+    names = {
         "z": "z", "h": "h", "Q": "Qacc" if particles else "Qi",
         "h_prev": "conv_h_prev", "drift_mean": "conv_drift_mean",
         "drift_abs": "conv_drift_abs", "steepest": "conv_steepest",
@@ -237,23 +236,21 @@ def add_convergence(b, particles=False):
         "FIRST": "convergence_first",
     }
     if particles:
-        b.param("convergence_coverage_min", "auto", "i32", value=1)
-        b.data("conv_visits_prev", "u32", (FLAT,), role="internal")
-        leaves.update({
+        d.param("convergence_coverage_min", "auto", "i32", value=1)
+        d.data("conv_visits_prev", "u32", (FLAT,), role="internal")
+        names.update({
             "pushed": "pushed", "visits": "visits",
             "visits_prev": "conv_visits_prev", "reach": "reach",
             "COVERAGE_MIN": "convergence_coverage_min",
         })
 
-    def factory(be, bundles, config):
+    def factory(be, view, config):
         n = config["nx"] * config["ny"]
-        return _kernel(be, bundles, _measure_text(n, particles),
+        return _kernel(be, view, _measure_text(n, particles),
                        -(-n // BLOCK) * BLOCK, block=BLOCK,
                        helpers={"hupdate": newton_depth_helper()})
 
-    b.add("measure_convergence", factory,
-          bind=lambda f, be: _grid_leaf_plan(f, leaves))
-    return b
+    d.sequence("measure_convergence", factory, alias=names)
 
 
 def _quantile(hist, q):
@@ -298,7 +295,7 @@ class ConvergenceRule:
 
 
 def attach_convergence(program, discharge="Qi", particles=False):
-    """Attach the host convergence methods to ``program`` (see module doc)."""
+    """Attach the host convergence methods to the model class ``program`` (see module doc)."""
 
     def reset_convergence(self):
         """Set the gate from the current discharge and restart drift/flips."""

@@ -53,8 +53,7 @@ Two helpers of the point-wise update that follows, shared by the raster
 The callers add the cut volumes to their own budgets.
 
 ``stage_helpers(grid, config, real)`` returns the helpers of a config.
-``declare_terms(b, shape)`` declares on ``b`` (``Declarations`` or a
-ProgramBuilder) the configs,
+``declare_terms(b, shape)`` declares on ``b`` (a model's ``Declarations``) the configs,
 parameters and data of the physics terms: friction and bank friction,
 infiltration, slope, turbulence and secondary flow (each module's
 ``declare``; the last two act on the face fluxes and on a transported

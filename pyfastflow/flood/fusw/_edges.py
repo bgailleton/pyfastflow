@@ -90,6 +90,7 @@ slopes.
 Author: B.G (11/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 from dataclasses import dataclass
 
 import numpy as np
@@ -150,11 +151,11 @@ class EdgePlan:
         """Unit index of an edge letter or a segment number."""
         if isinstance(key, str):
             if key.upper() not in EDGES:
-                raise ValueError(f"edge must be one of {tuple(EDGES)}, got {key!r}")
+                raise ArgumentError(f"edge must be one of {tuple(EDGES)}, got {key!r}")
             return EDGES.index(key.upper())
         k = int(key)
         if not 0 <= k < self.n_units - 4:
-            raise ValueError(f"segment must be in [0, {self.n_units - 4})")
+            raise ArgumentError(f"segment must be in [0, {self.n_units - 4})")
         return 4 + k
 
     def name(self, u):
@@ -173,11 +174,11 @@ def edge_letters(text):
         elif ch.islower() and out:
             out[-1] += ch
         else:
-            raise ValueError(f"edges {text!r}: a letter is a capital and its lower-case "
+            raise ArgumentError(f"edges {text!r}: a letter is a capital and its lower-case "
                              "modifiers")
     bad = [x for x in out if x not in LETTERS]
     if bad:
-        raise ValueError(f"edges {text!r}: unknown letters {bad}; letters {LETTERS}")
+        raise ArgumentError(f"edges {text!r}: unknown letters {bad}; letters {LETTERS}")
     return out
 
 
@@ -209,13 +210,13 @@ def parse_edges(edges, segments, nx, ny) -> EdgePlan:
     grid."""
     e = edge_letters(edges)
     if len(e) != 4:
-        raise ValueError(f"edges={edges!r}: four letters among {LETTERS} "
+        raise ArgumentError(f"edges={edges!r}: four letters among {LETTERS} "
                          "(north, east, south, west)")
     letter = dict(zip(EDGES, e))
     for a, b in (("N", "S"), ("E", "W")):
         for lt in PERIODIC:
             if (letter[a] == lt) != (letter[b] == lt):
-                raise ValueError(f"edges={edges!r}: a {lt} edge needs the opposite "
+                raise ArgumentError(f"edges={edges!r}: a {lt} edge needs the opposite "
                                  f"edge {lt} ({a}{b})")
     units = list(e)
     owner = {k: np.full(_length(k, nx, ny), EDGES.index(k), dtype=np.int64) for k in EDGES}
@@ -223,20 +224,20 @@ def parse_edges(edges, segments, nx, ny) -> EdgePlan:
         try:
             edge, start, stop, lt = seg
         except (TypeError, ValueError):
-            raise ValueError(f"segment {k}: expected (edge, start, stop, letter), got {seg!r}")
+            raise ArgumentError(f"segment {k}: expected (edge, start, stop, letter), got {seg!r}")
         edge = str(edge).upper()
         if edge not in EDGES:
-            raise ValueError(f"segment {k}: edge must be one of {tuple(EDGES)}")
+            raise ArgumentError(f"segment {k}: edge must be one of {tuple(EDGES)}")
         lt = edge_letters(lt)
         if len(lt) != 1 or lt[0] not in ("W", "O", "I", "R", "Rc"):
-            raise ValueError(f"segment {k}: letter must be one of W, O, I, R, Rc")
+            raise ArgumentError(f"segment {k}: letter must be one of W, O, I, R, Rc")
         lt = lt[0]
         if letter[edge] in PERIODIC:
-            raise ValueError(f"segment {k}: edge {edge} is periodic")
+            raise ArgumentError(f"segment {k}: edge {edge} is periodic")
         length = _length(edge, nx, ny)
         start, stop = int(start), int(stop)
         if not 0 <= start < stop <= length:
-            raise ValueError(f"segment {k}: need 0 <= start < stop <= {length}")
+            raise ArgumentError(f"segment {k}: need 0 <= start < stop <= {length}")
         owner[edge][start:stop] = 4 + k
         units.append(lt)
     cells = [[] for _ in units]
@@ -258,13 +259,13 @@ def parse_edges(edges, segments, nx, ny) -> EdgePlan:
         la, lb = units[ua], units[ub]
         if "W" in (la, lb) or (la == lb == "O"):
             continue
-        raise ValueError(f"corner {edge_a}{edge_b}: letters {la} and {lb} meet on one "
+        raise ArgumentError(f"corner {edge_a}{edge_b}: letters {la} and {lb} meet on one "
                          "cell; make one of them W with a segment")
     lines = []
     for u, lt in enumerate(units):
         if lt in INFLOW:
             if not cells[u]:
-                raise ValueError(f"unit {EDGES[u] if u < 4 else u - 4} ({lt}) has no face")
+                raise ArgumentError(f"unit {EDGES[u] if u < 4 else u - 4} ({lt}) has no face")
             lines.append(sum(1 for x in lines if x >= 0))
         else:
             lines.append(-1)
@@ -280,19 +281,19 @@ def edge_options(config, options):
     """Constructor options with the grid configs derived from ``edges``."""
     if options.get("edges") is None:
         if options.get("segments"):
-            raise ValueError("segments needs edges")
+            raise ArgumentError("segments needs edges")
         for name in ("rp_drop_ns", "rp_drop_ew"):
             if float(options.get(name, 0.0)) != 0.0:
-                raise ValueError(f"{name} needs Rp edges")
+                raise ArgumentError(f"{name} needs Rp edges")
         return options
     for name in ("boundary", "inflow_lines", "inflow_line_faces", "outlet"):
         if name in options:
-            raise ValueError(f"edges and {name} are exclusive")
+            raise ArgumentError(f"edges and {name} are exclusive")
     plan = parse_edges(options["edges"], options.get("segments", ()),
                        int(options["nx"]), int(options["ny"]))
     for name, edge in (("rp_drop_ns", 0), ("rp_drop_ew", 1)):
         if float(options.get(name, 0.0)) != 0.0 and plan.letters[edge] != "Rp":
-            raise ValueError(f"{name} needs Rp edges on that axis")
+            raise ArgumentError(f"{name} needs Rp edges on that axis")
     out = dict(options)
     out["edges"] = "".join(edge_letters(options["edges"]))
     out["segments"] = tuple((str(s[0]).upper(), int(s[1]), int(s[2]),
@@ -340,7 +341,7 @@ def update_options(plan, opts, u, kw):
     lt = plan.letters[u]
     fields = {k: kw.pop(k) for k in tuple(kw) if k in LAW_PARAMS}
     if fields and lt != "O":
-        raise ValueError(f"{sorted(fields)}: outlet law parameters need an O unit")
+        raise ArgumentError(f"{sorted(fields)}: outlet law parameters need an O unit")
     allowed = {"W": (), "P": (), "O": ("law",),
                "I": ("q", "slope", "slope_cells", "slope_min"),
                "R": ("q", "slope", "slope_cells", "slope_min", "mode", "factor", "source"),
@@ -349,38 +350,38 @@ def update_options(plan, opts, u, kw):
                "Rp": ("mode", "factor", "q")}[lt]
     bad = set(kw) - set(allowed)
     if bad:
-        raise ValueError(f"unit {plan.name(u)} ({lt}): unknown options {sorted(bad)}; "
+        raise ArgumentError(f"unit {plan.name(u)} ({lt}): unknown options {sorted(bad)}; "
                          f"allowed {allowed + (LAW_PARAMS if lt == 'O' else ())}")
     new = dict(opts[u])
     new.update(kw)
     if lt == "O" and new["law"] not in EDGE_LAWS:
-        raise ValueError(f"law must be one of {EDGE_LAWS}")
+        raise ArgumentError(f"law must be one of {EDGE_LAWS}")
     if lt == "Rp":
         if new["mode"] not in ("factor", "fixed"):
-            raise ValueError("mode must be 'factor' or 'fixed'")
+            raise ArgumentError("mode must be 'factor' or 'fixed'")
         if not float(new["factor"]) >= 0.0 or not float(new["q"]) >= 0.0:
-            raise ValueError("factor and q must be >= 0")
+            raise ArgumentError("factor and q must be >= 0")
     if lt in RECIRC:
         if new["mode"] not in ("factor", "fixed"):
-            raise ValueError("mode must be 'factor' or 'fixed'")
+            raise ArgumentError("mode must be 'factor' or 'fixed'")
         if "source" in kw:
             new["source"] = plan.unit(kw["source"])
         if plan.letters[new["source"]] != "O":
-            raise ValueError(f"source {plan.name(new['source'])} of unit {plan.name(u)} "
+            raise ArgumentError(f"source {plan.name(new['source'])} of unit {plan.name(u)} "
                              "is not an O unit")
     if lt == "Rc":
         own = set(plan.sides[u])
         src = set(plan.sides[new["source"]])
         if len(own) != 1 or src != {OPPOSITE[next(iter(own))]}:
-            raise ValueError(f"unit {plan.name(u)} (Rc): its faces must lie on one edge and "
+            raise ArgumentError(f"unit {plan.name(u)} (Rc): its faces must lie on one edge and "
                              "its source on the opposite edge")
         if not float(new["sigma"]) >= 0.0 or not float(new["relax"]) >= 0.0:
-            raise ValueError("sigma and relax must be >= 0")
+            raise ArgumentError("sigma and relax must be >= 0")
     if lt in INFLOW:
         if int(new["slope_cells"]) < 1:
-            raise ValueError("slope_cells must be >= 1")
+            raise ArgumentError("slope_cells must be >= 1")
         if not float(new["slope_min"]) > 0.0:
-            raise ValueError("slope_min must be > 0")
+            raise ArgumentError("slope_min must be > 0")
     opts[u] = new
     return fields
 
@@ -430,7 +431,7 @@ def boundary_tables(plan, opts, codes, faces):
         cells = plan.cells[u]
         clash = (law[cells] >= 0) & (law[cells] != code)
         if np.any(clash):
-            raise ValueError(f"unit {plan.name(u)}: a corner cell would take two "
+            raise ArgumentError(f"unit {plan.name(u)}: a corner cell would take two "
                              "different boundary codes")
         law[cells] = code
         touched[cells] = True
@@ -467,7 +468,7 @@ def _flux_names(config):
     return ("fx1m", "fy1m") if mean else ("fx1", "fy1")
 
 
-def edge_sums_kernel(bundles, config, real):
+def edge_sums_kernel(view, config, real):
     nx, ny = int(config["nx"]), int(config["ny"])
     ne = 2 * (nx + ny)
     fx, fy = _flux_names(config)
@@ -513,7 +514,7 @@ extern "C" __global__ void fusw_edge_sums(
     }}
 }}
 '''
-    return Kernel(text, domain=ne, grid=bundles["grid"])
+    return Kernel(text, domain=ne, grid=view["grid"])
 
 
 def edge_commit_kernel(config):
@@ -596,6 +597,6 @@ __device__ __forceinline__ void fusw_rp_at(int side, int p, int* f, bool* xf, do
 '''
 
 
-def edge_prime_factory(be, bundles, config):
+def edge_prime_factory(be, view, config):
     """``edge_sums`` alone (the first slopes, at ``initialize``)."""
-    return Sequence().add("edge_sums", edge_sums_kernel(bundles, config, real_type(config)))
+    return Sequence().add("edge_sums", edge_sums_kernel(view, config, real_type(config)))

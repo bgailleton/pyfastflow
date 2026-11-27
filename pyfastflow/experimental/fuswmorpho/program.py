@@ -139,13 +139,14 @@ solid discharge of the last step and cumulative volumes) and
 Author: B.G (11/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 import numpy as np
 
-from pyfastflow.core.context.program import Dim
+from pyfastflow.core.model import Dim, Model
 from pyfastflow.flood.fusw import _edges as fe
 from pyfastflow.flood.fusw._common import FACE_BEDS
 from pyfastflow.flood.fusw._kernels import PARAM_ALIAS
-from pyfastflow.flood.fusw.program import FuswHost, fusw_builder
+from pyfastflow.flood.fusw.program import FuswHost, declare_fusw
 
 from . import _kernels as fk
 from ._laws import DEPOSITION_LAWS, ENTRAINMENT_LAWS
@@ -165,60 +166,59 @@ def _real(config):
     return config["precision"]
 
 
-def build_fusw_morpho_program() -> type:
-    """Build the FuswMorphoProgram class (see the module docstring)."""
-    b = fusw_builder("FuswMorphoProgram")
-    b.config("face_bed", choices=FACE_BEDS, default="central")
-    b.config("bedrock", choices=(False, True), default=False)
-    b.config("outlet_bed", choices=("fixed", "slope"), default="fixed")
-    b.config("inlet_bed", choices=("fixed", "free"), default="fixed")
-    b.config("entrainment_law", choices=tuple(ENTRAINMENT_LAWS), default="excess")
-    b.config("deposition_law", choices=tuple(DEPOSITION_LAWS), default="settling")
-    b.config("stress_adaptation", choices=(False, True), default=False)
-    b.config("slope_flux", choices=(False, True), default=False)
-    b.config("avalanche", choices=(False, True), default=True)
-    b.config("bank_failure", choices=(False, True), default=False)
-    for name, value in PARAMS.items():
-        if name in PER_CELL:
-            b.param(name, "auto", "f32", value=value, shape=SHAPE)
-        else:
-            b.param(name, "auto", "f32", value=value)
-    b.data("hc", _real, SHAPE, role="state")
-    b.data("zb", _real, SHAPE, role="state", when=lambda c: bool(c["bedrock"]))
-    b.data("rb", _real, SHAPE, role="internal", when=lambda c: bool(c["bedrock"]))
-    b.data("tau_e", _real, SHAPE, role="state", when=fk.adapts)
-    b.data("tau_s", _real, SHAPE, role="internal", when=fk.adapts)
-    b.data("bfx", _real, (Dim("ny"), Dim("nx") + 1), role="state", when=fk.fails)
-    b.data("bfy", _real, (Dim("ny") + 1, Dim("nx")), role="state", when=fk.fails)
-    for name in fk.CELLS:
-        b.data(name, _real, SHAPE, role="internal")
-    for name in fk.X_FACES:
-        b.data(name, _real, (Dim("ny"), Dim("nx") + 1), role="internal")
-    for name in fk.Y_FACES:
-        b.data(name, _real, (Dim("ny") + 1, Dim("nx")), role="internal")
-    b.data("rc_cell", "u8", SHAPE, role="internal", when=fe.has_rc)
-    b.data("rc_zg", _real, SHAPE, role="internal", when=fe.has_rc)
-    b.data("rp_sed", _real, SHAPE, role="internal", when=fe.has_rp)
-    for name in ("sed_out_pos", "sed_pattern", "sed_conc_pos"):
-        b.data(name, "f64", lambda c: (2 * (int(c["nx"]) + int(c["ny"])),), role="internal",
-               when=fe.has_rc)
-    b.data("sed_param", "f64", lambda c: (fe.n_units(c) * fk.N_SED_PARAM,), role="internal")
-    b.data("sed_state", "f64", lambda c: (fe.n_units(c) * fk.N_SED_STATE,), role="internal")
-    b.add("_step", fk.step_factory, alias=PARAM_ALIAS)
-    b.add("_flow", fk.flow_factory, alias=PARAM_ALIAS)
-    program = b.freeze(bases=(FuswHost,))
+class FuswMorphoProgram(FuswHost, Model):
+    """Bed-stress morphodynamics on the FullSWOF solver (module docstring)."""
 
-    fusw_init = program.__init__
-    fusw_initialize = program.initialize
+    @classmethod
+    def declare(cls, d):
+        declare_fusw(d)
+        d.config("face_bed", choices=FACE_BEDS, default="central")
+        d.config("bedrock", choices=(False, True), default=False)
+        d.config("outlet_bed", choices=("fixed", "slope"), default="fixed")
+        d.config("inlet_bed", choices=("fixed", "free"), default="fixed")
+        d.config("entrainment_law", choices=tuple(ENTRAINMENT_LAWS), default="excess")
+        d.config("deposition_law", choices=tuple(DEPOSITION_LAWS), default="settling")
+        d.config("stress_adaptation", choices=(False, True), default=False)
+        d.config("slope_flux", choices=(False, True), default=False)
+        d.config("avalanche", choices=(False, True), default=True)
+        d.config("bank_failure", choices=(False, True), default=False)
+        for name, value in PARAMS.items():
+            if name in PER_CELL:
+                d.param(name, "auto", "f32", value=value, shape=SHAPE)
+            else:
+                d.param(name, "auto", "f32", value=value)
+        d.data("hc", _real, SHAPE, role="state")
+        d.data("zb", _real, SHAPE, role="state", when=lambda c: bool(c["bedrock"]))
+        d.data("rb", _real, SHAPE, role="internal", when=lambda c: bool(c["bedrock"]))
+        d.data("tau_e", _real, SHAPE, role="state", when=fk.adapts)
+        d.data("tau_s", _real, SHAPE, role="internal", when=fk.adapts)
+        d.data("bfx", _real, (Dim("ny"), Dim("nx") + 1), role="state", when=fk.fails)
+        d.data("bfy", _real, (Dim("ny") + 1, Dim("nx")), role="state", when=fk.fails)
+        for name in fk.CELLS:
+            d.data(name, _real, SHAPE, role="internal")
+        for name in fk.X_FACES:
+            d.data(name, _real, (Dim("ny"), Dim("nx") + 1), role="internal")
+        for name in fk.Y_FACES:
+            d.data(name, _real, (Dim("ny") + 1, Dim("nx")), role="internal")
+        d.data("rc_cell", "u8", SHAPE, role="internal", when=fe.has_rc)
+        d.data("rc_zg", _real, SHAPE, role="internal", when=fe.has_rc)
+        d.data("rp_sed", _real, SHAPE, role="internal", when=fe.has_rp)
+        for name in ("sed_out_pos", "sed_pattern", "sed_conc_pos"):
+            d.data(name, "f64", lambda c: (2 * (int(c["nx"]) + int(c["ny"])),), role="internal",
+                   when=fe.has_rc)
+        d.data("sed_param", "f64", lambda c: (fe.n_units(c) * fk.N_SED_PARAM,), role="internal")
+        d.data("sed_state", "f64", lambda c: (fe.n_units(c) * fk.N_SED_STATE,), role="internal")
+        d.sequence("_step", fk.step_factory, alias=PARAM_ALIAS)
+        d.sequence("_flow", fk.flow_factory, alias=PARAM_ALIAS)
 
     def __init__(self, be, pool=None, **options):
         if options.get("edges") is None:
-            raise ValueError("FuswMorphoProgram needs edges")
+            raise ArgumentError("FuswMorphoProgram needs edges")
         if options.get("tiles", False):
-            raise ValueError("FuswMorphoProgram: tiles not available (the sediment kernels run on every cell)")
+            raise ArgumentError("FuswMorphoProgram: tiles not available (the sediment kernels run on every cell)")
         if options.get("time_stepping", "global") != "global":
-            raise ValueError("FuswMorphoProgram: time_stepping must be global (the bed evolves in real time)")
-        fusw_init(self, be, pool, **options)
+            raise ArgumentError("FuswMorphoProgram: time_stepping must be global (the bed evolves in real time)")
+        super().__init__(be, pool, **options)
         opts = []
         for lt in self._edge_plan.letters:
             opts.append({"I": {"qs": 0.0}, "R": {"mode": "factor", "factor": 1.0, "qs": 0.0},
@@ -240,7 +240,7 @@ def build_fusw_morpho_program() -> type:
         """FuswProgram ``initialize``, then zero the load, its fluxes and
         the sediment sums (``tau_e`` unset: the local stress at the first
         step); the bed volume of the budget is taken now."""
-        fusw_initialize(self)
+        super().initialize()
         for name in ("hc", "sed_state") + fk.CELLS + fk.X_FACES + fk.Y_FACES:
             self._handle(name).array.fill(0)
         if fe.has_rc(self._config):
@@ -262,8 +262,8 @@ def build_fusw_morpho_program() -> type:
         if fk.fails(self._config):
             self._handle("bfx").array.fill(0)
             self._handle("bfy").array.fill(0)
-        _push_sediment(self)
-        object.__setattr__(self, "_bed0", _bed_volume(self))
+        self._push_sediment()
+        object.__setattr__(self, "_bed0", self._bed_volume())
 
     def set_sediment(self, unit, **options):
         """Sediment options of an ``I`` (``qs``) or ``R`` / ``Rc`` / ``Rp``
@@ -275,14 +275,14 @@ def build_fusw_morpho_program() -> type:
                    "Rc": ("mode", "factor", "qs"), "Rp": ("mode", "factor", "qs")}.get(lt, ())
         bad = set(options) - set(allowed)
         if bad:
-            raise ValueError(f"set_sediment: unit {plan.name(u)} ({lt}) takes {allowed}, "
+            raise ArgumentError(f"set_sediment: unit {plan.name(u)} ({lt}) takes {allowed}, "
                              f"got {sorted(bad)}")
         new = dict(self._sed_opts[u])
         new.update(options)
         if lt in ("R", "Rc", "Rp") and new["mode"] not in ("factor", "fixed"):
-            raise ValueError("set_sediment: mode must be 'factor' or 'fixed'")
+            raise ArgumentError("set_sediment: mode must be 'factor' or 'fixed'")
         self._sed_opts[u] = new
-        _push_sediment(self)
+        self._push_sediment()
 
     def sediment_flux(self):
         """Per unit: ``out`` / ``in`` solid discharge of the last step
@@ -305,7 +305,7 @@ def build_fusw_morpho_program() -> type:
         through the edges and ``error`` = bed + load - in + out (0 up to
         rounding with ``morpho_factor`` 1 and ``outlet_bed="fixed"``)."""
         flux = self.sediment_flux()
-        bed = _bed_volume(self) - self._bed0
+        bed = self._bed_volume() - self._bed0
         load = float(self._handle("hc").array.sum(dtype="float64")) * self.dx * self.dx
         vin = sum(f["volume_in"] for f in flux.values())
         vout = sum(f["volume_out"] for f in flux.values())
@@ -317,15 +317,10 @@ def build_fusw_morpho_program() -> type:
         self._prepare()
         self._flow(int(n))
 
-    program.__init__ = __init__
-    program.initialize = initialize
-    program.set_sediment = set_sediment
-    program.sediment_flux = sediment_flux
-    program.sediment_budget = sediment_budget
-    program.run_flow = run_flow
-    return program
 
+def build_fusw_morpho_program() -> type:
+    """The FuswMorphoProgram class."""
+    return FuswMorphoProgram
 
-FuswMorphoProgram = build_fusw_morpho_program()
 
 __all__ = ["FuswMorphoProgram", "build_fusw_morpho_program"]

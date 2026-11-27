@@ -8,24 +8,23 @@ then relaxation towards that candidate.
 Author: B.G (10/2026)
 """
 
-from pyfastflow.core import KernelBuilder, RoutineBuilder
+from pyfastflow.core.model import Kernel, Sequence
 from pyfastflow.flow import direction_mask
 from pyfastflow.flow._cupy_mfd_accum import persistent_grid_block
-from pyfastflow.flow._program_cupy import _cupy_only, _grid_leaf_plan
+from pyfastflow.flow._program_cupy import _cupy_only
 
 from ._friction import build_friction_velocity
 from ._routing import n_slots
 
 
-def _local_analytical_update_factory(be, bundles, config):
+def _local_analytical_update_factory(be, view, config):
     """Original pointwise inverse of the frozen-slope discharge closure."""
     _cupy_only(be)
     n = config["nx"] * config["ny"]
     friction = build_friction_velocity(config["friction_law"])
     index = (f"int i = blockIdx.x * blockDim.x + threadIdx.x;\n"
              f"            if (i >= {n}) return;")
-    return KernelBuilder(
-        f'''extern "C" __global__ void graphflood_local_analytical(
+    return Kernel(f'''extern "C" __global__ void graphflood_local_analytical(
                 float* h, const float* Qi, float* Qo,
                 const float* steepest_slope, const float* flow_width) {{
             {index}
@@ -54,17 +53,15 @@ def _local_analytical_update_factory(be, bundles, config):
                 h[i] + relaxation * (target - fmaxf(h[i], 0.0f)), 0.0f);
             h[i] = next_h;
             Qo[i] = $ctx.friction(next_h, slope, i)$ * next_h * width;
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).compose("friction", friction).freeze()
+        }}''', domain=n, grid=view["grid"], friction=friction)
 
 
-def _capped_local_analytical_update_factory(be, bundles, config):
+def _capped_local_analytical_update_factory(be, view, config):
     """Local analytical update with target and depth capped at DEPTH_CAP."""
     _cupy_only(be)
     n = config["nx"] * config["ny"]
     friction = build_friction_velocity(config["friction_law"])
-    return KernelBuilder(
-        f'''extern "C" __global__ void graphflood_capped_analytical(
+    return Kernel(f'''extern "C" __global__ void graphflood_capped_analytical(
                 float* h, const float* Qi, float* Qo,
                 const float* steepest_slope, const float* flow_width) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -89,30 +86,16 @@ def _capped_local_analytical_update_factory(be, bundles, config):
                 depth_cap);
             h[i] = next_h;
             Qo[i] = $ctx.friction(next_h, slope, i)$ * next_h * width;
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).compose("friction", friction).freeze()
+        }}''', domain=n, grid=view["grid"], friction=friction)
 
 
-def _local_analytical_update_plan(frozen, _be):
-    return _grid_leaf_plan(frozen, {
-        "h": "h", "Qi": "Qi", "Qo": "Qo",
-        "steepest_slope": "steepest_slope", "flow_width": "flow_width",
-        "MANNING": "friction_coefficient", "EXPO": "friction_exponent",
-        "ANALYTICAL_RELAXATION": "relaxation",
-    })
+_FRICTION = {"MANNING": "friction_coefficient", "EXPO": "friction_exponent"}
+#: Model names the local and the capped (warm-up) updates read.
+LOCAL_NAMES = {**_FRICTION, "ANALYTICAL_RELAXATION": "relaxation"}
+WARMUP_NAMES = {**_FRICTION, "ANALYTICAL_RELAXATION": "warmup_relaxation"}
 
 
-def _warmup_update_plan(frozen, _be):
-    return _grid_leaf_plan(frozen, {
-        "h": "h", "Qi": "Qi", "Qo": "Qo",
-        "steepest_slope": "steepest_slope", "flow_width": "flow_width",
-        "MANNING": "friction_coefficient", "EXPO": "friction_exponent",
-        "ANALYTICAL_RELAXATION": "warmup_relaxation",
-        "DEPTH_CAP": "depth_cap",
-    })
-
-
-def _bottom_up_analytical_update_factory(be, bundles, config):
+def _bottom_up_analytical_update_factory(be, view, config):
     """Receiver-first persistent Kahn solve of the frozen hydraulic DAG."""
     _cupy_only(be)
     n = config["nx"] * config["ny"]
@@ -127,21 +110,18 @@ def _bottom_up_analytical_update_factory(be, bundles, config):
         if carve else "hydraulic_cut[i] = 0u;"
     )
 
-    clear = KernelBuilder(
-        '''extern "C" __global__ void graphflood_reverse_clear(
+    clear = Kernel('''extern "C" __global__ void graphflood_reverse_clear(
                 int* count, unsigned int* barrier) {
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < 2) count[i] = 0;
             if (i == 0) barrier[0] = 0u;
-        }''', domain=2,
-    ).freeze()
+        }''', domain=2)
 
     # Freeze one controlling receiver for the nonlinear sweep. Its SFD subset
     # supplies the only dependencies needed by the scalar Manning closure;
     # the full MFD graph is rebuilt by the outer pipeline before the next
     # sweep.
-    prepare = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_reverse_prepare(
+    prepare = Kernel(f'''extern "C" __global__ void graphflood_reverse_prepare(
                 const float* z, const float* h,
                 const {direction_mask(nk)[1]}* directions, int* remaining,
                 unsigned char* control, unsigned char* hydraulic_cut,
@@ -173,11 +153,9 @@ def _bottom_up_analytical_update_factory(be, bundles, config):
                 int p = atomicAdd(&count[0], 1);
                 frontier[p] = i;
             }}
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
+        }}''', domain=n, grid=view["grid"])
 
-    solve = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_reverse_hydraulics(
+    solve = Kernel(f'''extern "C" __global__ void graphflood_reverse_hydraulics(
                 int* __restrict__ frontier0, int* __restrict__ frontier1,
                 int* __restrict__ count, unsigned int* __restrict__ barrier,
                 const unsigned char* __restrict__ control,
@@ -347,11 +325,9 @@ def _bottom_up_analytical_update_factory(be, bundles, config):
                 level++;
                 parity = 1 - parity;
             }}
-        }}''', domain=resident_threads, block=256,
-    ).compose("grid", bundles["grid"]).freeze()
+        }}''', domain=resident_threads, block=256, grid=view["grid"])
 
-    apply = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_apply_bottom_up_candidate(
+    apply = Kernel(f'''extern "C" __global__ void graphflood_apply_bottom_up_candidate(
                 const float* candidate, float* h) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= {n}) return;
@@ -364,11 +340,9 @@ def _bottom_up_analytical_update_factory(be, bundles, config):
             float old_h = fmaxf(h[i], 0.0f);
             h[i] = fmaxf(
                 old_h + relaxation * (candidate[i] - old_h), 0.0f);
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
+        }}''', domain=n, grid=view["grid"])
 
-    diagnostics = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_bottom_up_diagnostics(
+    diagnostics = Kernel(f'''extern "C" __global__ void graphflood_bottom_up_diagnostics(
                 const float* z, const float* h, const float* Qi,
                 const unsigned char* control,
                 const unsigned char* hydraulic_cut,
@@ -387,24 +361,17 @@ def _bottom_up_analytical_update_factory(be, bundles, config):
             float manning = fmaxf($ctx.MANNING.get(i)$, 1.0e-9f);
             float alpha = fmaxf(1.0f + $ctx.EXPO.get(i)$, 1.0e-3f);
             Qo[i] = width / manning * powf(depth, alpha) * sqrtf(slope);
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
+        }}''', domain=n, grid=view["grid"])
 
-    return (RoutineBuilder().step("clear", clear).step("prepare", prepare)
-            .step("solve", solve).step("apply", apply)
-            .step("diagnostics", diagnostics).freeze())
+    return (Sequence().add("clear", clear).add("prepare", prepare)
+            .add("solve", solve).add("apply", apply)
+            .add("diagnostics", diagnostics))
 
 
-def _bottom_up_analytical_update_plan(frozen, _be):
-    return _grid_leaf_plan(frozen, {
-        "z": "z", "h": "h", "Qi": "Qi", "Qo": "Qo",
-        "candidate": "z_prime",
-        "directions": "directions", "remaining": "indegree",
-        "control": "is_border", "hydraulic_cut": "hydraulic_cut",
-        "solved_slope": "steepest_slope", "frontier": "mfd_frontier0",
-        "frontier0": "mfd_frontier0", "frontier1": "mfd_frontier1",
-        "count": "mfd_count", "barrier": "mfd_barrier",
-        "MANNING": "friction_coefficient", "EXPO": "friction_exponent",
-        "CARVE_SLOPE": "carve_slope_min",
-        "ANALYTICAL_RELAXATION": "relaxation",
-    })
+#: Model names the bottom-up update reads.
+BOTTOM_UP_NAMES = {
+    **LOCAL_NAMES, "candidate": "z_prime", "remaining": "indegree",
+    "control": "is_border", "solved_slope": "steepest_slope", "frontier": "mfd_frontier0",
+    "frontier0": "mfd_frontier0", "frontier1": "mfd_frontier1",
+    "count": "mfd_count", "barrier": "mfd_barrier", "CARVE_SLOPE": "carve_slope_min",
+}

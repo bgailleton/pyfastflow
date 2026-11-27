@@ -7,8 +7,16 @@ a Hack-law hillslope length ``C * A**h`` (the steady state of linear
 hillslope diffusion near the ridge, Section 6.1). ``D = 0`` leaves the plain
 stream power law.
 
-Author: B.G (09/2026)
+``declare_step`` declares one kernel of a Salève sub-model as a sequence.
+
+Author: B.G (11/2026)
 """
+
+
+def declare_step(d, name, make, alias=None):
+    """Declare sequence ``name``: the kernel ``make(config)``, its names
+    resolved through ``alias`` (kernel name -> model name)."""
+    d.sequence(name, lambda be, view, config: make(config), alias=alias)
 
 
 def speed_source(config) -> str:

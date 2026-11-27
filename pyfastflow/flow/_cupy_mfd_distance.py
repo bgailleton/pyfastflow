@@ -1,13 +1,14 @@
 """Grid-aware drainage coordinates on a fixed MFD DAG."""
 
 from ._cupy_mfd_topology import direction_mask
-from ..core import KernelBuilder, RoutineBuilder, new_uid
+from ..core import new_uid
 from ._cupy_mfd_accum import persistent_grid_block
+from ..core.model import Kernel, Sequence
 
 
 def build_mfd_distance(*, grid, n_flat: int, n_neighbours: int,
                        blocks_per_sm: int = 1, threads: int = 256):
-    """Return a persistent source/outlet distance routine for an MFD DAG."""
+    """Return a persistent source/outlet distance sequence for an MFD DAG."""
     n = int(n_flat)
     nn = int(n_neighbours)
     mask_type = direction_mask(nn)[1]
@@ -17,17 +18,14 @@ def build_mfd_distance(*, grid, n_flat: int, n_neighbours: int,
     )
     resident = launch[0] * block[0]
 
-    clear = KernelBuilder(
-        f'''extern "C" __global__ void {tag}_clear(
+    clear = Kernel(f'''extern "C" __global__ void {tag}_clear(
                 int* count, unsigned int* barrier) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < 2) count[i] = 0;
             if (i == 0) barrier[0] = 0u;
-        }}''', domain=2,
-    ).freeze()
+        }}''', domain=2)
 
-    prepare_forward = KernelBuilder(
-        f'''extern "C" __global__ void {tag}_prepare_forward(
+    prepare_forward = Kernel(f'''extern "C" __global__ void {tag}_prepare_forward(
                 const {mask_type}* dirs, float* upstream,
                 int* remaining, int* frontier, int* count) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -48,11 +46,9 @@ def build_mfd_distance(*, grid, n_flat: int, n_neighbours: int,
                 int p = atomicAdd(&count[0], 1);
                 frontier[p] = i;
             }}
-        }}''', domain=n,
-    ).compose("grid", grid).freeze()
+        }}''', domain=n, grid=grid)
 
-    prepare_reverse = KernelBuilder(
-        f'''extern "C" __global__ void {tag}_prepare_reverse(
+    prepare_reverse = Kernel(f'''extern "C" __global__ void {tag}_prepare_reverse(
                 const {mask_type}* dirs, float* downstream,
                 int* remaining, int* frontier, int* count) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -64,8 +60,7 @@ def build_mfd_distance(*, grid, n_flat: int, n_neighbours: int,
                 int p = atomicAdd(&count[0], 1);
                 frontier[p] = i;
             }}
-        }}''', domain=n,
-    ).compose("grid", grid).freeze()
+        }}''', domain=n, grid=grid)
 
     def walk(reverse):
         if reverse:
@@ -100,8 +95,7 @@ def build_mfd_distance(*, grid, n_flat: int, n_neighbours: int,
                         frontiers[1 - phase][q] = v;
                     }}
                 }}'''
-        return KernelBuilder(
-            f'''extern "C" __global__ void {tag}_walk_{int(reverse)}(
+        return Kernel(f'''extern "C" __global__ void {tag}_walk_{int(reverse)}(
                     const {mask_type}* dirs, float* distance,
                     int* remaining, int* frontier0, int* frontier1,
                     int* count, unsigned int* barrier) {{
@@ -142,27 +136,21 @@ def build_mfd_distance(*, grid, n_flat: int, n_neighbours: int,
                     ++level;
                     phase = 1 - phase;
                 }}
-            }}''', domain=resident, block=threads,
-        ).compose("grid", grid).freeze()
+            }}''', domain=resident, block=threads, grid=grid)
 
-    clear_max = KernelBuilder(
-        f'''extern "C" __global__ void {tag}_clear_max(float* maximum) {{
+    clear_max = Kernel(f'''extern "C" __global__ void {tag}_clear_max(float* maximum) {{
             if (blockIdx.x == 0 && threadIdx.x == 0) maximum[0] = 0.0f;
-        }}''', domain=1,
-    ).freeze()
+        }}''', domain=1)
 
-    find_max = KernelBuilder(
-        f'''extern "C" __global__ void {tag}_find_max(
+    find_max = Kernel(f'''extern "C" __global__ void {tag}_find_max(
                 const float* downstream, float* maximum) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < {n})
                 atomicMax((unsigned int*)maximum,
                           __float_as_uint(downstream[i]));
-        }}''', domain=n,
-    ).freeze()
+        }}''', domain=n)
 
-    normalize = KernelBuilder(
-        f'''extern "C" __global__ void {tag}_normalize(
+    normalize = Kernel(f'''extern "C" __global__ void {tag}_normalize(
                 const float* downstream, const float* maximum,
                 float* position) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -170,16 +158,15 @@ def build_mfd_distance(*, grid, n_flat: int, n_neighbours: int,
             if ($ctx.grid.nodata(i)$) {{ position[i] = -1.0f; return; }}
             float scale = maximum[0];
             position[i] = scale > 0.0f ? downstream[i] / scale : 0.0f;
-        }}''', domain=n,
-    ).compose("grid", grid).freeze()
+        }}''', domain=n, grid=grid)
 
-    return (RoutineBuilder()
-            .step("clear_forward", clear)
-            .step("prepare_forward", prepare_forward)
-            .step("walk_forward", walk(False))
-            .step("clear_reverse", clear)
-            .step("prepare_reverse", prepare_reverse)
-            .step("walk_reverse", walk(True))
-            .step("clear_max", clear_max)
-            .step("find_max", find_max)
-            .step("normalize", normalize).freeze())
+    return (Sequence()
+            .add("clear_forward", clear)
+            .add("prepare_forward", prepare_forward)
+            .add("walk_forward", walk(False))
+            .add("clear_reverse", clear)
+            .add("prepare_reverse", prepare_reverse)
+            .add("walk_reverse", walk(True))
+            .add("clear_max", clear_max)
+            .add("find_max", find_max)
+            .add("normalize", normalize))

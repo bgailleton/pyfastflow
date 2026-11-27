@@ -1,6 +1,6 @@
 """Python operation templates for Taichi and Quadrants."""
 
-from ..core import GroupBuilder, RoutineBuilder, freeze_helper as _helper, freeze_kernel as _kernel
+from ..core.model import Group, Helper, Kernel, Sequence
 
 # ---------------------------------------------------------------------------
 # bitpack: pack(f, i) -> i64, unpack_value(p) -> f32, unpack_index(p) -> i32
@@ -44,27 +44,26 @@ def _unpack_index_tmpl(ctx, packed):
     return ctx.bk.bit_cast(i_enc, ctx.bk.i32)
 
 
-def build_bitpack_group() -> "FrozenGroup":
+def build_bitpack_group() -> Group:
     """
     pack(f, i) -> i64, unpack_value(p) -> f32, unpack_index(p) -> i32: the
     IEEE-754 bit-flip trick that makes an i64 atomic_min double as a
-    lexicographic argmin over (float, int), composed onto a fresh
-    GroupBuilder under those three public names. No PARAM slots occur in
-    this tree.
+    lexicographic argmin over (float, int), as the parts of a ``Group``
+    under those three names. No parameters.
 
     """
-    flip = _helper(_flip_float_bits_tmpl)
-    unflip = _helper(_unflip_float_bits_tmpl)
-    pack = _helper(_pack_tmpl, helpers={"_FLIP": flip})
-    unpack_raw = _helper(_unpack_raw_tmpl)
-    unpack_value = _helper(_unpack_value_tmpl, helpers={"_UNPACKRAW": unpack_raw, "_UNFLIP": unflip})
-    unpack_index = _helper(_unpack_index_tmpl, helpers={"_UNPACKRAW": unpack_raw})
+    flip = Helper(_flip_float_bits_tmpl)
+    unflip = Helper(_unflip_float_bits_tmpl)
+    pack = Helper(_pack_tmpl, _FLIP=flip)
+    unpack_raw = Helper(_unpack_raw_tmpl)
+    unpack_value = Helper(_unpack_value_tmpl, _UNPACKRAW=unpack_raw, _UNFLIP=unflip)
+    unpack_index = Helper(_unpack_index_tmpl, _UNPACKRAW=unpack_raw)
 
-    group = GroupBuilder()
-    group.compose("pack", pack)
-    group.compose("unpack_value", unpack_value)
-    group.compose("unpack_index", unpack_index)
-    return group.freeze()
+    group = {}
+    group["pack"] = pack
+    group["unpack_value"] = unpack_value
+    group["unpack_index"] = unpack_index
+    return Group(**group)
 
 
 # ---------------------------------------------------------------------------
@@ -91,34 +90,33 @@ def _nextafter_tmpl(ctx, x, y):
     return result
 
 
-def build_math_group() -> "FrozenGroup":
+def build_math_group() -> Group:
     """
     atan(x) via atan2(x, 1); nextafter(x, y), one ULP of f32 towards y via
-    IEEE-754 bit-twiddling (no libm nextafter on GPU) - composed onto a fresh
-    GroupBuilder under those two public names. No PARAM slots.
+    IEEE-754 bit-twiddling (no libm nextafter on GPU), as the parts of a
+    ``Group`` under those two names. No parameters.
 
     """
-    atan = _helper(_atan_tmpl)
-    nextafter = _helper(_nextafter_tmpl)
+    atan = Helper(_atan_tmpl)
+    nextafter = Helper(_nextafter_tmpl)
 
-    group = GroupBuilder()
-    group.compose("atan", atan)
-    group.compose("nextafter", nextafter)
-    return group.freeze()
+    group = {}
+    group["atan"] = atan
+    group["nextafter"] = nextafter
+    return Group(**group)
 
 
 # ---------------------------------------------------------------------------
-# elementwise (kernels, returned unbuilt)
+# elementwise (kernels)
 # ---------------------------------------------------------------------------
 
 
 def build_elementwise(backend: str, backend_mod) -> dict:
     """
     swap/add_B_to_A/add_B_to_weighted_A/weighted_mean_B_in_A/arange/
-    multiply_by_scalar over a flat buffer, as unbuilt FrozenKernels - a
-    caller `.build()`s the one it wants, binds data addresses, `.compile()`s.
-    Buffers (array1/array2/A/scalar/weight/array) are DATA slots, not bound
-    Parameters. ``multiply_by_scalar`` uses a typed scalar template argument;
+    multiply_by_scalar over a flat buffer, as ``Kernel`` recipes compiled
+    against the caller's namespace. Buffers (array1/array2/A/scalar/weight/
+    array) are data arguments, not Parameters. ``multiply_by_scalar`` uses a typed scalar template argument;
     ``add_B_to_weighted_A`` receives its weight as a runtime float.
 
     """
@@ -152,7 +150,7 @@ def build_elementwise(backend: str, backend_mod) -> dict:
             A[i] *= scalar
 
     def _mk(template, names):
-        return KernelBuilder(template).freeze()
+        return Kernel(template)
 
     return {
         "swap": _mk(swap_tmpl, ["array1", "array2"]),
@@ -165,8 +163,7 @@ def build_elementwise(backend: str, backend_mod) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# slope (grid-aware) - the first ops/ case of a nested FrozenGroup-in-Frozen
-# Group child, mirroring visu/__init__.py's hillshade gradient blocks
+# slope (grid-aware): helpers with a grid part, as visu's hillshade gradients
 # ---------------------------------------------------------------------------
 
 
@@ -188,29 +185,25 @@ def _slope_dir_tmpl(ctx, z, i, k):
     return slope
 
 
-def build_slope_group(grid) -> "FrozenGroup":
+def build_slope_group(grid) -> Group:
     """
     sumslope_downstream(z, i): sum of (z[i]-z[j])/dx over every downstream
     neighbour of i. slope_dir(z, i, k): the signed slope towards neighbour k,
     0 where there is none. Both walk `grid`'s own neighbour/dx/n_neighbours
     surface, so they follow whatever topology/boundary/nodata `grid` was
-    built with - `grid` (a FrozenGroup, ../grid's own make_grid_group result)
-    is composed independently as each helper's own child. A device template
-    reaches only children composed directly into its scope. Every name in
-    `grid`'s own top-level PARAM slots is wired again at this group's own top
-    level and declared build-phase-shared with both nested occurrences, so a
-    caller binds e.g. ``slope.DX`` once rather than once per helper.
+    built with - `grid` (a ``Group``, ../grid's make_grid_group result) is
+    the part ``grid`` of each helper. Its parameters resolve in the namespace
+    group ``grid``, once for both helpers.
 
     """
-    sumslope_downstream = HelperBuilder(_sumslope_downstream_tmpl).compose("grid", grid).freeze()
-    slope_dir = HelperBuilder(_slope_dir_tmpl).compose("grid", grid).freeze()
+    sumslope_downstream = Helper(_sumslope_downstream_tmpl, grid=grid)
+    slope_dir = Helper(_slope_dir_tmpl, grid=grid)
 
-    group = GroupBuilder()
-    group.compose("sumslope_downstream", sumslope_downstream)
-    group.compose("slope_dir", slope_dir)
-    group.share_identical("sumslope_downstream.grid", as_="grid")
+    group = {}
+    group["sumslope_downstream"] = sumslope_downstream
+    group["slope_dir"] = slope_dir
 
-    return group.freeze()
+    return Group(**group)
 
 
 # ---------------------------------------------------------------------------
@@ -303,61 +296,60 @@ def _make_read_count_tmpl(T, n):
 
 def build_scan_routine(backend: str, backend_mod, n: int, work_size: int):
     """
-    The Blelloch up-sweep/down-sweep FrozenRoutine (routine.py) over a
-    size-`work_size` work buffer: copy-in, log2(work_size) up-sweep steps,
+    The Blelloch up-sweep/down-sweep ``Sequence`` over a size-`work_size`
+    work buffer: copy-in, log2(work_size) up-sweep steps,
     zero the root, log2(work_size) down-sweep steps, convert to inclusive and
-    copy out. Every step is a separate composed FrozenKernel under its own
+    copy out. Every step is a separate ``Kernel`` under its own
     name (a genuinely different template per step - each up/down-sweep
     closes over its own `stride` - so there is no same-kernel-twice
     instancing to exploit here), and every step is therefore its own kernel
     launch: each step's reads depend on every write the previous one made
     across the whole buffer, so the steps need a real global barrier between
-    them, which CompiledRoutine.__call__'s plain launch-in-order already is.
+    them, which the launch-in-order of a compiled sequence already is.
 
-    Returns the FrozenRoutine, unbuilt - the caller (make_scan) builds it
-    once, binds "copy_in.src"/"inclusive_copy.inp"/"inclusive_copy.out" per
-    call via swap() (the buffers that vary), and binds every "work" address
-    once (the internal scratch, fixed for the life of this Scan).
+    The caller (make_scan) compiles it once with "work" (the internal
+    scratch, fixed for the life of the Scan) and swaps "src" / "inp" / "out"
+    (the buffers that vary) per call.
 
     """
     T = _tensor_annotation(backend_mod, backend)
 
-    rb = RoutineBuilder()
-    rb.step("copy_in", _kernel(_make_copy_input_to_work_tmpl(T, n, work_size), data=["src", "work"]))
+    seq = Sequence()
+    seq.add("copy_in", Kernel(_make_copy_input_to_work_tmpl(T, n, work_size)))
 
     stride = 1
     i = 0
     while stride < work_size:
-        rb.step(f"upsweep{i}", _kernel(_make_upsweep_tmpl(T, work_size, stride), data=["work"]))
+        seq.add(f"upsweep{i}", Kernel(_make_upsweep_tmpl(T, work_size, stride)))
         stride *= 2
         i += 1
 
-    rb.step("zero_root", _kernel(_make_set_root_zero_tmpl(T, work_size - 1), data=["work"]))
+    seq.add("zero_root", Kernel(_make_set_root_zero_tmpl(T, work_size - 1)))
 
     stride = work_size // 2
     j = 0
     while stride > 0:
-        rb.step(f"downsweep{j}", _kernel(_make_downsweep_tmpl(T, work_size, stride), data=["work"]))
+        seq.add(f"downsweep{j}", Kernel(_make_downsweep_tmpl(T, work_size, stride)))
         stride //= 2
         j += 1
 
-    rb.step("inclusive_copy", _kernel(_make_inclusive_and_copy_tmpl(T, n), data=["inp", "work", "out"]))
+    seq.add("inclusive_copy", Kernel(_make_inclusive_and_copy_tmpl(T, n)))
 
-    return rb.freeze()
+    return seq
 
 
 def build_count_and_scatter_kernels(backend: str, backend_mod, n: int):
     """
-    read_count(scan_out): writes scan_out[n-1] into a wired PARAM slot
-    "COUNT" (a real Parameter - set_node is a plain, non-atomic single write
-    from one thread, legal PARAM access). scatter(flags, scan_out, ids): for
+    read_count(scan_out): writes scan_out[n-1] into a parameter
+    parameter "COUNT" (a real Parameter - set_node is a plain, non-atomic
+    single write from one thread). scatter(flags, scan_out, ids): for
     flags[i]==1, ids[scan_out[i]-1] = i - the scatter half of scan-based
-    compaction. Returns the two FrozenKernels, unbuilt.
+    compaction. Returns the two ``Kernel`` recipes.
 
     """
     T = _tensor_annotation(backend_mod, backend)
-    read_count = _kernel(_make_read_count_tmpl(T, n), data=["scan_out"], params=["COUNT"])
-    scatter = _kernel(_make_scatter_tmpl(T, n), data=["flags", "scan_out", "ids"])
+    read_count = Kernel(_make_read_count_tmpl(T, n))
+    scatter = Kernel(_make_scatter_tmpl(T, n))
     return read_count, scatter
 
 
@@ -409,23 +401,23 @@ def _make_argmin_unpack_tmpl(T):
 
 def build_reduce_kernels(backend: str, backend_mod, bitpack_group, n: int):
     """
-    One FrozenKernel per op (sum/min/max), each accumulating atomically into
-    its own ``acc`` DATA argument. It is a DATA slot because reduction needs
+    One ``Kernel`` per op (sum/min/max), each accumulating atomically into
+    its own ``acc`` data argument. It is data because reduction needs
     atomic writes: Taichi/Quadrants use automatic atomic ``+=``
     reduction (sum) or `ctx.bk.atomic_min`/`atomic_max` (min/max). argmin
-    composes the whole `bitpack_group` (a FrozenGroup - see build_bitpack_
-    group) under the name "bitpack" and accumulates the packed (value,
-    index) pair; a second, single-thread FrozenKernel unpacks that pair's
-    index into a plain "out" DATA argument, so what make_reduce hands back
+    takes the whole `bitpack_group` (a ``Group`` - see build_bitpack_group)
+    as its part "bitpack" and accumulates the packed (value, index) pair; a
+    second, single-thread ``Kernel`` unpacks that pair's index into a plain
+    "out" data argument, so what make_reduce hands back
     as `argmin_param` holds a plain index on every backend.
 
-    Returns the five FrozenKernels, unbuilt.
+    Returns the five ``Kernel`` recipes.
 
     """
     T = _tensor_annotation(backend_mod, backend)
-    sum_frozen = _kernel(_make_sum_tmpl(T, n), data=["x", "acc"])
-    min_frozen = _kernel(_make_min_tmpl(T, n), data=["x", "acc"])
-    max_frozen = _kernel(_make_max_tmpl(T, n), data=["x", "acc"])
-    argmin_frozen = _kernel(_make_argmin_tmpl(T, n), data=["x", "acc"], helpers={"bitpack": bitpack_group})
-    argmin_unpack_frozen = _kernel(_make_argmin_unpack_tmpl(T), data=["packed_acc", "out"], helpers={"bitpack": bitpack_group})
+    sum_frozen = Kernel(_make_sum_tmpl(T, n))
+    min_frozen = Kernel(_make_min_tmpl(T, n))
+    max_frozen = Kernel(_make_max_tmpl(T, n))
+    argmin_frozen = Kernel(_make_argmin_tmpl(T, n), bitpack=bitpack_group)
+    argmin_unpack_frozen = Kernel(_make_argmin_unpack_tmpl(T), bitpack=bitpack_group)
     return sum_frozen, min_frozen, max_frozen, argmin_frozen, argmin_unpack_frozen

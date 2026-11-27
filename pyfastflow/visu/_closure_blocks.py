@@ -3,7 +3,7 @@
 import importlib
 import math
 
-from ..core import KernelBuilder, freeze_helper as _helper
+from ..core.model import Helper, Kernel
 
 _DEG2RAD = math.pi / 180.0
 _HALF_PI = math.pi / 2.0
@@ -60,22 +60,15 @@ def _at_tmpl(ctx, z, i):
 
 def build_group(group, *, grid, k_top, k_left, k_right, k_bottom):
     """
-    Compose `at(z, i)` (and its private `grad_x`/`grad_y`) onto `group` (a
-    GroupBuilder) for a closure backend (Taichi or Quadrants). `grid`
-    (a FrozenGroup) is composed independently under ``grad_x`` and ``grad_y``.
-
-    Returns nothing - `at` is compose()d onto `group` itself, under its own
-    public name, by this call.
+    Add `at(z, i)` (with its private `grad_x`/`grad_y`) to the parts mapping
+    `group` for a closure backend (Taichi or Quadrants). `grid` (a ``Group``)
+    is the part ``GRID`` of ``grad_x`` and ``grad_y``.
 
     """
-    grad_x = _helper(_make_gradient_x_tmpl(k_left, k_right), helpers={"GRID": grid})
-    grad_y = _helper(_make_gradient_y_tmpl(k_top, k_bottom), helpers={"GRID": grid})
-    at = _helper(
-        _at_tmpl,
-        params=["AZIMUTH", "ALTITUDE", "ZFACTOR"],
-        helpers={"grad_x": grad_x, "grad_y": grad_y},
-    )
-    group.compose("at", at)
+    grad_x = Helper(_make_gradient_x_tmpl(k_left, k_right), GRID=grid)
+    grad_y = Helper(_make_gradient_y_tmpl(k_top, k_bottom), GRID=grid)
+    at = Helper(_at_tmpl, grad_x=grad_x, grad_y=grad_y)
+    group["at"] = at
 
 
 def _make_hillshade_kernel_tmpl(backend: str):
@@ -91,7 +84,7 @@ def _make_hillshade_kernel_tmpl(backend: str):
 
 def build_kernel(hillshade_group, *, backend: str):
     """
-    The standalone `hillshade` FrozenKernel for a closure backend - see
+    The standalone `hillshade` ``Kernel`` for a closure backend - see
     __init__.py's own `make_hillshade_kernel`. `backend` ("taichi" or
     "quadrants") picks the real `ti.template()`/`qd.template()` marker the
     kernel's own `z`/`out` data arguments are annotated with, closed over by
@@ -99,4 +92,4 @@ def build_kernel(hillshade_group, *, backend: str):
 
     """
     tmpl = _make_hillshade_kernel_tmpl(backend)
-    return KernelBuilder(tmpl).compose("hillshade", hillshade_group).freeze()
+    return Kernel(tmpl, hillshade=hillshade_group)

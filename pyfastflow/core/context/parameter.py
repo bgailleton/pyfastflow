@@ -1,12 +1,25 @@
 """Typed model values used by PyFastFlow computations.
 
-A Parameter is a compile-time constant, a writable device scalar, or a
-writable device field. Bind it to a PARAM slot; device templates then read it
-through the same ``get`` interface regardless of its storage mode.
+A Parameter is one named, typed value whose ``mode`` says where it lives:
+``const`` (a literal in the generated code), ``scalar`` (one device cell) or
+``field`` (one value per node). A template reads every mode the same way,
+``ctx.X.get(i)`` (``$ctx.X.get(i)$`` in CUDA text), and writes a scalar or
+field cell as ``ctx.X.set_node(i, v)``; the name ``X`` resolves to the
+Parameter at compile (``core.model.compile``, ``Namespace``). A quantity can
+therefore move between modes without touching a kernel.
 
-Use ``value`` for a constant, ``handle()`` for stored values, and ``set`` or
-``read`` when host code must update or inspect a value. DATA arrays are
-separate DataHandles passed directly to kernels.
+Its name, dtype, mode and const value are fixed at construction; only device
+storage is writable. ``set`` updates a scalar or field (the kernels read it
+at run time, no recompile) and raises on a const: to change one, make a new
+Parameter and compile again against it. ``value`` is a const's python value,
+``handle()`` the DataHandle of a scalar or field, ``read()`` a host read of
+a const or scalar (a scalar read synchronizes). Data arrays are separate
+DataHandles passed to kernels as arguments.
+
+Lifetime: every open compiled kernel holding a Parameter counts in
+``_bound_by``; ``destroy()`` raises until each has closed.
+
+Author: B.G (11/2026)
 """
 
 from abc import ABC, abstractmethod
@@ -28,7 +41,7 @@ class Parameter(ABC):
         """Initialize the internal identity and storage mode."""
         self._uid = new_uid()
         self._mode: str | None = None
-        # Bound and compiled objects retain this Parameter until they close.
+        # Open compiled kernels holding this Parameter (module docstring).
         self._bound_by = 0
 
     @property
@@ -55,7 +68,7 @@ class Parameter(ABC):
         if self._mode is not None:
             raise AttributeError(
                 f"{getattr(self, 'name', '?')}: Parameter.mode is immutable once set (already "
-                f"{self._mode!r}); create and bind a new Parameter instead"
+                f"{self._mode!r}); create a new Parameter instead"
             )
         self._mode = value
 
@@ -82,13 +95,13 @@ class Parameter(ABC):
         return self._host_value()
 
     def _assert_unbound(self, action: str) -> None:
-        """Reject destruction while this Parameter remains bound."""
+        """Reject destruction while a compiled kernel holds this Parameter."""
         from .errors import ParameterError
 
         if self._bound_by > 0:
             raise ParameterError(
                 f"{self.name}: cannot {action} while still bound by {self._bound_by} object(s) - "
-                f"close() every Bound/compiled object holding it first"
+                f"close() every compiled object holding it first"
             )
 
     @abstractmethod
@@ -117,16 +130,15 @@ class Parameter(ABC):
 
     def read(self):
         """
-        Host-side scalar read, returned as a plain python value regardless of
-        mode - unlike get(), which hands back a DataHandle for scalar/field.
+        Host-side read of a const or scalar, returned as a plain python
+        value (``handle()`` is the storage of a scalar or field).
 
         const mode: the stored python value, no device traffic.
         scalar mode: a device->host read that synchronizes. That sync is the
         whole cost model of any host-driven loop built on top of this - call
         it only where a step actually needs the value on the host.
-        field mode: raises. Reading a whole field back to the host is not
-        what this is for; use device_view()/get() from device code, or copy
-        the field explicitly if the host genuinely needs all of it.
+        field mode: raises ParameterError; ``handle().to_numpy()`` copies a
+        whole field to the host.
 
         """
         raise NotImplementedError(f"{type(self).__name__} does not implement read")

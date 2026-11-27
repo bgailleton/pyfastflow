@@ -42,7 +42,7 @@ try:
 except Exception:
     pytest.skip("no cupy device", allow_module_level=True)
 
-from pyfastflow.core.context.backends import Backend
+from pyfastflow.core import Backend
 from pyfastflow.flow._verify_depressions import make_noisy_terrain
 
 DX = 1.0
@@ -75,12 +75,12 @@ def _edge_can_out(boundary: str, nx: int, ny: int) -> np.ndarray:
 def test_accum_mfd(boundary, nodata, custom_outlet):
     from pyfastflow.core.pool.cupy_pool import CupyPool
     from pyfastflow.flow import (
-        bind_fill_reconstruct_solver,
         make_accumulation,
         make_fill_reconstruct,
         make_fill_reconstruct_solver,
         make_mfd_topology,
     )
+    from pyfastflow.core.model import Namespace, compile_sequence
     from pyfastflow.flow._cupy_mfd_accum import init_frontier_mfd
     from pyfastflow.flow import _cupy_reconstruct_epsilon
     from pyfastflow.grid import make_grid_group, make_grid_parameters
@@ -128,16 +128,12 @@ def test_accum_mfd(boundary, nodata, custom_outlet):
     active_p = Param("ACTIVE", dtype="i32", mode="scalar", value=0, pool=pool)
 
     recon = make_fill_reconstruct(bk, grid, nx=nx, ny=ny)
-    frozen, _ = make_fill_reconstruct_solver(
-        bk, recon, gp, pass_p=pass_p, active_p=active_p,
-        n_flat=n, nx=nx, ny=ny, block_size=BLOCK, max_passes=max_passes,
-    )
-    bound = bind_fill_reconstruct_solver(
-        frozen, gp, z=z, filled=filled, parent=parent, frontier=frontier,
-        counters=counters, queued_gen=queued_gen, pass_p=pass_p, active_p=active_p,
-    )
-    solver = bound.compile(bk)
-    bound.close()
+    def build(recipe, **values):
+        return compile_sequence(recipe, bk, Namespace(values, groups={"grid": gp}))
+
+    solver = build(make_fill_reconstruct_solver(bk, recon, nx=nx, ny=ny, max_passes=max_passes),
+                   z=z, filled=filled, parent=parent, frontier=frontier, counters=counters,
+                   queued_gen=queued_gen, pass_index=pass_p, active=active_p)
     solver()
     solver.close()
 
@@ -147,26 +143,11 @@ def test_accum_mfd(boundary, nodata, custom_outlet):
     anc = pool.get_data(i32, (n,))
     anc2 = pool.get_data(i32, (n,))
 
-    hi = _cupy_reconstruct_epsilon.build_hops_init(n_flat=n).build()
-    hi.bind("parent", parent)
-    hi.bind("filled", filled)
-    hi.bind("dist", dist)
-    hi.bind("anc", anc)
-    hops_init = hi.compile(bk)
-
-    hj_frozen = _cupy_reconstruct_epsilon.build_hops_jump(n_flat=n)
-    hj_fwd = hj_frozen.build()
-    hj_fwd.bind("dist_in", dist)
-    hj_fwd.bind("anc_in", anc)
-    hj_fwd.bind("dist_out", dist2)
-    hj_fwd.bind("anc_out", anc2)
-    hops_fwd = hj_fwd.compile(bk)
-    hj_bwd = hj_frozen.build()
-    hj_bwd.bind("dist_in", dist2)
-    hj_bwd.bind("anc_in", anc2)
-    hj_bwd.bind("dist_out", dist)
-    hj_bwd.bind("anc_out", anc)
-    hops_bwd = hj_bwd.compile(bk)
+    hops_init = build(_cupy_reconstruct_epsilon.build_hops_init(n_flat=n), parent=parent, filled=filled,
+                      dist=dist, anc=anc)
+    hj = _cupy_reconstruct_epsilon.build_hops_jump(n_flat=n)
+    hops_fwd = build(hj, dist_in=dist, anc_in=anc, dist_out=dist2, anc_out=anc2)
+    hops_bwd = build(hj, dist_in=dist2, anc_in=anc2, dist_out=dist, anc_out=anc)
 
     hops_rounds = math.ceil(math.log2(max(2, n))) + 1
     if hops_rounds % 2:
@@ -186,23 +167,9 @@ def test_accum_mfd(boundary, nodata, custom_outlet):
         bk, grid, method="surface", n_flat=n, topology="D8",
         diagonal_partition_correction=True,
     )
-    dw = topo["dirs_weights"].build()
-    dw.bind("filled", filled)
-    dw.bind("dist", dist)
-    dw.bind("dirs", dirs)
-    dw.bind("mfd_w", mfd_w)
-    dw.bind_leaf(gp)
-    dirs_weights = dw.compile(bk)
-
-    ir = topo["indegree_reset"].build()
-    ir.bind("indegree", indegree)
-    indegree_reset = ir.compile(bk)
-
-    ic = topo["indegree_count"].build()
-    ic.bind("dirs", dirs)
-    ic.bind("indegree", indegree)
-    ic.bind_leaf(gp)
-    indegree_count = ic.compile(bk)
+    dirs_weights = build(topo["dirs_weights"], filled=filled, dist=dist, dirs=dirs, mfd_w=mfd_w)
+    indegree_reset = build(topo["indegree_reset"], indegree=indegree)
+    indegree_count = build(topo["indegree_count"], dirs=dirs, indegree=indegree)
 
     indegree_reset()
     dirs_weights()
@@ -218,11 +185,7 @@ def test_accum_mfd(boundary, nodata, custom_outlet):
     source_p = Param("SRC", dtype="f32", mode="const", value=1.0, pool=pool)
     accum = make_accumulation(bk, grid, method="persistent_mfd", n_flat=n, n_neighbours=NN)
 
-    qib = accum["q_init"].build()
-    qib.bind("SOURCE", source_p)
-    qib.bind("accum", accum_h)
-    qib.bind_leaf(gp, prefix=("grid",))
-    q_init = qib.compile(bk)
+    q_init = build(accum["q_init"], SOURCE=source_p, accum=accum_h)
     q_init()
 
     n0 = init_frontier_mfd(indegree.array, frontier0.array)
@@ -230,17 +193,8 @@ def test_accum_mfd(boundary, nodata, custom_outlet):
     count.array[1] = 0
     barrier.array[0] = 0
 
-    ab = accum["accum"].build()
-    ab.bind_leaf(gp, prefix=("grid",))
-    ab.bind("frontier0", frontier0)
-    ab.bind("frontier1", frontier1)
-    ab.bind("count", count)
-    ab.bind("barrier", barrier)
-    ab.bind("dirs", dirs)
-    ab.bind("mfd_w", mfd_w)
-    ab.bind("accum", accum_h)
-    ab.bind("indegree", indegree)
-    persistent = ab.compile(bk)
+    persistent = build(accum["accum"], frontier0=frontier0, frontier1=frontier1, count=count,
+                       barrier=barrier, dirs=dirs, mfd_w=mfd_w, accum=accum_h, indegree=indegree)
     persistent()
 
     got = accum_h.to_numpy().astype(np.float64)
@@ -265,6 +219,4 @@ def test_accum_mfd(boundary, nodata, custom_outlet):
     for compiled in (hops_init, hops_fwd, hops_bwd, dirs_weights, indegree_reset,
                      indegree_count, q_init, persistent):
         compiled.close()
-    for bound in (hi, hj_fwd, hj_bwd, dw, ir, ic, qib, ab):
-        bound.close()
     pool.clear_all(force=True)

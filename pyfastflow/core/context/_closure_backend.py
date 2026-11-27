@@ -1,10 +1,14 @@
-"""Shared Parameter support for Python-template backends."""
+"""Shared Parameter support for Python-template backends.
+
+Author: B.G (11/2026)
+"""
 
 from types import FunctionType
 from typing import Any, ClassVar
 
 import numpy as np
 
+from .errors import ArgumentError
 from .parameter import MODES, Parameter
 
 
@@ -102,19 +106,19 @@ class ClosureBackendParameter(Parameter):
             Field storage shape. Field parameters require a non-empty shape.
         Raises
         ------
-        ValueError
-            If `mode` is not in MODES, or field mode is given without a
-            shape.
+        ArgumentError
+            If `mode` is not in MODES, `dtype` is not a tag, or field mode
+            is given without a shape.
 
         """
         if mode not in MODES:
-            raise ValueError(f"{name}: mode must be one of {sorted(MODES)}, got {mode!r}")
+            raise ArgumentError(f"{name}: mode must be one of {sorted(MODES)}, got {mode!r}")
         if not isinstance(dtype, str):
             raise TypeError(f"{name}: dtype must be a short tag string, got {type(dtype).__name__}")
         try:
             backend_dtype = getattr(self._backend, dtype)
         except AttributeError as exc:
-            raise ValueError(f"{name}: unknown dtype tag {dtype!r}") from exc
+            raise ArgumentError(f"{name}: unknown dtype tag {dtype!r}") from exc
         shape = tuple(shape)
 
         super().__init__()
@@ -125,13 +129,13 @@ class ClosureBackendParameter(Parameter):
         self._pool = pool
         self._const_value: Any = None
         self._handle = None
-        self._device_view: "ClosureParamDeviceView | None" = None
+        self._device_view: ClosureParamDeviceView | None = None
 
         if mode == "scalar":
             self._handle = pool.get_data(dtype, ())
         elif mode == "field":
             if not shape:
-                raise ValueError(f"{name}: field mode requires shape=(...)")
+                raise ArgumentError(f"{name}: field mode requires shape=(...)")
             self._handle = pool.get_data(dtype, shape)
 
         self._store(value)
@@ -144,15 +148,11 @@ class ClosureBackendParameter(Parameter):
 
         """
         backend = cls._backend
-        if dtype == backend.u8:
-            return np.uint8
-        if dtype == backend.i32:
-            return np.int32
-        if dtype == backend.i64:
-            return np.int64
-        if dtype == backend.f64:
-            return np.float64
-        return np.float32
+        for tag, np_dtype in (("u8", np.uint8), ("u32", np.uint32), ("i32", np.int32),
+                              ("i64", np.int64), ("f32", np.float32), ("f64", np.float64)):
+            if dtype == getattr(backend, tag):
+                return np_dtype
+        raise ArgumentError(f"unsupported backend dtype {dtype!r}")
 
     def _host_value(self):
         """
@@ -168,7 +168,7 @@ class ClosureBackendParameter(Parameter):
 
         Raises
         ------
-        ValueError
+        ParameterError
             If this parameter's mode is const.
 
         """
@@ -176,8 +176,8 @@ class ClosureBackendParameter(Parameter):
             from .errors import ParameterError
 
             raise ParameterError(
-                f"{self.name}: const parameter is immutable; build a new Parameter and "
-                f"bind a new Parameter and recompile"
+                f"{self.name}: const parameter is immutable; make a new Parameter and "
+                f"compile again against it"
             )
         self._store(value)
 
@@ -202,7 +202,7 @@ class ClosureBackendParameter(Parameter):
 
         Raises
         ------
-        ValueError
+        ParameterError
             If this parameter's mode is const.
 
         """
@@ -221,7 +221,7 @@ class ClosureBackendParameter(Parameter):
 
         Raises
         ------
-        ValueError
+        ParameterError
             If this parameter's mode is field.
 
         """
@@ -254,12 +254,12 @@ class ClosureBackendParameter(Parameter):
         This parameter's device accessor, built on first use and kept.
 
         The compiled funcs come out identical every time, so one view serves
-        every kernel that binds this parameter, for the parameter's whole
+        every kernel that reads this parameter, for the parameter's whole
         life. A const's literal is fixed at construction, and a scalar or
         field set() writes through the very storage the view already reads, so
         neither can stale it. Only destroy() drops the view, having released
         that storage - and that does not reach kernels compiled earlier, which
-        still hold it (see parameter.py, "Lifetime of a compiled object").
+        still hold it (see parameter.py, "Lifetime").
 
         """
         if self._device_view is None:
@@ -272,9 +272,10 @@ class ClosureBackendParameter(Parameter):
 
         get(node) branches on the mode through `_backend.static`, which
         resolves at trace time, so only one arm survives into the generated
-        code: a baked literal for const, HANDLE[None] for scalar, HANDLE[node]
-        for field. set_node is built for scalar and field only. MODE, VALUE and
-        HANDLE are ordinary python values spliced in as globals.
+        code: a baked literal for const (cast to its dtype for u32, i64 and
+        f64), HANDLE[None] for scalar, HANDLE[node] for field. set_node is
+        built for scalar and field only. MODE, VALUE, HANDLE, TYPED and DTYPE
+        are ordinary python values spliced in as globals.
 
         """
         backend = self._backend
@@ -282,26 +283,34 @@ class ClosureBackendParameter(Parameter):
         value = self._const_value
         handle = self._handle.array if self._handle is not None else None
 
+        # A u32, i64 or f64 const is typed: an untyped literal is i32 / the
+        # default float, which cannot hold a u32 above 2**31 - 1 or an f64.
+        typed = mode == "const" and self.dtype in ("u32", "i64", "f64")
+
         def get_template(node):
-            if STATIC(MODE == "const"):
-                return VALUE
-            elif STATIC(MODE == "scalar"):
-                return HANDLE[None]
+            if STATIC(MODE == "const"):  # noqa: F821 - spliced in by specialize_closure
+                if STATIC(TYPED):  # noqa: F821 - spliced in by specialize_closure
+                    return DTYPE(VALUE)  # noqa: F821 - spliced in by specialize_closure
+                else:
+                    return VALUE  # noqa: F821 - spliced in by specialize_closure
+            elif STATIC(MODE == "scalar"):  # noqa: F821 - spliced in by specialize_closure
+                return HANDLE[None]  # noqa: F821 - spliced in by specialize_closure
             else:
-                return HANDLE[node]
+                return HANDLE[node]  # noqa: F821 - spliced in by specialize_closure
 
         get_fn = backend.func(
-            specialize_closure(get_template, {"MODE": mode, "VALUE": value, "HANDLE": handle, "STATIC": backend.static})
+            specialize_closure(get_template, {"MODE": mode, "VALUE": value, "HANDLE": handle, "STATIC": backend.static,
+                                              "TYPED": typed, "DTYPE": self.backend_dtype})
         )
 
         set_fn = None
         if mode != "const":
 
             def set_node_template(node, val):
-                if STATIC(MODE == "scalar"):
-                    HANDLE[None] = val
+                if STATIC(MODE == "scalar"):  # noqa: F821 - spliced in by specialize_closure
+                    HANDLE[None] = val  # noqa: F821 - spliced in by specialize_closure
                 else:
-                    HANDLE[node] = val
+                    HANDLE[node] = val  # noqa: F821 - spliced in by specialize_closure
 
             set_fn = backend.func(
                 specialize_closure(set_node_template, {"MODE": mode, "HANDLE": handle, "STATIC": backend.static})

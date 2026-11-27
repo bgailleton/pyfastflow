@@ -1,16 +1,16 @@
 """Taichi and Quadrants templates for depression handling."""
 
-from ..core import KernelBuilder, RoutineBuilder
 from ._closure_shared import _tensor_annotation
+from ..core.model import Kernel, Sequence
 
 
 def build_copy_field(*, backend: str, backend_mod):
     """
     dst[i] = src[i] over a whole flat buffer - the generic copy used
     everywhere a depression pass needs one buffer snapshotted into another
-    (rec -> rec_jump, rec_work -> rec, ...), reused across every routine that
-    needs it (composed under a distinct name at each use site - routine.py's
-    instancing) rather than rebuilt per call site.
+    (rec -> rec_jump, rec_work -> rec, ...), reused across every sequence
+    that needs it (added under a distinct step name with its own renames at
+    each use site) rather than rebuilt per call site.
 
     Parameters
     ----------
@@ -21,7 +21,7 @@ def build_copy_field(*, backend: str, backend_mod):
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -30,14 +30,14 @@ def build_copy_field(*, backend: str, backend_mod):
         for i in src:
             dst[i] = src[i]
 
-    return KernelBuilder(copy_field_tmpl).freeze()
+    return Kernel(copy_field_tmpl)
 
 
 def build_basin_id_init(*, backend: str, backend_mod, grid):
     """
     bid[i] = 0 on a can_out node, i+1 otherwise - the seed for vanilla basin
-    labelling's pointer-jump propagation. Data arg (bid,); composes its own
-    `grid` occurrence (`ctx.grid.can_out(i)`).
+    labelling's pointer-jump propagation. Data arg (bid,); part ``grid``
+    (`ctx.grid.can_out(i)`).
 
     Parameters
     ----------
@@ -45,11 +45,11 @@ def build_basin_id_init(*, backend: str, backend_mod, grid):
         "taichi" or "quadrants".
     backend_mod
         The bound `ti`/`qd` module.
-    grid : FrozenGroup
+    grid : Group
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -58,7 +58,7 @@ def build_basin_id_init(*, backend: str, backend_mod, grid):
         for i in bid:
             bid[i] = 0 if ctx.grid.can_out(i) else (i + 1)
 
-    return KernelBuilder(basin_id_init_tmpl).compose("grid", grid).freeze()
+    return Kernel(basin_id_init_tmpl, grid=grid)
 
 
 def build_propagate_basin_iter(*, backend: str, backend_mod):
@@ -75,7 +75,7 @@ def build_propagate_basin_iter(*, backend: str, backend_mod):
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -85,7 +85,7 @@ def build_propagate_basin_iter(*, backend: str, backend_mod):
             if rec_jump[i] != rec_jump[rec_jump[i]]:
                 rec_jump[i] = rec_jump[rec_jump[i]]
 
-    return KernelBuilder(propagate_basin_iter_tmpl).freeze()
+    return Kernel(propagate_basin_iter_tmpl)
 
 
 def build_propagate_basin_final(*, backend: str, backend_mod):
@@ -103,7 +103,7 @@ def build_propagate_basin_final(*, backend: str, backend_mod):
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -112,25 +112,21 @@ def build_propagate_basin_final(*, backend: str, backend_mod):
         for i in bid:
             bid[i] = bid[rec_jump[i]]
 
-    return KernelBuilder(propagate_basin_final_tmpl).freeze()
+    return Kernel(propagate_basin_final_tmpl)
 
 
 def build_basin_labelling_vanilla(*, backend: str, backend_mod, grid, copy_field, logn: int):
     """
-    RoutineBuilder (routine) for vanilla basin labelling: basin_id_init(bid);
+    ``Sequence`` for vanilla basin labelling: basin_id_init(bid);
     copy_field(rec -> rec_jump); logn+1 unrolled propagate_basin_iter(rec_jump)
-    rounds (composed under ``propagate_iter_0`` through
+    rounds (steps ``propagate_iter_0`` through
     ``propagate_iter_{logn}``); propagate_basin_final
     (bid, rec_jump).
 
-    Composed step names: "basin_id_init", "copy_rec_to_recjump",
-    "propagate_iter_0" .. "propagate_iter_{logn}", "propagate_basin_final".
-    Data addresses: "basin_id_init.bid", "copy_rec_to_recjump.src"/".dst"
-    (bound to rec/rec_jump), "propagate_iter_K.rec_jump" for every K in
-    0..logn (bound to the same rec_jump buffer at each), "propagate_basin_
-    final.bid"/".rec_jump". PARAM address: "basin_id_init.grid.*" (NX/NY/DX/
-    N_NEIGHBOURS[, NODATA_MASK/OUTLET_MASK]) - one occurrence, since only
-    basin_id_init reaches grid in this routine.
+    Step names: "basin_id_init", "copy_rec_to_recjump" (src/dst renamed
+    to rec/rec_jump), "propagate_iter_0" .. "propagate_iter_{logn}",
+    "propagate_basin_final". The namespace holds the data ``bid``, ``rec``
+    and ``rec_jump`` and the grid group.
 
     Parameters
     ----------
@@ -138,18 +134,18 @@ def build_basin_labelling_vanilla(*, backend: str, backend_mod, grid, copy_field
         "taichi" or "quadrants".
     backend_mod
         The bound `ti`/`qd` module.
-    grid : FrozenGroup
-    copy_field : KernelBuilder
-        Composed under "copy_rec_to_recjump".
+    grid : Group
+    copy_field : Kernel
+        The step "copy_rec_to_recjump".
     logn : int
 
     Returns
     -------
-    tuple[RoutineBuilder, dict]
+    tuple[Sequence, dict]
         kernels_dict holds "basin_id_init", "propagate_basin_iter" (the
         shared, unrolled kernel), "propagate_basin_final" (not
         "copy_field" - the caller's own to keep track of, shared across
-        every routine that needs a copy).
+        every sequence that needs a copy).
 
     """
     basin_id_init = build_basin_id_init(backend=backend, backend_mod=backend_mod, grid=grid)
@@ -162,26 +158,25 @@ def build_basin_labelling_vanilla(*, backend: str, backend_mod, grid, copy_field
         "propagate_basin_final": propagate_basin_final,
     }
 
-    rb = RoutineBuilder()
-    rb.step("basin_id_init", basin_id_init)
-    rb.step("copy_rec_to_recjump", copy_field)
+    seq = Sequence()
+    seq.add("basin_id_init", basin_id_init)
+    seq.add("copy_rec_to_recjump", copy_field, src="rec", dst="rec_jump")
     for k in range(logn + 1):
-        rb.step(f"propagate_iter_{k}", propagate_basin_iter)
-    rb.step("propagate_basin_final", propagate_basin_final)
+        seq.add(f"propagate_iter_{k}", propagate_basin_iter)
+    seq.add("propagate_basin_final", propagate_basin_final)
 
-    return rb, kernels
+    return seq, kernels
 
 
 def build_basin_labelling_optimized(*, backend: str, backend_mod, grid, n_flat: int):
     """
-    label_basins_walk KernelBuilder - one launch: copy rec -> rec_jump,
+    label_basins_walk ``Kernel`` - one launch: copy rec -> rec_jump,
     per-thread path-halving to the root under a `guard < n_flat` bound
     (races are benign - entries only ever move rootward), then
     bid[i] = 0 if can_out(root) else root + 1.
 
-    Data args (rec, rec_jump, bid). Composes its own `grid` occurrence
-    (`ctx.grid.can_out(root)`), one PARAM address group per grid slot at
-    "grid.*" (this kernel's own top level, since it is the only occurrence).
+    Data args (rec, rec_jump, bid). Part ``grid``
+    (`ctx.grid.can_out(root)`).
 
     Parameters
     ----------
@@ -189,12 +184,12 @@ def build_basin_labelling_optimized(*, backend: str, backend_mod, grid, n_flat: 
         "taichi" or "quadrants".
     backend_mod
         The bound `ti`/`qd` module.
-    grid : FrozenGroup
+    grid : Group
     n_flat : int
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -212,7 +207,7 @@ def build_basin_labelling_optimized(*, backend: str, backend_mod, grid, n_flat: 
             root = rec_jump[i]
             bid[i] = 0 if ctx.grid.can_out(root) else root + 1
 
-    return KernelBuilder(label_basins_walk_tmpl).compose("grid", grid).freeze()
+    return Kernel(label_basins_walk_tmpl, grid=grid)
 
 
 def build_label_from_route(*, backend: str, backend_mod, grid):
@@ -222,7 +217,7 @@ def build_label_from_route(*, backend: str, backend_mod, grid):
     Labels each node by the basin it reaches through `basin_route` (contracted
     to a fixed point beforehand), which carries basin identity across rounds
     via accumulated merges - unlike re-deriving from the carved receivers.
-    Data args (bid, basin_route); composes `grid` for `can_out`.
+    Data args (bid, basin_route); part ``grid`` for `can_out`.
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -232,22 +227,19 @@ def build_label_from_route(*, backend: str, backend_mod, grid):
             root = basin_route[i]
             bid[i] = 0 if ctx.grid.can_out(root) else root + 1
 
-    return KernelBuilder(label_from_route_tmpl).compose("grid", grid).freeze()
+    return Kernel(label_from_route_tmpl, grid=grid)
 
 
 def build_basin_labelling_route(*, backend: str, backend_mod, grid, logn: int):
     """
-    RoutineBuilder for basin labelling from the carried `basin_route`: logn+1
-    unrolled pointer-jump contractions of `basin_route` (composed under
-    "contract_0".."contract_{logn}", the same instancing idiom vanilla
-    labelling uses), then label_from_route(bid, basin_route).
+    ``Sequence`` for basin labelling from the carried `basin_route`: logn+1
+    unrolled pointer-jump contractions of `basin_route` (steps
+    "contract_0".."contract_{logn}", as in vanilla labelling), then
+    label_from_route(bid, basin_route). The contractions read `rec_jump`,
+    which a caller renames to its basin_route buffer; the namespace also
+    holds ``bid``, ``basin_route`` and the grid group.
 
-    Composed step names: "contract_0".."contract_{logn}", "label_from_route".
-    Data addresses: "contract_K.rec_jump" for K in 0..logn (all bound to the
-    basin_route buffer), "label_from_route.bid"/".basin_route". PARAM address:
-    "label_from_route.grid.*".
-
-    Returns (routine_builder, kernels_dict) with keys "propagate_basin_iter"
+    Returns (sequence, kernels_dict) with keys "propagate_basin_iter"
     (the shared unrolled kernel) and "label_from_route".
 
     """
@@ -256,12 +248,12 @@ def build_basin_labelling_route(*, backend: str, backend_mod, grid, logn: int):
 
     kernels = {"propagate_basin_iter": propagate_basin_iter, "label_from_route": label_from_route}
 
-    rb = RoutineBuilder()
+    seq = Sequence()
     for k in range(logn + 1):
-        rb.step(f"contract_{k}", propagate_basin_iter)
-    rb.step("label_from_route", label_from_route)
+        seq.add(f"contract_{k}", propagate_basin_iter)
+    seq.add("label_from_route", label_from_route)
 
-    return rb, kernels
+    return seq, kernels
 
 
 def build_merge_basin_route(*, backend: str, backend_mod, bitpack):
@@ -270,7 +262,7 @@ def build_merge_basin_route(*, backend: str, backend_mod, bitpack):
     basin_route[pit] = outlet_node (the original FastFlow update_basin_route),
     so contraction next round folds the whole resolved basin into its receiver
     (or the boundary) and the basin graph strictly shrinks. Data args (outlet,
-    basin_route); composes `bitpack` for `unpack_index`. basin id = pit + 1, so
+    basin_route); part ``bitpack`` for `unpack_index`. basin id = pit + 1, so
     basin i's pit is node i - 1.
 
     """
@@ -284,12 +276,12 @@ def build_merge_basin_route(*, backend: str, backend_mod, bitpack):
             p_rcv = ctx.bitpack.unpack_index(outlet[i])
             basin_route[i - 1] = p_rcv
 
-    return KernelBuilder(merge_basin_route_tmpl).compose("bitpack", bitpack).freeze()
+    return Kernel(merge_basin_route_tmpl, bitpack=bitpack)
 
 
 def build_saddlesort(*, backend: str, backend_mod, grid, bitpack):
     """
-    RoutineBuilder (routine) for the six saddlesort passes: border/z_prime
+    ``Sequence`` for the six saddlesort passes: border/z_prime
     detection, saddle/outlet/saddlenode init, bitpacked atomic-min saddle
     search, saddlenode identification, bitpacked atomic-min outlet search,
     basin-graph 2-cycle break. Shared unchanged by both `method`s.
@@ -297,31 +289,26 @@ def build_saddlesort(*, backend: str, backend_mod, grid, bitpack):
     A border cell's candidate towards neighbour j is the spill height
     max(z[i], z[j]) paired with bid[j], and the saddlenode search matches the
     same height, so the target basin a basin records is the one
-    atomic_min_outlet routes it to. With every basin taking its minimal
+    atomic_min_outlet routes it to; of the cells matching it, the saddle
+    node is the highest index (atomic max), whatever the thread order. With
+    every basin taking its minimal
     (height, target bid) edge, the basin graph can only hold 2-cycles, which
     break_cycle removes, also when spill heights tie exactly.
 
-    `bitpack` is the FrozenGroup ops.make_bitpack_group returns
-    (`ctx.bitpack.pack`/`.unpack_value`/`.unpack_index`) - each KernelBuilder
-    below composes its own occurrence, only where it actually calls one of
-    those three. `grid` is likewise composed independently at every site
-    that needs `can_out`/`neighbour`.
+    `bitpack` is the ``Group`` ops.make_bitpack_group returns
+    (`ctx.bitpack.pack`/`.unpack_value`/`.unpack_index`) - the part
+    ``bitpack`` of each ``Kernel`` below that calls one of those three.
+    `grid` is likewise the part ``grid`` of every kernel that needs
+    `can_out`/`neighbour`.
 
-    Returns (routine_builder, kernels_dict) - kernels_dict keys
+    Returns (sequence, kernels_dict) - kernels_dict keys
     "border_zprime", "init_saddle_outlet", "atomic_min_saddle",
     "find_saddlenode", "atomic_min_outlet", "break_cycle".
 
-    Composed step names: same as the kernels_dict keys. Data addresses:
-    "border_zprime.bid"/".z"/".z_prime"/".is_border",
-    "init_saddle_outlet.basin_saddle"/".outlet"/".basin_saddlenode",
-    "atomic_min_saddle.bid"/".is_border"/".z"/".basin_saddle",
-    "find_saddlenode.bid"/".is_border"/".z"/".basin_saddle"/
-    ".basin_saddlenode", "atomic_min_outlet.bid"/".basin_saddle"/
-    ".basin_saddlenode"/".z"/".outlet", "break_cycle.bid"/".outlet"/
-    ".basin_saddle"/".basin_saddlenode". PARAM addresses: "border_zprime.
-    grid.*", "atomic_min_saddle.grid.*", "find_saddlenode.grid.*",
-    ``atomic_min_outlet.grid.*`` — four independent grid occurrences, with
-    the same Parameter bound at each.
+    Step names: same as the kernels_dict keys. The namespace holds the
+    data ``bid``, ``z``, ``z_prime``, ``is_border``, ``basin_saddle``,
+    ``basin_saddlenode``, ``outlet`` and ``b_rcv`` and the grid group, one entry each
+    for every step.
 
     Parameters
     ----------
@@ -329,13 +316,13 @@ def build_saddlesort(*, backend: str, backend_mod, grid, bitpack):
         "taichi" or "quadrants".
     backend_mod
         The bound `ti`/`qd` module.
-    grid : FrozenGroup
-    bitpack : FrozenGroup
+    grid : Group
+    bitpack : Group
         ops.make_bitpack_group's result.
 
     Returns
     -------
-    tuple[RoutineBuilder, dict]
+    tuple[Sequence, dict]
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -393,7 +380,7 @@ def build_saddlesort(*, backend: str, backend_mod, grid, bitpack):
                 if j != -1 and bid[j] == target_b and max(z[i], z[j]) == target_z:
                     is_here = True
             if is_here:
-                basin_saddlenode[bid[i]] = i
+                ctx.bk.atomic_max(basin_saddlenode[bid[i]], i)
 
     def atomic_min_outlet_tmpl(ctx, bid: T, basin_saddle: T, basin_saddlenode: T, z: T, outlet: T, b_rcv: T):
         invalid_o = ctx.bitpack.pack(1e8, 42)
@@ -428,12 +415,12 @@ def build_saddlesort(*, backend: str, backend_mod, grid, bitpack):
                 basin_saddle[i] = invalid_c
                 basin_saddlenode[i] = -1
 
-    border_zprime = KernelBuilder(border_zprime_tmpl).compose("grid", grid).freeze()
-    init_saddle_outlet = KernelBuilder(init_saddle_outlet_tmpl).compose("bitpack", bitpack).freeze()
-    atomic_min_saddle = KernelBuilder(atomic_min_saddle_tmpl).compose("grid", grid).compose("bitpack", bitpack).freeze()
-    find_saddlenode = KernelBuilder(find_saddlenode_tmpl).compose("grid", grid).compose("bitpack", bitpack).freeze()
-    atomic_min_outlet = KernelBuilder(atomic_min_outlet_tmpl).compose("grid", grid).compose("bitpack", bitpack).freeze()
-    set_keep = KernelBuilder(set_keep_tmpl).compose("bitpack", bitpack).freeze()
+    border_zprime = Kernel(border_zprime_tmpl, grid=grid)
+    init_saddle_outlet = Kernel(init_saddle_outlet_tmpl, bitpack=bitpack)
+    atomic_min_saddle = Kernel(atomic_min_saddle_tmpl, grid=grid, bitpack=bitpack)
+    find_saddlenode = Kernel(find_saddlenode_tmpl, grid=grid, bitpack=bitpack)
+    atomic_min_outlet = Kernel(atomic_min_outlet_tmpl, grid=grid, bitpack=bitpack)
+    set_keep = Kernel(set_keep_tmpl, bitpack=bitpack)
 
     kernels = {
         "border_zprime": border_zprime,
@@ -444,27 +431,27 @@ def build_saddlesort(*, backend: str, backend_mod, grid, bitpack):
         "break_cycle": set_keep,
     }
 
-    rb = RoutineBuilder()
-    rb.step("border_zprime", border_zprime)
-    rb.step("init_saddle_outlet", init_saddle_outlet)
-    rb.step("atomic_min_saddle", atomic_min_saddle)
-    rb.step("find_saddlenode", find_saddlenode)
-    rb.step("atomic_min_outlet", atomic_min_outlet)
-    rb.step("break_cycle", set_keep)
+    seq = Sequence()
+    seq.add("border_zprime", border_zprime)
+    seq.add("init_saddle_outlet", init_saddle_outlet)
+    seq.add("atomic_min_saddle", atomic_min_saddle)
+    seq.add("find_saddlenode", find_saddlenode)
+    seq.add("atomic_min_outlet", atomic_min_outlet)
+    seq.add("break_cycle", set_keep)
 
-    return rb, kernels
+    return seq, kernels
 
 
 def build_reroute_carve_vanilla(*, backend: str, backend_mod, bitpack, copy_field, logn: int):
     """
-    RoutineBuilder (routine) for carve+vanilla reroute: init_reroute_carve
+    ``Sequence`` for carve+vanilla reroute: init_reroute_carve
     (tag, tag_alt, basin_saddlenode); copy_field(rec_work -> rec);
     copy_field(rec_work -> rec_jump); logn+1 unrolled iteration_reroute_carve
     (tag, tag_alt, rec, rec_work, bid) rounds; finalise_reroute_carve(rec,
     rec_jump, tag, basin_saddlenode, outlet, rerouted); copy_field(rec ->
     rec_work).
 
-    finalise's second data arg is bound to `rec_jump` - the snapshot taken
+    finalise's second data arg is `rec_orig` - the snapshot taken
     of `rec_work` *before* the repeat block ran, i.e. the original,
     unjumped receiver chain - not the pointer-jumped `rec` the repeat block
     produced. The repeat block's pointer jumping is only used internally to
@@ -473,12 +460,12 @@ def build_reroute_carve_vanilla(*, backend: str, backend_mod, bitpack, copy_fiel
     resets `rec` from that original snapshot before reversing anything -
     This encoding stores the pit index plus one.
 
-    Composed step names: "init_reroute_carve", "copy_recwork_to_rec",
+    Step names: "init_reroute_carve", "copy_recwork_to_rec",
     "copy_recwork_to_recjump", "iteration_carve_0".."iteration_carve_{logn}",
-    "finalise_reroute_carve", "copy_rec_to_recwork". Data addresses: "rec",
-    "rec_work", "rec_jump", "tag", "tag_alt", "bid", "basin_saddlenode",
-    "outlet", "rerouted" under each step's own name (see each template's
-    signature above); `finalise_reroute_carve` composes `bitpack`.
+    "finalise_reroute_carve", "copy_rec_to_recwork". The namespace holds the
+    data "rec", "rec_work", "rec_orig", "tag", "tag_alt", "bid",
+    "saddlenode", "outlet" and "rerouted" (see each template's signature
+    above); `finalise_reroute_carve` has the part ``bitpack``.
 
     Parameters
     ----------
@@ -486,13 +473,13 @@ def build_reroute_carve_vanilla(*, backend: str, backend_mod, bitpack, copy_fiel
         "taichi" or "quadrants".
     backend_mod
         The bound `ti`/`qd` module.
-    bitpack : FrozenGroup
-    copy_field : KernelBuilder
+    bitpack : Group
+    copy_field : Kernel
     logn : int
 
     Returns
     -------
-    tuple[RoutineBuilder, dict]
+    tuple[Sequence, dict]
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -534,9 +521,9 @@ def build_reroute_carve_vanilla(*, backend: str, backend_mod, bitpack, copy_fiel
                 rec[saddlenode[i]] = node
                 rerouted[saddlenode[i]] = 1
 
-    init_reroute_carve = KernelBuilder(init_reroute_carve_tmpl).freeze()
-    iteration_reroute_carve = KernelBuilder(iteration_reroute_carve_tmpl).freeze()
-    finalise_reroute_carve = KernelBuilder(finalise_reroute_carve_tmpl).compose("bitpack", bitpack).freeze()
+    init_reroute_carve = Kernel(init_reroute_carve_tmpl)
+    iteration_reroute_carve = Kernel(iteration_reroute_carve_tmpl)
+    finalise_reroute_carve = Kernel(finalise_reroute_carve_tmpl, bitpack=bitpack)
 
     kernels = {
         "init_reroute_carve": init_reroute_carve,
@@ -544,34 +531,32 @@ def build_reroute_carve_vanilla(*, backend: str, backend_mod, bitpack, copy_fiel
         "finalise_reroute_carve": finalise_reroute_carve,
     }
 
-    rb = RoutineBuilder()
-    rb.step("init_reroute_carve", init_reroute_carve)
-    rb.step("copy_recwork_to_rec", copy_field)
-    rb.step("copy_recwork_to_recjump", copy_field)
+    seq = Sequence()
+    seq.add("init_reroute_carve", init_reroute_carve)
+    seq.add("copy_recwork_to_rec", copy_field, src="rec_work", dst="rec")
+    seq.add("copy_recwork_to_recjump", copy_field, src="rec_work", dst="rec_orig")
     for k in range(logn + 1):
-        rb.step(f"iteration_carve_{k}", iteration_reroute_carve)
-    rb.step("finalise_reroute_carve", finalise_reroute_carve)
-    rb.step("copy_rec_to_recwork", copy_field)
+        seq.add(f"iteration_carve_{k}", iteration_reroute_carve)
+    seq.add("finalise_reroute_carve", finalise_reroute_carve)
+    seq.add("copy_rec_to_recwork", copy_field, src="rec", dst="rec_work")
 
-    return rb, kernels
+    return seq, kernels
 
 
 def build_reroute_carve_optimized(*, backend: str, backend_mod, bitpack, n_flat: int):
     """
-    carve_basins_serial KernelBuilder - one launch, one serial thread per
+    carve_basins_serial ``Kernel`` - one launch, one serial thread per
     basin walking `rec` from the saddle node to the pit reversing links,
     then saddle -> outlet.
 
     The saddle->pit walk is bounded by a `guard < n_flat` counter: distinct
     basins' chains are expected node-disjoint (so the reversals never race),
-    but the shared saddlesort's `find_saddlenode` is non-atomic on ties, and a
-    racy saddlenode can produce overlapping/non-terminating chains. The guard
-    turns that rare case into an incomplete carve (a pit survives to the next
-    round) rather than an unbounded in-kernel hang - the same bound
+    and the guard turns any case where they are not into an incomplete carve
+    (a pit survives to the next round) rather than an unbounded in-kernel hang - the same bound
     label_basins_walk already applies to its own per-thread walk. (`vanilla`'s
     pointer-jump carve is inherently bounded and needs no such guard.)
 
-    Data args (rec, basin_saddlenode, outlet). Composes `bitpack`.
+    Data args (rec, basin_saddlenode, outlet). Part ``bitpack``.
 
     Parameters
     ----------
@@ -579,13 +564,13 @@ def build_reroute_carve_optimized(*, backend: str, backend_mod, bitpack, n_flat:
         "taichi" or "quadrants".
     backend_mod
         The bound `ti`/`qd` module.
-    bitpack : FrozenGroup
+    bitpack : Group
     n_flat : int
         Walk guard bound.
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -609,12 +594,12 @@ def build_reroute_carve_optimized(*, backend: str, backend_mod, bitpack, n_flat:
                 nxt = nnxt
                 guard += 1
 
-    return KernelBuilder(carve_basins_serial_tmpl).compose("bitpack", bitpack).freeze()
+    return Kernel(carve_basins_serial_tmpl, bitpack=bitpack)
 
 
 def build_reroute_jump(*, backend: str, backend_mod, bitpack):
     """
-    reroute_jump KernelBuilder - one launch, pit points straight at the
+    reroute_jump ``Kernel`` - one launch, pit points straight at the
     outlet. Shared unchanged by both `method`s: called with the currently
     resolved receiver buffer bound to its `rec` argument, whichever buffer
     that is for a given method.
@@ -625,7 +610,7 @@ def build_reroute_jump(*, backend: str, backend_mod, bitpack):
     it - see _cupy_depressions.py's build_reroute_jump and make_depressions'
     docstring for the same note.
 
-    Data args (rec, outlet, rerouted). Composes `bitpack`.
+    Data args (rec, outlet, rerouted). Part ``bitpack``.
 
     Parameters
     ----------
@@ -633,11 +618,11 @@ def build_reroute_jump(*, backend: str, backend_mod, bitpack):
         "taichi" or "quadrants".
     backend_mod
         The bound `ti`/`qd` module.
-    bitpack : FrozenGroup
+    bitpack : Group
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -652,22 +637,21 @@ def build_reroute_jump(*, backend: str, backend_mod, bitpack):
                 rec[i - 1] = rrec
                 rerouted[i - 1] = 1
 
-    return KernelBuilder(reroute_jump_tmpl).compose("bitpack", bitpack).freeze()
+    return Kernel(reroute_jump_tmpl, bitpack=bitpack)
 
 
 def build_depression_counter(*, backend: str, backend_mod, grid):
     """
-    depression_counter KernelBuilder, data args (rec, ndep): atomic-adds 1
+    depression_counter ``Kernel``, data args (rec, ndep): atomic-adds 1
     into `ndep[None]` for every self-receiving node that cannot drain. The
     caller must reset the backing scalar Parameter to 0 (`.set(0)`) before
     each launch - this kernel only accumulates, mirroring ops.Reduce.
-    run_sum's own reset-then-launch pattern. `ndep` is wired as DATA (the raw
-    backing field, `ndep_p.handle().array`), not PARAM - a genuinely concurrent
+    run_sum's own reset-then-launch pattern. `ndep` is data (the raw
+    backing field, `ndep.handle`), not a parameter - a genuinely concurrent
     atomic accumulate needs the raw field, the same "concurrently mutated is
-    DATA by definition" classification make_accumulation's own atomic `q`
-    and ops.Reduce's own accumulators already use; PARAM access stays strict
-    get()/set_node(). Composes its own `grid` occurrence (`ctx.grid.
-    can_out(i)`).
+    data by definition" classification make_accumulation's own atomic `q`
+    and ops.Reduce's own accumulators already use; parameter access stays
+    strict get()/set_node(). Part ``grid`` (`ctx.grid.can_out(i)`).
 
     Parameters
     ----------
@@ -675,11 +659,11 @@ def build_depression_counter(*, backend: str, backend_mod, grid):
         "taichi" or "quadrants".
     backend_mod
         The bound `ti`/`qd` module.
-    grid : FrozenGroup
+    grid : Group
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -689,4 +673,4 @@ def build_depression_counter(*, backend: str, backend_mod, grid):
             if rec[i] == i and not ctx.grid.can_out(i) and not ctx.grid.nodata(i):
                 ctx.bk.atomic_add(ndep[None], 1)
 
-    return KernelBuilder(depression_counter_tmpl).compose("grid", grid).freeze()
+    return Kernel(depression_counter_tmpl, grid=grid)

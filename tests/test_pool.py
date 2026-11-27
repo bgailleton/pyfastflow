@@ -46,7 +46,7 @@ def backend(request):
 
 
 def _pool_and_f32(name):
-    from pyfastflow.core.context.backends import Backend
+    from pyfastflow.core import Backend
 
     if name == "taichi":
         from pyfastflow.core.pool.taichi_pool import TaichiPool as P

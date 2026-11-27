@@ -1,4 +1,7 @@
-"""Taichi Parameter implementation."""
+"""Taichi Parameter implementation.
+
+Author: B.G (11/2026)
+"""
 
 import taichi as ti
 

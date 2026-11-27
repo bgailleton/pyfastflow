@@ -1,17 +1,17 @@
 """CUDA templates for flow accumulation."""
 
-from ..core import HelperBuilder, KernelBuilder, SequenceBuilder, new_uid
+from ..core import new_uid
+from ..core.model import Helper, Kernel, Sequence
 
 
 def build_ping_pong_helpers():
     """
-    get_src(src, tid)/update_src(src, tid, flip) HelperBuilders - see
+    get_src(src, tid)/update_src(src, tid, flip) ``Helper`` recipes - see
     _closure_accum.py's build_ping_pong_helpers for the sign/magnitude
-    encoding and the ITER-sharing note (both apply identically here).
+    encoding and the one ``ITER`` entry (both apply identically here).
 
     """
-    get_src = HelperBuilder(
-        """
+    get_src = Helper("""
 __device__ int pf_get_src(const int* src, int tid) {
     int entry = src[tid];
     int it = $ctx.ITER.get(0)$;
@@ -19,35 +19,29 @@ __device__ int pf_get_src(const int* src, int tid) {
     if (abs(entry) == (it + 1)) flip = !flip;
     return flip;
 }
-"""
-    ).freeze()
-    update_src = HelperBuilder(
-        """
+""")
+    update_src = Helper("""
 __device__ void pf_update_src(int* src, int tid, int flip) {
     int it = $ctx.ITER.get(0)$;
     src[tid] = (flip ? 1 : -1) * (it + 1);
 }
-"""
-    ).freeze()
+""")
     return get_src, update_src
 
 
 def build_atomic(*, n_flat: int):
     """
-    Two FrozenKernels (new builder/frozen/bound stack - ../core/context/
-    builder.py, frozen.py, bound.py), data args (q,) and (rec, q): "q_init"
+    Two ``Kernel`` recipes, data args (q,) and (rec, q): "q_init"
     (q[i] = SOURCE.get(i)) must be run, and finish, before "accum" (the
     atomic descent). Two real launches rather than one, unlike the closure
-    backends' single KernelBuilder (see _closure_accum.py's build_atomic) -
+    backends' single kernel (see _closure_accum.py's build_atomic) -
     a single CUDA __global__ has no portable grid-wide barrier the way two
     consecutive top-level Taichi/Quadrants for-loops do, so without a second
     launch a thread could atomicAdd into q[j] before node j's own thread has
     run its q[j] = SOURCE.get(j) initialization.
 
-    `SOURCE` is each kernel's own wired PARAM slot (any mode) - a caller
-    binds a Parameter there, on each, after `.build()`; there is no Need
-    indirection in this stack. ``q`` remains DATA because CUDA updates it
-    with ``atomicAdd``.
+    `SOURCE` is a parameter (any mode) of the caller's namespace, read by
+    both. ``q`` is data because CUDA updates it with ``atomicAdd``.
 
     Parameters
     ----------
@@ -56,20 +50,18 @@ def build_atomic(*, n_flat: int):
     Returns
     -------
     dict
-        {"q_init": FrozenKernel, "accum": FrozenKernel}.
+        {"q_init": Kernel, "accum": Kernel}.
 
     """
     t = f"pa{new_uid()}"
     q_init = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 extern "C" __global__ void {t}_q_init(float* q) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     q[i] = $ctx.SOURCE.get(i)$;
 }}
-"""
-        , domain=n_flat).freeze()
+""", domain=n_flat)
     )
     # wi is re-read from `SOURCE`, not from q[i]: q[i] is a live accumulation
     # target every other thread may already be atomic-adding into by the
@@ -82,8 +74,7 @@ extern "C" __global__ void {t}_q_init(float* q) {{
     # accum_downstream_atomic_kernel and the closure-backend port, which
     # both re-read the weight function/Parameter directly for this reason.
     accum = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 extern "C" __global__ void {t}_accum_downstream_atomic(const int* rec, float* q) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -98,35 +89,28 @@ extern "C" __global__ void {t}_accum_downstream_atomic(const int* rec, float* q)
     }}
     atomicAdd(&q[j], wi);
 }}
-"""
-        , domain=n_flat).freeze()
+""", domain=n_flat)
     )
     return {"q_init": q_init, "accum": accum}
 
 
 def build_rake_compress(*, n_neighbours: int, logn: int, n_flat: int):
     """
-    SequenceBuilder for the rake-and-compress accumulation, plus the
-    KernelBuilders it is made of - see _closure_accum.py's build_rake_compress
+    ``Sequence`` for the rake-and-compress accumulation, plus the
+    ``Kernel`` recipes it is made of - see _closure_accum.py's build_rake_compress
     for the step sequence and the loop-vs-unroll design choice.
 
-    Unlike the closure backends, the ITER bump is a separate composed step
+    Unlike the closure backends, the ITER bump is a separate step
     ("bump_iteration", not folded into rake_compress_accum's own body): a
     single CUDA `__global__` has no guarantee that a second top-level loop
     runs strictly after the first the way two consecutive Taichi/Quadrants
-    `for` loops do, so the loop body here is `["rake_step",
+    `for` loops do, so the body of the loop "rake" is `["rake_step",
     "bump_iteration"]`, two real launches per round, mirroring build_atomic's
-    own closure/cupy split for the same reason. Composed names: "zero_init",
+    own closure/cupy split for the same reason. Step names: "zero_init",
     "reset_iteration", "q_init", "receivers_to_donors", "rake_step" (the
     rake_compress_accum kernel), "bump_iteration", "decrement_iteration",
-    "fuse_accum_buffers". PARAM addresses needing the same bound Parameter:
-    "q_init.SOURCE" (SOURCE); "reset_iteration.ITER", "rake_step.ITER" (its
-    own `share("ITER", "get_src.ITER", "update_src.ITER")` collapses its two
-    composed helpers' own ITER occurrences into this one address),
-    "bump_iteration.ITER", "decrement_iteration.ITER",
-    "fuse_accum_buffers.get_src.ITER" (ITER - five addresses; one fewer than
-    the closure backend's four plus the extra "bump_iteration.ITER" this
-    backend needs in place of the closure's folded-in bump).
+    "fuse_accum_buffers". The namespace holds the parameters ``SOURCE`` and
+    ``ITER`` (one entry for every step and helper).
 
     Every kernel here launches over an n_flat-sized index space except the
     single-thread iteration bookkeeping steps ("reset_iteration",
@@ -142,7 +126,7 @@ def build_rake_compress(*, n_neighbours: int, logn: int, n_flat: int):
 
     Returns
     -------
-    tuple[SequenceBuilder, dict]
+    tuple[Sequence, dict]
 
     """
     NN = n_neighbours
@@ -150,8 +134,7 @@ def build_rake_compress(*, n_neighbours: int, logn: int, n_flat: int):
 
     get_src, update_src = build_ping_pong_helpers()
 
-    zero_init = KernelBuilder(
-        f"""
+    zero_init = Kernel(f"""
 extern "C" __global__ void {t}_zero_init(int* ndonors, int* ndonors_alt, int* src) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -159,43 +142,38 @@ extern "C" __global__ void {t}_zero_init(int* ndonors, int* ndonors_alt, int* sr
     ndonors_alt[i] = 0;
     src[i] = 0;
 }}
-""", domain=n_flat).freeze()
-    reset_iteration = KernelBuilder(
-        f"""
+""", domain=n_flat)
+    reset_iteration = Kernel(f"""
 extern "C" __global__ void {t}_reset_iteration() {{
     $ctx.ITER.set_node(0, 0)$;
 }}
-""", domain=1, block=1).freeze()
-    decrement_iteration = KernelBuilder(
-        f"""
+""", domain=1, block=1)
+    decrement_iteration = Kernel(f"""
 extern "C" __global__ void {t}_decrement_iteration() {{
     int cur = $ctx.ITER.get(0)$;
     $ctx.ITER.set_node(0, cur - 1)$;
 }}
-""", domain=1, block=1).freeze()
+""", domain=1, block=1)
     # Unlike the closure backends (rake_compress_accum's own second
     # top-level `for` loop bumps ITER, ordered after the rake pass as a
     # separate offloaded task for free), cupy has no such guarantee inside
     # one `__global__` - a genuinely separate, single-thread launch is
     # required after every rake pass, mirroring the closure/cupy split
     # build_atomic already has for its own barrier reason.
-    bump_iteration = KernelBuilder(
-        f"""
+    bump_iteration = Kernel(f"""
 extern "C" __global__ void {t}_bump_iteration() {{
     int cur = $ctx.ITER.get(0)$;
     $ctx.ITER.set_node(0, cur + 1)$;
 }}
-""", domain=1, block=1).freeze()
-    q_init = KernelBuilder(
-        f"""
+""", domain=1, block=1)
+    q_init = Kernel(f"""
 extern "C" __global__ void {t}_q_init(float* q) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     q[i] = $ctx.SOURCE.get(i)$;
 }}
-""", domain=n_flat).freeze()
-    receivers_to_donors = KernelBuilder(
-        f"""
+""", domain=n_flat)
+    receivers_to_donors = Kernel(f"""
 extern "C" __global__ void {t}_receivers_to_donors(const int* rec, int* donors, int* ndonors) {{
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= {n_flat}) return;
@@ -205,10 +183,9 @@ extern "C" __global__ void {t}_receivers_to_donors(const int* rec, int* donors, 
         donors[rcv * {NN} + old_val] = tid;
     }}
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     rake_compress_accum = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 extern "C" __global__ void {t}_rake_compress_accum(int* donors, int* ndonors, float* q, int* src,
                                          int* donors_alt, int* ndonors_alt, float* q_alt) {{
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -269,16 +246,10 @@ extern "C" __global__ void {t}_rake_compress_accum(int* donors, int* ndonors, fl
         $ctx.update_src(src, tid, flip)$;
     }}
 }}
-""", domain=n_flat)
-        .param("ITER")
-        .compose("get_src", get_src)
-        .compose("update_src", update_src)
-        .share("ITER", "get_src.ITER", "update_src.ITER")
-        .freeze()
+""", domain=n_flat, get_src=get_src, update_src=update_src)
     )
     fuse_accum_buffers = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 extern "C" __global__ void {t}_fuse_accum_buffers(float* q, int* src, float* q_alt) {{
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= {n_flat}) return;
@@ -286,9 +257,7 @@ extern "C" __global__ void {t}_fuse_accum_buffers(float* q, int* src, float* q_a
         q[tid] = q_alt[tid];
     }}
 }}
-""", domain=n_flat)
-        .compose("get_src", get_src)
-        .freeze()
+""", domain=n_flat, get_src=get_src)
     )
 
     kernels = {
@@ -302,33 +271,20 @@ extern "C" __global__ void {t}_fuse_accum_buffers(float* q, int* src, float* q_a
         "fuse_accum_buffers": fuse_accum_buffers,
     }
 
-    sb = SequenceBuilder()
-    sb.add("zero_init", zero_init)
-    sb.add("reset_iteration", reset_iteration)
-    sb.add("q_init", q_init)
-    sb.add("receivers_to_donors", receivers_to_donors)
-    sb.add("rake_step", rake_compress_accum)
-    sb.add("bump_iteration", bump_iteration)
-    sb.add("decrement_iteration", decrement_iteration)
-    sb.add("fuse_accum_buffers", fuse_accum_buffers)
-
-    sb.step("zero_init")
-    sb.step("reset_iteration")
-    sb.step("q_init")
-    sb.step("receivers_to_donors")
-    sb.loop(body=["rake_step", "bump_iteration"], max_times=logn + 1)
-    sb.step("decrement_iteration")
-    sb.step("fuse_accum_buffers")
-
-    return sb, kernels
+    body = Sequence().add("rake_step", rake_compress_accum).add("bump_iteration", bump_iteration)
+    seq = (Sequence().add("zero_init", zero_init).add("reset_iteration", reset_iteration)
+           .add("q_init", q_init).add("receivers_to_donors", receivers_to_donors)
+           .loop("rake", body, logn + 1)
+           .add("decrement_iteration", decrement_iteration).add("fuse_accum_buffers", fuse_accum_buffers))
+    return seq, kernels
 
 
 def build_pointer_jump_push(*, rounds: int, n_flat: int):
     """
-    SequenceBuilder for the pointer-jump-push accumulation, plus the
-    KernelBuilders it is made of - see _closure_accum.py's
+    ``Sequence`` for the pointer-jump-push accumulation, plus the
+    ``Kernel`` recipes it is made of - see _closure_accum.py's
     build_pointer_jump_push for the step sequence, retirement rule and the
-    two-address ping-pong shape (identical composed names/addresses here).
+    renamed ping-pong (identical namespace names here).
 
     Unlike the closure backend's single accum_pointer_jump_push_step (two
     consecutive top-level `for` loops give the copy-then-push barrier for
@@ -338,10 +294,10 @@ def build_pointer_jump_push(*, rounds: int, n_flat: int):
     different block, so only a real launch boundary guarantees the q_next
     copy has landed everywhere before any atomicAdd into it (mirrors
     _cupy_receivers.py's build_atomic q_init/accum split for the same
-    reason). Each occurrence therefore composes two names, not one: "step_a"
-    is ("step_a_copy", "step_a_core") and "step_b" is ("step_b_copy",
-    "step_b_core"), both pairs referenced together in the loop body so a
-    round is always copy-then-core, for both directions.
+    reason). Each occurrence is therefore two steps, not one: "step_a" is
+    ("step_a_copy", "step_a_core") and "step_b" is ("step_b_copy",
+    "step_b_core"), both pairs in the loop body so a round is always
+    copy-then-core, for both directions.
 
     Parameters
     ----------
@@ -351,37 +307,33 @@ def build_pointer_jump_push(*, rounds: int, n_flat: int):
 
     Returns
     -------
-    tuple[SequenceBuilder, dict]
+    tuple[Sequence, dict]
 
     """
     t = f"pj{new_uid()}"
-    q_init = KernelBuilder(
-        f"""
+    q_init = Kernel(f"""
 extern "C" __global__ void {t}_q_init(float* q) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     q[i] = $ctx.SOURCE.get(i)$;
 }}
-""", domain=n_flat).freeze()
-    copy_rec_to_work = KernelBuilder(
-        f"""
+""", domain=n_flat)
+    copy_rec_to_work = Kernel(f"""
 extern "C" __global__ void {t}_copy_rec_to_work(const int* rec, int* work) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     work[i] = rec[i];
 }}
-""", domain=n_flat).freeze()
-    step_copy = KernelBuilder(
-        f"""
+""", domain=n_flat)
+    step_copy = Kernel(f"""
 extern "C" __global__ void {t}_step_copy(const float* q_curr, float* q_next) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     q_next[i] = q_curr[i];
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     step_core = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 extern "C" __global__ void {t}_step_core(const int* rec_curr, int* rec_next, const float* q_curr, float* q_next) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -396,7 +348,7 @@ extern "C" __global__ void {t}_step_core(const int* rec_curr, int* rec_next, con
         rec_next[i] = (grandparent == parent) ? i : grandparent;
     }}
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
 
     kernels = {
@@ -406,19 +358,10 @@ extern "C" __global__ void {t}_step_core(const int* rec_curr, int* rec_next, con
         "accum_pointer_jump_push_step_core": step_core,
     }
 
-    sb = SequenceBuilder()
-    sb.add("q_init", q_init)
-    sb.add("copy_rec_to_work", copy_rec_to_work)
-    sb.add("step_a_copy", step_copy)
-    sb.add("step_a_core", step_core)
-    sb.add("step_b_copy", step_copy)
-    sb.add("step_b_core", step_core)
-
-    sb.step("q_init")
-    sb.step("copy_rec_to_work")
-    sb.loop(
-        body=["step_a_copy", "step_a_core", "step_b_copy", "step_b_core"],
-        max_times=rounds // 2,
-    )
-
-    return sb, kernels
+    body = (Sequence()
+            .add("step_a_copy", step_copy, q_curr="q", q_next="q_work")
+            .add("step_a_core", step_core, rec_curr="work", rec_next="work2", q_curr="q", q_next="q_work")
+            .add("step_b_copy", step_copy, q_curr="q_work", q_next="q")
+            .add("step_b_core", step_core, rec_curr="work2", rec_next="work", q_curr="q_work", q_next="q"))
+    seq = Sequence().add("q_init", q_init).add("copy_rec_to_work", copy_rec_to_work).loop("rounds", body, rounds // 2)
+    return seq, kernels

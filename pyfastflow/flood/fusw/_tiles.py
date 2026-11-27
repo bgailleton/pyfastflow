@@ -44,6 +44,7 @@ Use: ``FuswProgram(..., tiles=True, time_stepping="local")``, set ``z``,
 Author: B.G (11/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 import cupy as cp
 
 from ._common import K_CFL_ERROR, mean_flux, periodic, tile_geometry
@@ -56,16 +57,16 @@ class TileSchedule:
         config = fusw._config
         geo = tile_geometry(config)
         if geo is None:
-            raise ValueError("TileSchedule needs a FuswProgram with tiles=True")
+            raise ArgumentError("TileSchedule needs a FuswProgram with tiles=True")
         if int(config["order"]) == 2 and not mean_flux(config):
-            raise ValueError("TileSchedule: order 2 needs mass_flux_mean=True (or edges)")
+            raise ArgumentError("TileSchedule: order 2 needs mass_flux_mean=True (or edges)")
         if config["infiltration"] != "none":
-            raise ValueError("TileSchedule: not available with infiltration")
+            raise ArgumentError("TileSchedule: not available with infiltration")
         if int(check) < 1:
-            raise ValueError("TileSchedule: check must be >= 1")
+            raise ArgumentError("TileSchedule: check must be >= 1")
         self.net = config["tile_change"] == "net"
         if self.net and int(window) < int(check):
-            raise ValueError("TileSchedule: window must be >= check")
+            raise ArgumentError("TileSchedule: window must be >= check")
         self.fusw, self.tau, self.check, self.window = fusw, float(tau), int(check), int(window)
         self.ty, self.tx = geo[1], geo[2]
         self._px, self._py = periodic(config)

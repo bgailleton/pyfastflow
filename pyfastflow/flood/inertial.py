@@ -31,11 +31,11 @@ refreshes the tiles before its first step, so edits to ``h``, the masks or the
 sources between calls are picked up; links edited by hand are not.
 ``active_tiles()`` returns the active fraction.
 
-Author: B.G (10/2026)
+Author: B.G (11/2026)
 """
 
-from pyfastflow.core import Backend, KernelBuilder
-from pyfastflow.core.context.program import Dim, ProgramBuilder
+from pyfastflow.core.context.errors import ArgumentError
+from pyfastflow.core.model import Dim, Kernel, Model, Sequence
 from pyfastflow.grid import make_grid_group, make_grid_parameters
 from pyfastflow.grid._mask import GridMaskAccessor
 
@@ -44,25 +44,14 @@ TILE_W, TILE_H = 32, 8   # sparse tile, one 256-thread block
 TILE_MARGIN = 8          # cells from a live cell kept active (<= TILE_H)
 
 
-def _cupy_only(be: Backend) -> None:
+def _cupy_only(be) -> None:
     if be.name != "cupy":
-        raise ValueError(f"InertialFloodProgram is cupy-only, got {be.name!r}")
+        raise ArgumentError(f"InertialFloodProgram is cupy-only, got {be.name!r}")
 
 
-def _grid_plan(frozen, values):
-    """Bind grid leaves by their exact paths and local values by leaf name."""
-    bound = frozen.build()
-    try:
-        plan = {}
-        for address in bound.addresses():
-            name = ".".join(address)
-            if len(address) >= 2 and address[-2] == "grid":
-                plan[name] = "grid"
-            elif address[-1] in values:
-                plan[name] = values[address[-1]]
-        return plan
-    finally:
-        bound.close()
+def _NOOP(name):
+    """An empty one-thread kernel, the stage of a feature that is off."""
+    return Kernel(f'extern "C" __global__ void {name}() {{}}', domain=1)
 
 
 def _diagonal_shape(config):
@@ -142,15 +131,14 @@ def _launch(config):
             dict(domain=tx * ty * TILE_W * TILE_H, block=TILE_W * TILE_H))
 
 
-def _reset_factory(be: Backend, _bundles, config):
-    _cupy_only(be)
+def _reset_factory(be, view, config):
     nx, ny = int(config["nx"]), int(config["ny"])
     n = nx * ny
     nqx, nqy = ny * (nx + 1), (ny + 1) * nx
     diagonal = config["topology"] == "D8"
     args = ", float* qxy, float* qyx" if diagonal else ""
     clear_diagonal = f"if (i < {n}) qxy[i] = qyx[i] = 0.0f;" if diagonal else ""
-    return KernelBuilder(
+    return Kernel(
         f'''extern "C" __global__ void inertial_reset(
                 float* h, float* qx, float* qy{args}) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -160,17 +148,16 @@ def _reset_factory(be: Backend, _bundles, config):
             {clear_diagonal}
         }}''',
         domain=max(n, nqx, nqy),
-    ).freeze()
+    )
 
 
-def _flux_factory(be: Backend, bundles, config):
+def _flux_factory(be, view, config):
     """Build the unfiltered Bates link update.
 
     Regulated variants write this provisional field to the existing ``*_reg``
     buffers.  A subsequent pass may smooth whole provisional link values, so
     the pressure-gradient and friction terms always remain a Bates update.
     """
-    _cupy_only(be)
     nx, ny = int(config["nx"]), int(config["ny"])
     n = nx * ny
     tile_arg, prologue, launch = _launch(config)
@@ -215,7 +202,7 @@ def _flux_factory(be: Backend, bundles, config):
                     ? boundary_flux : 0.0f;
             }}''' if d8 else ""
     inactive_clear = f"{qxy_out}[i] = {qyx_out}[i] = 0.0f;" if d8 else ""
-    return KernelBuilder(
+    return Kernel(
         f'''__device__ __forceinline__ float inertial_update(
                 float q_old, float h_a, float h_b,
                 float z_a, float z_b,
@@ -291,11 +278,11 @@ def _flux_factory(be: Backend, bundles, config):
             }}
             {diagonal_update}
         }}''',
-        **launch,
-    ).compose("grid", bundles["grid"]).freeze()
+        **launch, grid=view["grid"],
+    )
 
 
-def _regulate_flux_factory(be: Backend, bundles, config):
+def _regulate_flux_factory(be, view, config):
     """Optionally filter complete provisional link fluxes before continuity.
 
     ``q_upwind``/``q_centered`` weight the provisional link against its two
@@ -311,14 +298,10 @@ def _regulate_flux_factory(be: Backend, bundles, config):
     cell on its far side) is replaced by the link itself, so walls do not
     damp the links next to them.
 
-    Author: B.G (09/2026)
+    Author: B.G (11/2026)
     """
-    _cupy_only(be)
     if config["regulator"] == "bates":
-        return KernelBuilder(
-            'extern "C" __global__ void inertial_regulate_flux() {}', domain=1,
-        ).freeze()
-
+        return _NOOP("inertial_regulate_flux")
     nx, ny = int(config["nx"]), int(config["ny"])
     n = nx * ny
     tile_arg, prologue, launch = _launch(config)
@@ -376,7 +359,7 @@ def _regulate_flux_factory(be: Backend, bundles, config):
                     {theta_yx}, {regulator_mode})
                 : qyx_reg[i];''' if d8 else ""
     inactive_clear = "qxy[i] = qyx[i] = 0.0f;" if d8 else ""
-    return KernelBuilder(
+    return Kernel(
         f'''__device__ __forceinline__ float inertial_filter(
                 float q, float q_previous, float q_next, float theta,
                 int regulator_mode) {{
@@ -436,12 +419,11 @@ def _regulate_flux_factory(be: Backend, bundles, config):
             if (y == {ny - 1}) qy[fy + {nx}] = qy_reg[fy + {nx}];
             {diagonal_update}
         }}''',
-        **launch,
-    ).compose("grid", bundles["grid"]).freeze()
+        **launch, grid=view["grid"],
+    )
 
 
-def _depth_factory(be: Backend, bundles, config):
-    _cupy_only(be)
+def _depth_factory(be, view, config):
     nx, ny = int(config["nx"]), int(config["ny"])
     n = nx * ny
     tile_arg, prologue, launch = _launch(config)
@@ -471,7 +453,7 @@ def _depth_factory(be: Backend, bundles, config):
             float q_nw = nw >= 0 ? qxy[nw] : 0.0f;
             float q_ne = ne >= 0 ? qyx[ne] : 0.0f;
             divergence += 0.5f * dx * (q_nw + q_ne - qxy[i] - qyx[i]);''' if d8 else ""
-    return KernelBuilder(
+    return Kernel(
         f'''extern "C" __global__ void inertial_update_depth(
                 float* h, const float* qx, const float* qy{diagonal_args}{inlet_args}{tile_arg}) {{
             {prologue}
@@ -503,27 +485,24 @@ def _depth_factory(be: Backend, bundles, config):
             h[i] = fmaxf(h_new, $ctx.min_depth.get(0)$);
             {outlet_constraint}
         }}''',
-        **launch,
-    ).compose("grid", bundles["grid"]).freeze()
+        **launch, grid=view["grid"],
+    )
 
 
-def _apply_inlet_factory(be: Backend, bundles, config):
+def _apply_inlet_factory(be, view, config):
     """Stamp the prescribed inlet fluxes onto every face touching a band (inlet)
     cell, AFTER the flux + regulator passes and BEFORE continuity, so the depth
     update sees exactly the parent's qx/qy across the band. No-op when inlet is
     off. This is the per-face fixed-flux inlet BC: a band cell contributes its
     parent-computed momentum to the child, nothing else."""
-    _cupy_only(be)
     if not config["inlet"]:
-        return KernelBuilder(
-            'extern "C" __global__ void inertial_apply_inlet() {}', domain=1,
-        ).freeze()
+        return _NOOP("inertial_apply_inlet")
     nx, ny = int(config["nx"]), int(config["ny"])
     n = nx * ny
     tile_arg, prologue, launch = _launch(config)
     d8 = config["topology"] == "D8"
     left_k, up_k = (3, 1) if d8 else (1, 0)
-    return KernelBuilder(
+    return Kernel(
         f'''extern "C" __global__ void inertial_apply_inlet(
                 float* qx, float* qy, const float* qx_fix, const float* qy_fix,
                 const float* inlet_mask, const float* flux_mask{tile_arg}) {{
@@ -546,21 +525,18 @@ def _apply_inlet_factory(be: Backend, bundles, config):
             if (me || nbc) qy[fy] = qy_fix[fy];
             if (me && y == {ny - 1}) qy[fy + {nx}] = qy_fix[fy + {nx}];
         }}''',
-        **launch,
-    ).compose("grid", bundles["grid"]).freeze()
+        **launch, grid=view["grid"],
+    )
 
 
-def _flag_tiles_factory(be: Backend, bundles, config):
+def _flag_tiles_factory(be, view, config):
     """Write ``tile_live``: 1 for a tile holding a live cell (see module
     docstring). Scans every tile. No-op unless sparse.
 
-    Author: B.G (10/2026)
+    Author: B.G (11/2026)
     """
-    _cupy_only(be)
     if not config["sparse"]:
-        return KernelBuilder(
-            'extern "C" __global__ void inertial_flag_tiles() {}', domain=1,
-        ).freeze()
+        return _NOOP("inertial_flag_tiles")
     nx, ny = int(config["nx"]), int(config["ny"])
     tx, ty = _tiles(config)
     inlet = config["inlet"]
@@ -570,7 +546,7 @@ def _flag_tiles_factory(be: Backend, bundles, config):
     outlet_depth = config["outlet_depth"]
     outlet_live = (f"hi != {float(outlet_depth):.9e}f" if outlet_depth is not None
                    else "$ctx.outlet_discharge.get(0)$ != 0.0f")
-    return KernelBuilder(
+    return Kernel(
         f'''extern "C" __global__ void inertial_flag_tiles(
                 const float* h{inlet_args}, unsigned char* tile_live) {{
             int x = (blockIdx.x % {tx}) * {TILE_W} + threadIdx.x % {TILE_W};
@@ -596,23 +572,21 @@ def _flag_tiles_factory(be: Backend, bundles, config):
             if (threadIdx.x == 0) tile_live[blockIdx.x] = (unsigned char)(live != 0);
         }}''',
         domain=tx * ty * TILE_W * TILE_H, block=TILE_W * TILE_H,
-    ).compose("grid", bundles["grid"]).freeze()
+        grid=view["grid"],
+    )
 
 
-def _dilate_tiles_factory(be: Backend, _bundles, config):
+def _dilate_tiles_factory(be, view, config):
     """Write ``tile_active``: 1 for a tile within ``TILE_MARGIN`` cells of a
     live tile (wrapping on periodic edges). A tile going from active to
     inactive zeroes the links its cells own (west, north, the east/south
     domain-edge links, the diagonals and the provisional copies). No-op
     unless sparse.
 
-    Author: B.G (10/2026)
+    Author: B.G (11/2026)
     """
-    _cupy_only(be)
     if not config["sparse"]:
-        return KernelBuilder(
-            'extern "C" __global__ void inertial_dilate_tiles() {}', domain=1,
-        ).freeze()
+        return _NOOP("inertial_dilate_tiles")
     nx, ny = int(config["nx"]), int(config["ny"])
     tx, ty = _tiles(config)
     d8 = config["topology"] == "D8"
@@ -633,7 +607,7 @@ def _dilate_tiles_factory(be: Backend, _bundles, config):
             clear.append(f"{name}[i] = 0.0f;")
     clear = "\n                    ".join(clear)
     m = TILE_MARGIN
-    return KernelBuilder(
+    return Kernel(
         f'''extern "C" __global__ void inertial_dilate_tiles(
                 const unsigned char* tile_live, unsigned char* tile_active{args}) {{
             __shared__ int keep;
@@ -685,11 +659,33 @@ def _dilate_tiles_factory(be: Backend, _bundles, config):
             if (threadIdx.x == 0) tile_active[tile] = (unsigned char)keep;
         }}''',
         domain=tx * ty * TILE_W * TILE_H, block=TILE_W * TILE_H,
-    ).freeze()
+    )
 
 
-def build_inertial_flood_program() -> type:
-    """Build a compact D4/D8 local-inertia flood program for CuPy.
+def _step_factory(be, view, config):
+    """Flux, regulator, inlet stamp, depth (the regulator and the stamp are empty kernels when off)."""
+    seq = Sequence()
+    for name, factory in (("update_flux", _flux_factory), ("regulate_flux", _regulate_flux_factory),
+                          ("apply_inlet", _apply_inlet_factory), ("update_depth", _depth_factory)):
+        seq.add(name, factory(be, view, config))
+    return seq
+
+
+def _grid_structure(be, *, topology, boundary, outlet, nodata, **_):
+    _cupy_only(be)
+    return make_grid_group(be, topology=topology, boundary=boundary,
+                                 outlet=outlet, nodata=nodata)
+
+
+def _grid_parameters(be, pool, *, nx, ny, dx, topology, outlet, nodata, **_):
+    if float(dx) <= 0.0:
+        raise ArgumentError("InertialFloodProgram requires dx > 0")
+    return make_grid_parameters(be, pool, nx, ny, dx, topology=topology,
+                                outlet=outlet, nodata=nodata)
+
+
+class InertialFloodProgram(Model):
+    """Compact D4/D8 local-inertia flood program for CuPy.
 
     ``boundary``, ``outlet``, and ``nodata`` use the shared grid conventions.
     ``outlet_depth`` is an optional constant Dirichlet water depth applied to
@@ -709,140 +705,66 @@ def build_inertial_flood_program() -> type:
     ``outlet='mask'``. ``top_inflow`` is a uniform m3/s source applied only
     to active cells in the top row. All three are zero by default.
     ``sparse`` skips tiles without water (see the module docstring); the
-    result matches the dense run.
+    result matches the dense run. ``inlet`` adds per-face fixed-flux inlet
+    fields: band cells (``inlet_mask``) hold their depth (``inlet_depth``)
+    and every face touching a band or ``flux_mask`` cell carries the
+    prescribed ``qx_fix`` / ``qy_fix``.
+
+    Author: B.G (11/2026)
     """
-    b = ProgramBuilder("InertialFloodProgram")
-    b.dim("ny").dim("nx")
-    b.config("ny").config("nx").config("dx", default=1.0)
-    b.config("topology", choices=("D4", "D8"), default="D4")
-    b.config("boundary", choices=("normal", "periodic_EW", "periodic_NS"),
-             default="normal")
-    b.config("outlet", choices=("edge", "mask"), default="edge")
-    b.config("nodata", choices=(False, True), default=False)
-    b.config("outlet_depth", default=None)
-    b.config("regulator",
-             choices=("bates", "q_upwind", "q_centered", "s_upwind", "s_centered"),
-             default="bates")
-    # per-face fixed-flux inlet BC: band cells whose faces carry a prescribed
-    # qx/qy (e.g. an already-solved upstream tile's flux) and whose depth is held.
-    b.config("inlet", choices=(False, True), default=False)
-    # skip tiles without water (see the module docstring)
-    b.config("sparse", choices=(False, True), default=False)
 
-    shape = (Dim("ny"), Dim("nx"))
-    b.param("dt", "scalar", "f32", value=1.0e-3)
-    b.param("rainfall", "auto", "f32", value=0.0, shape=shape)
-    b.param("manning", "scalar", "f32", value=0.033)
-    b.param("gravity", "scalar", "f32", value=9.81)
-    b.param("froude_limit", "scalar", value=1.0, dtype="f32")
-    b.param("transfer_fraction", "scalar", "f32", value=0.2)
-    b.param("regulator_theta", "scalar", "f32", value=0.9)
-    b.param("min_flow_depth", "scalar", "f32", value=1.0e-4)
-    b.param("min_depth", "scalar", "f32", value=0.0)
-    b.param("boundary_flux", "scalar", "f32", value=0.0)
-    b.param("outlet_discharge", "scalar", "f32", value=0.0)
-    b.param("top_inflow", "scalar", "f32", value=0.0)
+    @classmethod
+    def declare(cls, d):
+        d.dim("ny").dim("nx")
+        d.config("ny").config("nx").config("dx", default=1.0)
+        d.config("topology", choices=("D4", "D8"), default="D4")
+        d.config("boundary", choices=("normal", "periodic_EW", "periodic_NS"), default="normal")
+        d.config("outlet", choices=("edge", "mask"), default="edge")
+        d.config("nodata", choices=(False, True), default=False)
+        d.config("outlet_depth", default=None)
+        d.config("regulator", choices=("bates", "q_upwind", "q_centered", "s_upwind", "s_centered"),
+                 default="bates")
+        d.config("inlet", choices=(False, True), default=False)
+        d.config("sparse", choices=(False, True), default=False)
 
-    b.data("z", "f32", shape, role="input", shape_source=True)
-    b.data("h", "f32", shape, role="state")
-    b.data("qx", "f32", (Dim("ny"), Dim("nx") + 1), role="state")
-    b.data("qy", "f32", (Dim("ny") + 1, Dim("nx")), role="state")
-    b.data("qxy", "f32", _diagonal_shape, role="state")
-    b.data("qyx", "f32", _diagonal_shape, role="state")
-    b.data("qx_reg", "f32", _regulated_qx_shape, role="internal")
-    b.data("qy_reg", "f32", _regulated_qy_shape, role="internal")
-    b.data("qxy_reg", "f32", _regulated_diagonal_shape, role="internal")
-    b.data("qyx_reg", "f32", _regulated_diagonal_shape, role="internal")
-    # inlet BC fields (allocated only when inlet=True): band mask, held depth,
-    # and the prescribed staggered face fluxes.
-    b.data("inlet_mask", "f32", _inlet_cell_shape, role="input")
-    b.data("inlet_depth", "f32", _inlet_cell_shape, role="input")
-    b.data("qx_fix", "f32", _inlet_qx_shape, role="input")
-    b.data("qy_fix", "f32", _inlet_qy_shape, role="input")
-    # lateral-source mask: faces get their prescribed flux stamped like the band,
-    # but the depth is NOT held (it relaxes from a Manning warm-start seed).
-    b.data("flux_mask", "f32", _inlet_cell_shape, role="input")
-    b.data("tile_live", "u8", _tile_shape, role="internal")
-    b.data("tile_active", "u8", _tile_shape, role="internal")
+        shape = (Dim("ny"), Dim("nx"))
+        d.param("dt", "scalar", "f32", value=1.0e-3)
+        d.param("rainfall", "auto", "f32", value=0.0, shape=shape)
+        for name, value in (("manning", 0.033), ("gravity", 9.81), ("froude_limit", 1.0),
+                            ("transfer_fraction", 0.2), ("regulator_theta", 0.9),
+                            ("min_flow_depth", 1.0e-4), ("min_depth", 0.0),
+                            ("boundary_flux", 0.0), ("outlet_discharge", 0.0), ("top_inflow", 0.0)):
+            d.param(name, "scalar", "f32", value=value)
 
-    def grid_structure(be, *, topology, boundary, outlet, nodata, **_):
-        _cupy_only(be)
-        return make_grid_group(be, topology=topology, boundary=boundary,
-                               outlet=outlet, nodata=nodata)
+        d.data("z", "f32", shape, role="input", shape_source=True)
+        d.data("h", "f32", shape, role="state")
+        d.data("qx", "f32", (Dim("ny"), Dim("nx") + 1), role="state")
+        d.data("qy", "f32", (Dim("ny") + 1, Dim("nx")), role="state")
+        d.data("qxy", "f32", _diagonal_shape, role="state")
+        d.data("qyx", "f32", _diagonal_shape, role="state")
+        d.data("qx_reg", "f32", _regulated_qx_shape, role="internal")
+        d.data("qy_reg", "f32", _regulated_qy_shape, role="internal")
+        d.data("qxy_reg", "f32", _regulated_diagonal_shape, role="internal")
+        d.data("qyx_reg", "f32", _regulated_diagonal_shape, role="internal")
+        # inlet fields (allocated only when inlet=True): band mask, held depth,
+        # prescribed staggered face fluxes, and the lateral-source mask (faces
+        # stamped like the band, depth free to relax from its Manning seed).
+        d.data("inlet_mask", "f32", _inlet_cell_shape, role="input")
+        d.data("inlet_depth", "f32", _inlet_cell_shape, role="input")
+        d.data("qx_fix", "f32", _inlet_qx_shape, role="input")
+        d.data("qy_fix", "f32", _inlet_qy_shape, role="input")
+        d.data("flux_mask", "f32", _inlet_cell_shape, role="input")
+        d.data("tile_live", "u8", _tile_shape, role="internal")
+        d.data("tile_active", "u8", _tile_shape, role="internal")
 
-    def grid_parameters(be, pool, *, nx, ny, dx, topology, outlet, nodata, **_):
-        if float(dx) <= 0.0:
-            raise ValueError("InertialFloodProgram requires dx > 0")
-        return make_grid_parameters(be, pool, nx, ny, dx, topology=topology,
-                                    outlet=outlet, nodata=nodata)
+        d.group("grid", _grid_structure, _grid_parameters)
+        d.sequence("reset", _reset_factory)
+        d.sequence("_flag_tiles", _flag_tiles_factory)
+        d.sequence("_dilate_tiles", _dilate_tiles_factory)
+        d.sequence("_step", _step_factory)
 
-    b.bundle("grid", grid_structure, grid_parameters, dims=("nx", "ny"),
-             config=("dx", "topology", "boundary", "outlet", "nodata"))
-
-    reset_values = {"h": "h", "qx": "qx", "qy": "qy", "qxy": "qxy", "qyx": "qyx"}
-    flux_values = {
-        "tile_active": "tile_active",
-        "z": "z", "h": "h", "qx": "qx", "qy": "qy", "qxy": "qxy", "qyx": "qyx",
-        "qx_reg": "qx_reg", "qy_reg": "qy_reg", "qxy_reg": "qxy_reg", "qyx_reg": "qyx_reg",
-        "dt": "dt", "gravity": "gravity", "manning": "manning",
-        "froude_limit": "froude_limit", "transfer_fraction": "transfer_fraction",
-        "min_flow_depth": "min_flow_depth", "boundary_flux": "boundary_flux",
-    }
-    depth_values = {
-        "tile_active": "tile_active",
-        "h": "h", "qx": "qx", "qy": "qy", "qxy": "qxy", "qyx": "qyx",
-        "qx_reg": "qx_reg", "qy_reg": "qy_reg", "qxy_reg": "qxy_reg", "qyx_reg": "qyx_reg",
-        "dt": "dt", "rainfall": "rainfall", "min_depth": "min_depth",
-        "outlet_discharge": "outlet_discharge", "top_inflow": "top_inflow",
-        "inlet_mask": "inlet_mask", "inlet_depth": "inlet_depth",
-    }
-    regulate_values = {
-        "tile_active": "tile_active",
-        "qx": "qx", "qy": "qy", "qxy": "qxy", "qyx": "qyx",
-        "qx_reg": "qx_reg", "qy_reg": "qy_reg", "qxy_reg": "qxy_reg", "qyx_reg": "qyx_reg",
-        "regulator_theta": "regulator_theta",
-        "h": "h", "dt": "dt", "gravity": "gravity",
-    }
-    apply_inlet_values = {
-        "tile_active": "tile_active",
-        "qx": "qx", "qy": "qy", "qx_fix": "qx_fix", "qy_fix": "qy_fix",
-        "inlet_mask": "inlet_mask", "flux_mask": "flux_mask",
-    }
-    flag_values = {
-        "h": "h", "inlet_mask": "inlet_mask", "flux_mask": "flux_mask",
-        "tile_live": "tile_live", "min_flow_depth": "min_flow_depth",
-        "min_depth": "min_depth", "rainfall": "rainfall",
-        "top_inflow": "top_inflow", "outlet_discharge": "outlet_discharge",
-        "boundary_flux": "boundary_flux",
-    }
-    dilate_values = {
-        "tile_live": "tile_live", "tile_active": "tile_active",
-        "qx": "qx", "qy": "qy", "qxy": "qxy", "qyx": "qyx",
-        "qx_reg": "qx_reg", "qy_reg": "qy_reg", "qxy_reg": "qxy_reg", "qyx_reg": "qyx_reg",
-    }
-    b.add("_flag_tiles", _flag_tiles_factory,
-          bind=lambda f, be: _grid_plan(f, flag_values))
-    b.add("_dilate_tiles", _dilate_tiles_factory,
-          bind=lambda f, be: _grid_plan(f, dilate_values))
-    for topology in ("D4", "D8"):
-        b.add(f"reset_{topology}", _reset_factory,
-              bind=lambda f, be, values=reset_values: _grid_plan(f, values))
-        b.add(f"update_flux_{topology}", _flux_factory,
-              bind=lambda f, be, values=flux_values: _grid_plan(f, values))
-        b.add(f"update_depth_{topology}", _depth_factory,
-              bind=lambda f, be, values=depth_values: _grid_plan(f, values))
-        b.add(f"regulate_flux_{topology}", _regulate_flux_factory,
-              bind=lambda f, be, values=regulate_values: _grid_plan(f, values))
-        b.add(f"apply_inlet_{topology}", _apply_inlet_factory,
-              bind=lambda f, be, values=apply_inlet_values: _grid_plan(f, values))
-    b.dispatch("reset", on="topology", cases={"D4": "reset_D4", "D8": "reset_D8"})
-    b.dispatch("update_flux", on="topology", cases={"D4": "update_flux_D4", "D8": "update_flux_D8"})
-    b.dispatch("update_depth", on="topology", cases={"D4": "update_depth_D4", "D8": "update_depth_D8"})
-    b.dispatch("regulate_flux", on="topology", cases={"D4": "regulate_flux_D4", "D8": "regulate_flux_D8"})
-    b.dispatch("apply_inlet", on="topology", cases={"D4": "apply_inlet_D4", "D8": "apply_inlet_D8"})
-    b.pipeline("_step", ("update_flux", "regulate_flux", "apply_inlet", "update_depth"))
-
-    program = b.freeze()
+    outlet_mask = property(lambda self: GridMaskAccessor(self, "OUTLET_MASK", "outlet='mask'"))
+    nodata_mask = property(lambda self: GridMaskAccessor(self, "NODATA_MASK", "nodata=True"))
 
     def refresh_tiles(self):
         """Recompute the active tiles from the current state (sparse only)."""
@@ -850,7 +772,7 @@ def build_inertial_flood_program() -> type:
             # every tile counts as active once, so the first refresh zeroes
             # the links of the tiles it leaves inactive
             self._handle("tile_active").array.fill(1)
-            object.__setattr__(self, "_tiles_ready", True)
+            self._tiles_ready = True
         self._flag_tiles()
         self._dilate_tiles()
 
@@ -868,21 +790,13 @@ def build_inertial_flood_program() -> type:
     def active_tiles(self):
         """Fraction of active tiles after the last refresh (sparse only)."""
         if not self.sparse:
-            raise ValueError("active_tiles() requires sparse=True")
+            raise ArgumentError("active_tiles() requires sparse=True")
         return float(self._handle("tile_active").array.mean())
 
-    program.refresh_tiles = refresh_tiles
-    program.step = step
-    program.active_tiles = active_tiles
-    program.outlet_mask = property(
-        lambda self: GridMaskAccessor(self, "OUTLET_MASK", "outlet='mask'"),
-    )
-    program.nodata_mask = property(
-        lambda self: GridMaskAccessor(self, "NODATA_MASK", "nodata=True"),
-    )
-    return program
 
+def build_inertial_flood_program() -> type:
+    """The InertialFloodProgram class."""
+    return InertialFloodProgram
 
-InertialFloodProgram = build_inertial_flood_program()
 
 __all__ = ["InertialFloodProgram", "build_inertial_flood_program"]

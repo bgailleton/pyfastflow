@@ -1,11 +1,12 @@
 """CUDA epsilon reconstruction helpers for filled-surface routing."""
 
-from ..core import FrozenKernel, KernelBuilder, new_uid
+from ..core import new_uid
+from ..core.model import Kernel
 
 
-def build_hops_init(*, n_flat: int) -> FrozenKernel:
+def build_hops_init(*, n_flat: int) -> Kernel:
     """
-    hops_init FrozenKernel, data args (parent, filled, dist, anc): dist[i]
+    hops_init ``Kernel``, data args (parent, filled, dist, anc): dist[i]
     = 0.0 if `parent[i] == i` (the outlet itself) else `spacing(filled[i])`
     - the smallest float32 increment strictly greater than `filled[i]`
     itself (``nextafterf(filled[i], 1e30f) - filled[i]``), so the increment
@@ -18,13 +19,12 @@ def build_hops_init(*, n_flat: int) -> FrozenKernel:
 
     Returns
     -------
-    FrozenKernel
+    Kernel
 
     """
     t = f"gfh{new_uid()}"
     return (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 extern "C" __global__ void {t}_hops_init(const int* parent, const float* filled, float* dist, int* anc) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -37,13 +37,13 @@ extern "C" __global__ void {t}_hops_init(const int* parent, const float* filled,
     }}
     anc[i] = p;
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
 
 
-def build_hops_jump(*, n_flat: int) -> FrozenKernel:
+def build_hops_jump(*, n_flat: int) -> Kernel:
     """
-    hops_jump FrozenKernel, data args (dist_in, anc_in, dist_out, anc_out):
+    hops_jump ``Kernel``, data args (dist_in, anc_in, dist_out, anc_out):
     one round of pointer-jumping path compression, reading the previous
     round's fully-settled state from `dist_in`/`anc_in` and writing this
     round's into `dist_out`/`anc_out` - `dist_out[i] = dist_in[i] +
@@ -63,8 +63,8 @@ def build_hops_jump(*, n_flat: int) -> FrozenKernel:
     accumulating `+=` has no such tolerance - the fix is the standard
     double-buffered pointer-jumping shape, not a relaxed round count.
 
-    A caller alternates two composed occurrences of this kernel (bound
-    oppositely, "forward": in=dist/anc, out=dist2/anc2; "backward": in=
+    A caller alternates two occurrences of this kernel in a ``Sequence``
+    (renamed oppositely, "forward": in=dist/anc, out=dist2/anc2; "backward": in=
     dist2/anc2, out=dist/anc - the same swap-free ping-pong
     ../flow/_cupy_accum.py's build_pointer_jump_push uses for its own
     "step_a"/"step_b" alternation) for a caller-rounded-up-to-even number
@@ -77,13 +77,12 @@ def build_hops_jump(*, n_flat: int) -> FrozenKernel:
 
     Returns
     -------
-    FrozenKernel
+    Kernel
 
     """
     t = f"gfj{new_uid()}"
     return (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 extern "C" __global__ void {t}_hops_jump(
     const float* dist_in, const int* anc_in, float* dist_out, int* anc_out)
 {{
@@ -98,5 +97,5 @@ extern "C" __global__ void {t}_hops_jump(
         anc_out[i] = a;
     }}
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )

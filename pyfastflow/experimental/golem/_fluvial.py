@@ -8,9 +8,7 @@ receiver forest:
   ``z[i] = beta[i] + alpha[i] * z[rec[i]]``.  Pointer jumping composes those
   relations to their outlet in logarithmically many passes, without a
   grid-sized sequence of frontier launches. The outer Newton loop runs a fixed
-  ``newton_iterations`` count, or, when ``newton_tolerance`` is configured,
-  until the largest change of the whole field between two outer iterations is
-  at most ``NEWTON_TOL`` (``newton_iterations`` is then the cap).
+  ``newton_iterations`` count.
 - :func:`persistent_fluvial_factory`, outlet-to-source persistent kernel. A
   work queue is seeded with the receiver-forest roots; a resident worker pool
   solves a node's own scalar Newton problem once its receiver is final (local
@@ -18,38 +16,42 @@ receiver forest:
   its donors, found through grid neighbours.
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 import math
 
-from pyfastflow.core import HostBlockBuilder, KernelBuilder, SequenceBuilder
-from pyfastflow.flow._program_cupy import _cupy_only, _grid_leaf_plan
+from pyfastflow.core.model import Kernel, Sequence
+from pyfastflow.flow._program_cupy import _cupy_only, once
+
+#: Names :func:`fluvial_factory` reads, by GolemNoSedProgram's data and parameters.
+FLUVIAL_NAMES = {
+    "z0": "fluvial_z0", "guess": "fluvial_guess", "area": "drainage_area",
+    "z_a": "fluvial_z_a", "z_b": "fluvial_z_b", "rec_a": "fluvial_rec_a", "rec_b": "fluvial_rec_b",
+    "alpha_a": "fluvial_alpha_a", "alpha_b": "fluvial_alpha_b",
+    "ERODIBILITY": "erodibility", "DT": "dt", "MEXP": "m", "NEXP": "n", "SLOPE_FLOOR": "slope_floor",
+    "NEWTON_TOL": "newton_tolerance",
+}
 
 
-def fluvial_factory(be, bundles, config):
+def fluvial_factory(be, view, config):
     """Build a nonlinear implicit SFD stream-power solve.
 
     The number of pointer-jump passes is logarithmic in the longest possible
-    receiver path. ``newton_iterations`` controls the outer nonlinear solve:
-    a fixed count, or the cap of a convergence loop when
-    ``config.get("newton_tolerance")`` is not None. The convergence loop reads
-    one changed flag (``CHANGED``) back on the host per outer iteration.
+    receiver path. The outer nonlinear solve runs ``newton_iterations``
+    times. Names as read: :data:`FLUVIAL_NAMES` gives those of GolemNoSedProgram.
     """
     _cupy_only(be)
     n = int(config["nx"]) * int(config["ny"])
     outer_iterations = int(config["newton_iterations"])
     if outer_iterations < 1:
-        raise ValueError("newton_iterations must be positive")
-    converge = config.get("newton_tolerance") is not None
+        raise ArgumentError("newton_iterations must be positive")
     rounds = math.ceil(math.log2(max(1, n)))
 
-    prepare = KernelBuilder(
-        f'''extern "C" __global__ void golem_fluvial_prepare(
+    prepare = Kernel(f'''extern "C" __global__ void golem_fluvial_prepare(
                 const float* z, float* z0, float* guess) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < {n}) {{ z0[i] = z[i]; guess[i] = z[i]; }}
-        }}''', domain=n,
-    ).freeze()
-    linearize = KernelBuilder(
-        f'''extern "C" __global__ void golem_fluvial_linearize(
+        }}''', domain=n)
+    linearize = Kernel(f'''extern "C" __global__ void golem_fluvial_linearize(
                 const float* z0, const float* guess, const int* rec,
                 const float* area, float* z_a, float* z_b,
                 int* rec_a, int* rec_b, float* alpha_a, float* alpha_b) {{
@@ -88,12 +90,10 @@ def fluvial_factory(be, bundles, config):
             z_a[i] = z_b[i] = beta;
             alpha_a[i] = alpha_b[i] = fmaxf(alpha, 0.0f);
             rec_a[i] = rec_b[i] = r;
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
+        }}''', domain=n, grid=view["grid"])
 
     def jump(name):
-        return KernelBuilder(
-            f'''extern "C" __global__ void golem_fluvial_{name}(
+        return Kernel(f'''extern "C" __global__ void golem_fluvial_{name}(
                     const int* rec_current,
                     int* rec_next, const float* z_current, float* z_next,
                     const float* alpha_current, float* alpha_next) {{
@@ -123,38 +123,20 @@ def fluvial_factory(be, bundles, config):
                 z_next[i] = value;
                 alpha_next[i] = alpha;
                 rec_next[i] = next;
-            }}''', domain=n,
-        ).compose("grid", bundles["grid"]).freeze()
+            }}''', domain=n, grid=view["grid"])
 
     jump_a, jump_b = jump("jump_a"), jump("jump_b")
-    copy_a = KernelBuilder(
-        f'''extern "C" __global__ void golem_fluvial_copy_a(
+    copy_a = Kernel(f'''extern "C" __global__ void golem_fluvial_copy_a(
                 const float* z_a, float* guess) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < {n}) guess[i] = z_a[i];
-        }}''', domain=n,
-    ).freeze()
-    copy_b = KernelBuilder(
-        f'''extern "C" __global__ void golem_fluvial_copy_b(
+        }}''', domain=n)
+    copy_b = Kernel(f'''extern "C" __global__ void golem_fluvial_copy_b(
                 const float* z_b, float* guess) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < {n}) guess[i] = z_b[i];
-        }}''', domain=n,
-    ).freeze()
-    def copy_check(name, src):
-        return KernelBuilder(
-            f'''extern "C" __global__ void golem_fluvial_{name}(
-                    const float* {src}, float* guess, int* changed) {{
-                int i = blockIdx.x * blockDim.x + threadIdx.x;
-                if (i >= {n}) return;
-                float delta = fabsf({src}[i] - guess[i]);
-                guess[i] = {src}[i];
-                if (delta > $ctx.NEWTON_TOL.get(0)$) *changed = 1;
-            }}''', domain=n,
-        ).freeze()
-
-    finish = KernelBuilder(
-        f'''extern "C" __global__ void golem_fluvial_finish(
+        }}''', domain=n)
+    finish = Kernel(f'''extern "C" __global__ void golem_fluvial_finish(
                 const float* z0, const float* guess, float* z,
                 float* erosion_rate) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -164,80 +146,27 @@ def fluvial_factory(be, bundles, config):
             float dt = $ctx.DT.get(i)$;
             erosion_rate[i] = dt > 0.0f
                 ? fmaxf((z0[i] - guess[i]) / dt, 0.0f) : 0.0f;
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
+        }}''', domain=n, grid=view["grid"])
 
-    sequence = SequenceBuilder()
-    for name, node in (("prepare", prepare), ("linearize", linearize),
-                       ("finish", finish)):
-        sequence.add(name, node)
-    if rounds >= 1:
-        sequence.add("jump_a", jump_a)
-    if rounds >= 2:
-        sequence.add("jump_b", jump_b)
-    sequence.add("copy_b" if rounds % 2 else "copy_a",
-                 copy_b if rounds % 2 else copy_a)
-    sequence.step("prepare")
-    if converge:
-        def zero_changed(ctx):
-            ctx.CHANGED.set(0)
-
-        def converged(ctx):
-            return int(ctx.CHANGED.read()) == 0
-
-        check_name, check_src = ("check_b", "z_b") if rounds % 2 else ("check_a", "z_a")
-        sequence.add(check_name, copy_check(check_name, check_src))
-        sequence.add("zero_changed", HostBlockBuilder(zero_changed).freeze())
-        sequence.add("converged", HostBlockBuilder(converged).freeze())
-        # Same buffer alternation as the fixed-count path below.
-        body = ["zero_changed", "linearize"] + ["jump_a", "jump_b"] * (rounds // 2)
-        body += ["jump_a", check_name] if rounds % 2 else [check_name]
-        sequence.loop(body=body, max_times=outer_iterations, until="converged")
-    else:
-        for _ in range(outer_iterations):
-            sequence.step("linearize")
-            # Alternate the two work buffers while composing affine downstream
-            # relations. Each pass doubles the represented receiver-path length.
-            for _ in range(rounds // 2):
-                sequence.step("jump_a").step("jump_b")
-            if rounds % 2:
-                sequence.step("jump_a").step("copy_b")
-            else:
-                sequence.step("copy_a")
-    sequence.step("finish")
-    return sequence.freeze()
+    ab = dict(rec_current="rec_a", rec_next="rec_b", z_current="z_a", z_next="z_b",
+              alpha_current="alpha_a", alpha_next="alpha_b")
+    ba = {key: value[:-1] + ("b" if value.endswith("a") else "a") for key, value in ab.items()}
+    linearize, jump_a, jump_b = once("linearize", linearize), once("jump_a", jump_a, **ab), once("jump_b", jump_b, **ba)
+    copy = once("copy_b", copy_b) if rounds % 2 else once("copy_a", copy_a)
+    sequence = Sequence().add("prepare", prepare)
+    for it in range(outer_iterations):
+        sequence.add(f"linearize_{it}", linearize)
+        # Alternate the two work buffers while composing affine downstream
+        # relations. Each pass doubles the represented receiver-path length.
+        for k in range(rounds // 2):
+            sequence.add(f"jump_a_{it}_{k}", jump_a).add(f"jump_b_{it}_{k}", jump_b)
+        if rounds % 2:
+            sequence.add(f"jump_a_{it}", jump_a)
+        sequence.add(f"copy_{it}", copy)
+    return sequence.add("finish", finish)
 
 
-def fluvial_plan(frozen, _be):
-    plan = _grid_leaf_plan(frozen, {
-        "z": "z", "z0": "fluvial_z0", "guess": "fluvial_guess",
-        "rec": "rec", "area": "drainage_area",
-        "z_a": "fluvial_z_a", "z_b": "fluvial_z_b",
-        "rec_a": "fluvial_rec_a", "rec_b": "fluvial_rec_b",
-        "alpha_a": "fluvial_alpha_a", "alpha_b": "fluvial_alpha_b",
-        "rec_current": "fluvial_rec_a", "rec_next": "fluvial_rec_b",
-        "z_current": "fluvial_z_a", "z_next": "fluvial_z_b",
-        "alpha_current": "fluvial_alpha_a", "alpha_next": "fluvial_alpha_b",
-        "ERODIBILITY": "erodibility", "DT": "dt", "MEXP": "m", "NEXP": "n",
-        "SLOPE_FLOOR": "slope_floor", "erosion_rate": "erosion_rate",
-        "NEWTON_TOL": "newton_tolerance", "CHANGED": "fluvial_changed",
-        "changed": "fluvial_changed.handle",
-    })
-    bound = frozen.build()
-    try:
-        addresses = set(bound.addresses())
-    finally:
-        bound.close()
-    if ("jump_b", "rec_current") in addresses:
-        plan.update({
-            "jump_b.rec_current": "fluvial_rec_b", "jump_b.rec_next": "fluvial_rec_a",
-            "jump_b.z_current": "fluvial_z_b", "jump_b.z_next": "fluvial_z_a",
-            "jump_b.alpha_current": "fluvial_alpha_b", "jump_b.alpha_next": "fluvial_alpha_a",
-        })
-    return plan
-
-
-def persistent_fluvial_factory(be, bundles, config):
+def persistent_fluvial_factory(be, view, config):
     """Build the outlet-to-source persistent implicit SFD stream-power solve.
 
     ``reset`` clears the queue, ``prepare`` copies ``z`` to ``z0`` and queues
@@ -253,19 +182,19 @@ def persistent_fluvial_factory(be, bundles, config):
     nk = 8 if config.get("topology", "D8") == "D8" else 4
     max_newton = int(config["newton_iterations"])
     if max_newton < 1:
-        raise ValueError("newton_iterations must be positive")
+        raise ArgumentError("newton_iterations must be positive")
     workers, threads = 4, 256
     resident = workers * threads
-    grid = bundles["grid"]
+    grid = view["grid"]
 
-    reset = KernelBuilder(f'''
+    reset = Kernel(f'''
 extern "C" __global__ void golem_pfluvial_reset(int* queue, int* count) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < {n}) queue[i] = -1;
     if (i < 4) count[i] = 0;
-}}''', domain=max(n, 4)).freeze()
+}}''', domain=max(n, 4))
 
-    prepare = KernelBuilder(f'''
+    prepare = Kernel(f'''
 extern "C" __global__ void golem_pfluvial_prepare(
         const int* rec, const float* z, float* z0, int* queue, int* count) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -278,9 +207,9 @@ extern "C" __global__ void golem_pfluvial_prepare(
         int pos = atomicAdd(&count[1], 1);
         queue[pos] = i;
     }}
-}}''', domain=n).compose("grid", grid).freeze()
+}}''', domain=n, grid=grid)
 
-    solve = KernelBuilder(f'''
+    solve = Kernel(f'''
 extern "C" __global__ void golem_pfluvial_solve(
         const int* rec, const float* area, const float* z0, float* z,
         int* queue, int* count) {{
@@ -358,9 +287,9 @@ extern "C" __global__ void golem_pfluvial_solve(
         __syncwarp();
         if (lane == 0) atomicAdd(&count[2], batch);
     }}
-}}''', domain=resident, block=threads).compose("grid", grid).freeze()
+}}''', domain=resident, block=threads, grid=grid)
 
-    finish = KernelBuilder(f'''
+    finish = Kernel(f'''
 extern "C" __global__ void golem_pfluvial_finish(
         const float* z0, const float* z, float* erosion_rate) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -368,18 +297,13 @@ extern "C" __global__ void golem_pfluvial_finish(
     if (!$ctx.grid.is_active(i)$) {{ erosion_rate[i] = 0.0f; return; }}
     float dt = $ctx.DT.get(i)$;
     erosion_rate[i] = dt > 0.0f ? fmaxf((z0[i] - z[i]) / dt, 0.0f) : 0.0f;
-}}''', domain=n).compose("grid", grid).freeze()
+}}''', domain=n, grid=grid)
 
-    sequence = SequenceBuilder()
+    sequence = Sequence()
     for name, node in (("reset", reset), ("prepare", prepare), ("solve", solve), ("finish", finish)):
-        sequence.add(name, node).step(name)
-    return sequence.freeze()
+        sequence.add(name, node)
+    return sequence
 
 
-def persistent_fluvial_plan(frozen, _be):
-    return _grid_leaf_plan(frozen, {
-        "z": "z", "z0": "fluvial_z0", "rec": "rec", "area": "drainage_area",
-        "queue": "fluvial_queue", "count": "fluvial_count",
-        "ERODIBILITY": "erodibility", "DT": "dt", "MEXP": "m", "NEXP": "n",
-        "NEWTON_TOL": "newton_tolerance", "erosion_rate": "erosion_rate",
-    })
+#: Names :func:`persistent_fluvial_factory` reads beyond :data:`FLUVIAL_NAMES`.
+PERSISTENT_NAMES = {"queue": "fluvial_queue", "count": "fluvial_count"}

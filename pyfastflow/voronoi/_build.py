@@ -28,10 +28,13 @@ host-built candidate lists, nearest first, with growing ``r``.
 Author: B.G (11/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 import cupy as cp
 import numpy as np
 
-from ..core import KernelBuilder
+from ..core.model import Kernel
+from ..core.model.compile import Namespace
+from ..core.model.sequence import compile_sequence
 from ..quadtree._ops import morton, side
 
 MAX_VERTICES = 32
@@ -376,15 +379,11 @@ class _Temps:
 
 
 def _run(be, source, domain, binds):
-    k = KernelBuilder(source, domain=domain).freeze().build()
-    for name, handle in binds.items():
-        k.bind(name, handle)
-    c = k.compile(be)
+    c = compile_sequence(Kernel(source, domain=domain), be, Namespace(dict(binds)))
     try:
         c()
     finally:
         c.close()
-        k.close()
 
 
 def _tree_handles(tree):
@@ -459,7 +458,7 @@ def build_cells(be, pool, tree, ox, oy, table=16):
     """
     n, dom = tree.n, tree._dom
     if n > ox.size:
-        raise ValueError(f"build_cells: {n} leaves, {ox.size} sites")
+        raise ArgumentError(f"build_cells: {n} leaves, {ox.size} sites")
     args = (dom.periodic_x, dom.periodic_y, dom.nx, dom.ny)
     temps = _Temps(pool)
     try:

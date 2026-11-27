@@ -153,10 +153,10 @@ per cell ``shear_stress(method)`` and per face ``face_shear_stress(method)``
 Author: B.G (10/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 import numpy as np
 
 from pyfastflow.core.model import Dim, Model
-from pyfastflow.core.model.bridge import adopt, program_builder
 from pyfastflow.grid import make_grid_group, make_grid_parameters
 from pyfastflow.grid._mask import GridMaskAccessor
 
@@ -210,7 +210,7 @@ def _ratio(sx, sy, fx, fy):
         return np.where(norm > 0.0, np.hypot(sx - fx, sy - fy) / norm, np.nan)
 
 
-def _declare(d):
+def declare_fusw(d):
     """The FuswProgram declarations on ``d`` (``Model.declare``)."""
     d.dim("ny").dim("nx")
     # Grid and edges.
@@ -345,12 +345,12 @@ def _declare(d):
 
     def grid_structure(be, *, boundary, outlet, nodata, **_):
         cupy_only(be)
-        return adopt(make_grid_group(be, topology="D4", boundary=boundary,
-                                     outlet=outlet, nodata=nodata))
+        return make_grid_group(be, topology="D4", boundary=boundary,
+                                     outlet=outlet, nodata=nodata)
 
     def grid_parameters(be, pool, *, nx, ny, dx, outlet, nodata, **_):
         if float(dx) <= 0.0:
-            raise ValueError("FuswProgram requires dx > 0")
+            raise ArgumentError("FuswProgram requires dx > 0")
         return make_grid_parameters(be, pool, nx, ny, dx, topology="D4",
                                     outlet=outlet, nodata=nodata)
 
@@ -374,8 +374,7 @@ def _declare(d):
 
 class FuswHost:
     """Host methods of FuswProgram (see the module docstring), on a
-    ``Model`` (FuswProgram) or on an old-core Program frozen from
-    ``fusw_builder`` with ``bases=(FuswHost,)``."""
+    ``Model`` declared with ``declare_fusw``."""
 
     def __init__(self, be, pool=None, **options):
         super().__init__(be, pool, **edges_mod.edge_options(None, options))
@@ -432,7 +431,7 @@ class FuswHost:
 
         geo = tile_geometry(self._config)
         if geo is None:
-            raise ValueError("set_tiles needs tiles")
+            raise ArgumentError("set_tiles needs tiles")
         n = geo[1] * geo[2]
         tiles = self._handle("tile_list").array
         count = self._handle("tile_count").array
@@ -444,7 +443,7 @@ class FuswHost:
         stage = cp.asarray(stage)
         if stage.dtype == cp.bool_:
             if stage.size != n:
-                raise ValueError(f"set_tiles: a stage mask needs {n} tiles, got {stage.size}")
+                raise ArgumentError(f"set_tiles: a stage mask needs {n} tiles, got {stage.size}")
             s = stage.reshape(-1).copy()
         else:
             s = cp.zeros(n, dtype=cp.bool_)
@@ -495,7 +494,7 @@ class FuswHost:
         unit's cells."""
         plan = self._edge_plan
         if plan is None:
-            raise ValueError("set_edge needs edges")
+            raise ArgumentError("set_edge needs edges")
         u = plan.unit(unit)
         fields = edges_mod.update_options(plan, self._edge_opts, u, dict(options))
         for name, value in fields.items():
@@ -503,7 +502,7 @@ class FuswHost:
             try:
                 array = accessor.to_numpy().copy().ravel()
             except Exception as exc:
-                raise ValueError(f"set_edge: {name!r} must be a field parameter (give an "
+                raise ArgumentError(f"set_edge: {name!r} must be a field parameter (give an "
                                  "(ny, nx) array to the constructor)") from exc
             array[plan.cells[u]] = value
             accessor.from_numpy(array.reshape(self.ny, self.nx))
@@ -518,7 +517,7 @@ class FuswHost:
         discharge that entered through the edge with the added water."""
         plan = self._edge_plan
         if plan is None:
-            raise ValueError("edge_flux needs edges")
+            raise ArgumentError("edge_flux needs edges")
         st = self._handle("edge_state").to_numpy().reshape(plan.n_units, edges_mod.N_STATE)
         out = {}
         for u, lt in enumerate(plan.letters):
@@ -578,7 +577,7 @@ class FuswHost:
             return q
         if name == "Q":
             return q * self.dx
-        raise ValueError(f"unknown field {name!r}")
+        raise ArgumentError(f"unknown field {name!r}")
 
     def face_flux(self, axis="x", volumetric=False, mean=False):
         """Mass flux of the last step's last flux evaluation (m2/s, or m3/s
@@ -586,7 +585,7 @@ class FuswHost:
         positive towards +x / +row; ``mean``: the stage-averaged flux of the
         step (order 2 with ``mass_flux_mean`` or ``edges``)."""
         if mean and not mean_flux(self._config):
-            raise ValueError("face_flux(mean=True) needs order 2 with mass_flux_mean or edges")
+            raise ArgumentError("face_flux(mean=True) needs order 2 with mass_flux_mean or edges")
         if mean:
             out = self._get_array("fx1m" if axis == "x" else "fy1m")
         else:
@@ -624,18 +623,18 @@ class FuswHost:
         rows = np.asarray(rows, dtype=np.int64).ravel()
         cols = np.asarray(cols, dtype=np.int64).ravel()
         if rows.size != int(self.n_probes) or cols.size != rows.size:
-            raise ValueError(f"set_probes: expected {self.n_probes} rows and cols")
+            raise ArgumentError(f"set_probes: expected {self.n_probes} rows and cols")
         self._handle("probe_index").from_numpy((rows * self.nx + cols).astype(np.int32))
 
     def set_series(self, name, times, factors):
         """(time, factor) table of ``rain``, ``inflow`` or ``source``; takes
         effect at the next ``run``."""
         if name not in SERIES:
-            raise ValueError(f"set_series: name must be one of {SERIES}")
+            raise ArgumentError(f"set_series: name must be one of {SERIES}")
         times = np.asarray(times, dtype=np.float64).ravel()
         factors = np.asarray(factors, dtype=np.float64).ravel()
         if times.size != int(getattr(self, f"{name}_series")) or factors.size != times.size:
-            raise ValueError(f"set_series: {name}_series={getattr(self, f'{name}_series')} rows expected")
+            raise ArgumentError(f"set_series: {name}_series={getattr(self, f'{name}_series')} rows expected")
         self._handle(f"{name}_table").from_numpy(np.stack([times, factors], axis=1).ravel())
 
     def records(self):
@@ -644,7 +643,7 @@ class FuswHost:
         (rows x N_BUDGET); ``overflow`` is True when rows were dropped past
         ``record_capacity``."""
         if int(self.record_capacity) == 0:
-            raise ValueError("records() requires record_capacity > 0")
+            raise ArgumentError("records() requires record_capacity > 0")
         control = self._handle("control").to_numpy()
         every = int(self.record_interval.read())
         done = int(control[K_STEP]) // every if every > 0 else 0
@@ -669,22 +668,22 @@ class FuswHost:
         ``discharge`` (m3/s) and the energy ``slope`` of its uniform-flow
         distribution; the cells take code inflow and only these faces."""
         if self._edge_plan is not None:
-            raise ValueError("set_inflow_line: the lines belong to the edges (set_edge)")
+            raise ArgumentError("set_inflow_line: the lines belong to the edges (set_edge)")
         n_lines = int(self.inflow_lines)
         if not 0 <= int(k) < n_lines:
-            raise ValueError(f"set_inflow_line: line must be in [0, {n_lines})")
+            raise ArgumentError(f"set_inflow_line: line must be in [0, {n_lines})")
         rows = np.asarray(rows, dtype=np.int64).ravel()
         cols = np.asarray(cols, dtype=np.int64).ravel()
         sides = np.broadcast_to(np.asarray(sides), rows.shape)
         if cols.shape != rows.shape or rows.size == 0:
-            raise ValueError("set_inflow_line: rows and cols must be non-empty and of one size")
+            raise ArgumentError("set_inflow_line: rows and cols must be non-empty and of one size")
         if not (np.all((0 <= rows) & (rows < self.ny)) and np.all((0 <= cols) & (cols < self.nx))):
-            raise ValueError("set_inflow_line: cell outside the grid")
+            raise ArgumentError("set_inflow_line: cell outside the grid")
         bad = [side for side in np.unique(sides) if side not in _SIDES]
         if bad:
-            raise ValueError(f"set_inflow_line: sides must be in {tuple(_SIDES)}, got {bad}")
+            raise ArgumentError(f"set_inflow_line: sides must be in {tuple(_SIDES)}, got {bad}")
         if self.friction != "none" and not float(slope) > 0.0:
-            raise ValueError("set_inflow_line: slope must be > 0")
+            raise ArgumentError("set_inflow_line: slope must be > 0")
         if not self.nodata:
             edge = {"N": rows == 0, "S": rows == self.ny - 1, "W": cols == 0, "E": cols == self.nx - 1}
             periodic = {"periodic_EW": "WE", "periodic_NS": "NS",
@@ -692,7 +691,7 @@ class FuswHost:
             for side, at_edge in edge.items():
                 pick = sides == side
                 if np.any(pick & (~at_edge | (side in periodic))):
-                    raise ValueError(f"set_inflow_line: a {side} face is not a boundary face")
+                    raise ArgumentError(f"set_inflow_line: a {side} face is not a boundary face")
         index = rows * self.nx + cols
         bits = np.array([1 << _SIDES[side] for side in sides], dtype=np.uint8)
 
@@ -711,7 +710,7 @@ class FuswHost:
         groups[int(k)] = index.astype(np.int32)
         packed = np.concatenate(groups)
         if packed.size > cells.size:
-            raise ValueError(f"set_inflow_line: {packed.size} faces exceed inflow_line_faces={cells.size}")
+            raise ArgumentError(f"set_inflow_line: {packed.size} faces exceed inflow_line_faces={cells.size}")
         cells[:packed.size] = packed
         offsets = np.concatenate([[0], np.cumsum([g.size for g in groups])]).astype(np.int32)
         self._handle("line_cells").from_numpy(cells)
@@ -740,7 +739,7 @@ class FuswHost:
         tau_y) as (ny, nx) arrays; ``method`` friction (friction law of the
         solver) | surface (rho g h water-surface slope); see ``_shear.py``."""
         if method not in SHEAR_METHODS:
-            raise ValueError(f"shear_stress: method must be one of {SHEAR_METHODS}")
+            raise ArgumentError(f"shear_stress: method must be one of {SHEAR_METHODS}")
         return self.read_sequence(f"_tau_cell_{method}", CELL_OUT)
 
     def face_shear_stress(self, method="friction"):
@@ -748,7 +747,7 @@ class FuswHost:
         tau_y) on the x faces (ny, nx + 1), (tau_x, tau_y) on the y faces
         (ny + 1, nx)); ``method`` as ``shear_stress``."""
         if method not in SHEAR_METHODS:
-            raise ValueError(f"face_shear_stress: method must be one of {SHEAR_METHODS}")
+            raise ArgumentError(f"face_shear_stress: method must be one of {SHEAR_METHODS}")
         fxx, fxy, fyx, fyy = self.read_sequence(f"_tau_face_{method}", FACE_OUT)
         return (fxx, fxy), (fyx, fyy)
 
@@ -837,14 +836,7 @@ class FuswProgram(FuswHost, Model):
 
     @classmethod
     def declare(cls, d):
-        _declare(d)
-
-
-def fusw_builder(name="FuswProgram"):
-    """Old-core ``ProgramBuilder`` of the FuswProgram declarations
-    (``core.model.bridge.program_builder``), for programs on ProgramBuilder
-    extending it; ``freeze(bases=(FuswHost,))`` gives the program class."""
-    return program_builder(FuswProgram, name)
+        declare_fusw(d)
 
 
 def build_fusw_program() -> type:
@@ -852,4 +844,4 @@ def build_fusw_program() -> type:
     return FuswProgram
 
 
-__all__ = ["FuswProgram", "FuswHost", "build_fusw_program", "fusw_builder", "BOUNDARY_CODES"]
+__all__ = ["FuswProgram", "FuswHost", "build_fusw_program", "declare_fusw", "BOUNDARY_CODES"]

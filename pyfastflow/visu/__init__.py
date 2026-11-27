@@ -4,10 +4,9 @@ Use ``make_hillshade_group`` to compose ``at(z, i)`` into another kernel, or
 ``make_hillshade_kernel`` for a complete raster pass.
 """
 
-from ..core import (
-    Backend, FrozenGroup, FrozenKernel, GroupBuilder, SlotKind, require_backend,
-    share_leaf,
-)
+from pyfastflow.core.context.errors import ArgumentError
+from ..core import Backend, require_backend
+from ..core.model import Group, Kernel
 
 _TOPOLOGIES = {"D4": 4, "D8": 8}
 _MODES = ("const", "scalar")
@@ -20,7 +19,7 @@ def _blocks_for(be: Backend):
     elif be.family == "cupy":
         from . import _cupy_blocks as blocks
     else:
-        raise ValueError(f"make_hillshade_group: unsupported backend family {be.family!r}")
+        raise ArgumentError(f"make_hillshade_group: unsupported backend family {be.family!r}")
     return blocks
 
 
@@ -29,37 +28,23 @@ def _k_indices(topology: str):
         return {"k_top": 0, "k_left": 1, "k_right": 2, "k_bottom": 3}
     if topology == "D8":
         return {"k_top": 1, "k_left": 3, "k_right": 4, "k_bottom": 6}
-    raise ValueError(f"make_hillshade_group: topology must be one of {sorted(_TOPOLOGIES)}, got {topology!r}")
+    raise ArgumentError(f"make_hillshade_group: topology must be one of {sorted(_TOPOLOGIES)}, got {topology!r}")
 
 
-def make_hillshade_group(be: Backend, grid: FrozenGroup, *, topology: str = "D8") -> FrozenGroup:
+def make_hillshade_group(be: Backend, grid: Group, *, topology: str = "D8") -> Group:
     """Return composable hillshade helpers for a grid.
 
 ``topology`` must match the supplied grid structure.
 """
     if topology not in _TOPOLOGIES:
-        raise ValueError(f"make_hillshade_group: topology must be one of {sorted(_TOPOLOGIES)}, got {topology!r}")
+        raise ArgumentError(f"make_hillshade_group: topology must be one of {sorted(_TOPOLOGIES)}, got {topology!r}")
     be = require_backend(be)
     blocks = _blocks_for(be)
     k = _k_indices(topology)
 
-    group = GroupBuilder()
-    group.param("AZIMUTH")
-    group.param("ALTITUDE")
-    group.param("ZFACTOR")
-    grid_param_names = grid.slots.names(SlotKind.PARAM)
-    for name in grid_param_names:
-        group.param(name)
-
-    blocks.build_group(group, grid=grid, **k)
-
-    share_leaf(group, "AZIMUTH")
-    share_leaf(group, "ALTITUDE")
-    share_leaf(group, "ZFACTOR")
-    for name in grid_param_names:
-        share_leaf(group, name)
-
-    return group.freeze()
+    parts = {}
+    blocks.build_group(parts, grid=grid, **k)
+    return Group(params=("AZIMUTH", "ALTITUDE", "ZFACTOR", *sorted(grid.params)), **parts)
 
 
 def make_hillshade_parameters(
@@ -74,12 +59,11 @@ def make_hillshade_parameters(
     z_factor_mode: str = "const",
 ) -> dict:
     """
-    Build the concrete, caller-owned Parameter objects one hillshade group's
-    own value PARAM slots need bound: {"AZIMUTH": ..., "ALTITUDE": ...,
+    Build the concrete, caller-owned Parameter objects of a hillshade
+    group's own value parameters: {"AZIMUTH": ..., "ALTITUDE": ...,
     "ZFACTOR": ...}. NX/NY/DX/N_NEIGHBOURS (and NODATA_MASK/OUTLET_MASK, if
-    present) are not among these: bind the same Parameter objects from
-    ``make_grid_parameters`` into
-    `hillshade.NX`/... as well as `grid.NX`/....
+    present) are not among these: the namespace group ``hillshade`` takes
+    them from ``make_grid_parameters`` as well.
 
     `azimuth`/`altitude` are light-source angles in degrees (315/45 is the
     classic NW-lit default); `z_factor` scales the gradient before it enters
@@ -116,7 +100,7 @@ def make_hillshade_parameters(
         ("z_factor_mode", z_factor_mode),
     ):
         if mode not in _MODES:
-            raise ValueError(f"make_hillshade_parameters: {label} must be 'const' or 'scalar', got {mode!r}")
+            raise ArgumentError(f"make_hillshade_parameters: {label} must be 'const' or 'scalar', got {mode!r}")
 
     ParamCls = require_backend(be).ParameterCls
 
@@ -127,30 +111,27 @@ def make_hillshade_parameters(
     return {"AZIMUTH": azimuth_p, "ALTITUDE": altitude_p, "ZFACTOR": z_factor_p}
 
 
-def make_hillshade_kernel(be: Backend, hillshade_group: FrozenGroup) -> FrozenKernel:
+def make_hillshade_kernel(be: Backend, hillshade_group: Group) -> Kernel:
     """
-    The standalone `hillshade` pass: a FrozenKernel composing the *whole*
-    `hillshade_group` under the name `hillshade` and writing `out[i] =
-    hillshade.at(z, i)` for every node. ``z`` and ``out`` are DATA slots
-    (cupy additionally takes ``n``,
-    the node count, as a DATA slot too - a `cp.RawModule` kernel has no
-    auto-ranging equivalent to Taichi/Quadrants' `for i in range(n)`).
+    The standalone `hillshade` pass: a ``Kernel`` with the *whole*
+    `hillshade_group` as its part `hillshade`, writing `out[i] =
+    hillshade.at(z, i)` for every node (``NX * NY`` of the group). ``z``
+    and ``out`` are data arguments.
 
-    A caller `.build()`s the result, binds `z`/`out` (and, on cupy, `n`) plus
-    every PARAM address `hillshade_group` itself carries (`hillshade.NX`,
-    `hillshade.AZIMUTH`, ...), then `.compile()`s.
+    Compile it against a namespace holding `z`, `out` and the group
+    ``hillshade`` with the parameters of `hillshade_group` (`NX`,
+    `AZIMUTH`, ...).
 
     Parameters
     ----------
     backend : str
         "taichi", "quadrants" or "cupy".
-    hillshade_group : FrozenGroup
-        The group built by make_hillshade_group(), composed whole under
-        `hillshade`.
+    hillshade_group : Group
+        The group built by make_hillshade_group(), the part `hillshade`.
 
     Returns
     -------
-    FrozenKernel
+    Kernel
 
     """
     be = require_backend(be)

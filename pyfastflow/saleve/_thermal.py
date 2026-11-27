@@ -1,44 +1,22 @@
-"""Receiver-first finite-time thermal correction on a fixed Salève network."""
+"""Receiver-first finite-time thermal correction on a fixed Salève network.
 
-from pyfastflow.core import KernelBuilder
-from pyfastflow.core.context.program import Dim, ProgramBuilder
+``SaleveThermalProgram`` is a ``Model`` with one persistent-kernel
+sequence, ``solve``, run by ``SaleveProgram`` over depth-ordered nodes.
+
+Author: B.G (11/2026)
+"""
+
+from pyfastflow.core.model import Dim, Kernel, Model
 from pyfastflow.flow._cupy_mfd_accum import persistent_grid_block
 
-from ._speed import speed_source
+from ._speed import declare_step, speed_source
 
 
-def build_thermal_program():
-    b = ProgramBuilder("SaleveThermalProgram")
-    b.dim("ny").dim("nx").dim("levels")
-    b.config("ny").config("nx").config("levels")
-    b.config("m", default=0.4)
-    b.config("hack_constant", default=1.5).config("hack_exponent", default=0.6)
-    b.param("active_nx", "scalar", "i32", value=lambda d: d["nx"])
-    b.param("active_n", "scalar", "i32", value=lambda d: d["nx"] * d["ny"])
-    b.param("active_dx", "scalar", "f32", value=1.0)
-    b.param("max_depth", "scalar", "i32", value=0)
-    b.param("time", "scalar", "f32", value=0.0)
-    b.param("critical_slope", "auto", "f32", value=0.57)
-    shape = (Dim("ny"), Dim("nx"))
-    b.param("uplift", "auto", "f32", value=1.0, shape=shape)
-    b.param("erodibility", "auto", "f32", value=1.0, shape=shape)
-    b.param("thermal_erosion", "auto", "f32", value=0.0, shape=shape)
-    b.param("hillslope_erosion", "auto", "f32", value=0.0, shape=shape)
-    for name in ("z0", "drainage", "slope_correction"):
-        b.data(name, "f32", shape, role="input")
-    b.data("rec", "i32", shape, role="input")
-    b.data("ancestors", "i32", (Dim("levels"), *shape), role="input")
-    for name in ("tau", "phi", "z"):
-        b.data(name, "f32", shape, role="output")
-    for name in ("order", "starts", "ends"):
-        b.data(name, "i32", shape, role="internal")
-    b.data("barrier", "u32", (1,), role="internal")
-
-    def solve(_be, _bundles, config):
-        cap = config["nx"] * config["ny"]
-        levels = config["levels"]
-        grid, block = persistent_grid_block(blocks_per_sm=1, threads=256)
-        helper = f'''
+def _solve(config):
+    cap = config["nx"] * config["ny"]
+    levels = config["levels"]
+    grid, block = persistent_grid_block(blocks_per_sm=1, threads=256)
+    helper = f'''
 __device__ float saleve_thermal_elevation(
     int i, float t, const int* rec, const int* ancestors,
     const float* tau, const float* phi, const float* z0) {{
@@ -59,7 +37,7 @@ __device__ float saleve_thermal_elevation(
     float source_phi = phi[low] + alpha * (phi[high] - phi[low]);
     return initial + phi[i] - source_phi;
 }}'''
-        source = f'''
+    source = f'''
 __device__ float saleve_thermal_elevation(
     int i, float t, const int* rec, const int* ancestors,
     const float* tau, const float* phi, const float* z0);
@@ -126,20 +104,39 @@ extern "C" __global__ void saleve_thermal_solve(
         __syncthreads();
     }}
 }}''' + helper
-        return KernelBuilder(source, domain=grid[0] * block[0], block=256).freeze()
-
-    b.add("solve", solve, bind={
-        "rec": "rec", "ancestors": "ancestors", "order": "order",
-        "starts": "starts", "ends": "ends", "barrier": "barrier",
-        "z0": "z0", "drainage": "drainage", "correction": "slope_correction",
-        "tau": "tau", "phi": "phi", "z": "z",
-        "ACTIVE_NX": "active_nx", "ACTIVE_DX": "active_dx",
-        "TIME": "time", "CRITICAL": "critical_slope",
-        "MAX_DEPTH": "max_depth", "UPLIFT": "uplift",
-        "ERODIBILITY": "erodibility", "THERMAL": "thermal_erosion",
-        "HILLSLOPE": "hillslope_erosion",
-    })
-    return b.freeze()
+    return Kernel(source, domain=grid[0] * block[0], block=256)
 
 
-SaleveThermalProgram = build_thermal_program()
+class SaleveThermalProgram(Model):
+    """Depth-ordered thermal correction of the finite-time solution."""
+
+    @classmethod
+    def declare(cls, d):
+        shape = (Dim("ny"), Dim("nx"))
+        d.dim("ny").dim("nx").dim("levels")
+        d.config("ny").config("nx").config("levels")
+        d.config("m", default=0.4)
+        d.config("hack_constant", default=1.5).config("hack_exponent", default=0.6)
+        d.param("active_nx", "scalar", "i32", value=lambda dims: dims["nx"])
+        d.param("active_n", "scalar", "i32", value=lambda dims: dims["nx"] * dims["ny"])
+        d.param("active_dx", "scalar", "f32", value=1.0)
+        d.param("max_depth", "scalar", "i32", value=0)
+        d.param("time", "scalar", "f32", value=0.0)
+        d.param("critical_slope", "auto", "f32", value=0.57)
+        d.param("uplift", "auto", "f32", value=1.0, shape=shape)
+        d.param("erodibility", "auto", "f32", value=1.0, shape=shape)
+        d.param("thermal_erosion", "auto", "f32", value=0.0, shape=shape)
+        d.param("hillslope_erosion", "auto", "f32", value=0.0, shape=shape)
+        for name in ("z0", "drainage", "slope_correction"):
+            d.data(name, "f32", shape, role="input")
+        d.data("rec", "i32", shape, role="input")
+        d.data("ancestors", "i32", (Dim("levels"), *shape), role="input")
+        for name in ("tau", "phi", "z"):
+            d.data(name, "f32", shape, role="output")
+        for name in ("order", "starts", "ends"):
+            d.data(name, "i32", shape, role="internal")
+        d.data("barrier", "u32", (1,), role="internal")
+
+        declare_step(d, "solve", _solve, {
+            "correction": "slope_correction", "CRITICAL": "critical_slope",
+            "THERMAL": "thermal_erosion", "HILLSLOPE": "hillslope_erosion"})

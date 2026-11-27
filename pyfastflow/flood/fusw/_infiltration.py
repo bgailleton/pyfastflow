@@ -15,8 +15,7 @@ cumulative infiltrated depth is ``infiltrated`` (at most h):
     DTHETA + IE_CA, else the series conductivity
     1 / ((1 - ZCRUST DTHETA / V) / KS + (ZCRUST DTHETA / V) / KC).
 
-``declare(b, shape)`` declares on ``b`` (a model's ``Declarations`` or a
-ProgramBuilder) the config
+``declare(b, shape)`` declares on ``b`` (a model's ``Declarations``) the config
 ``infiltration`` and, with a law, the per-cell parameters ``ks``, ``kc``,
 ``dtheta``, ``psi``, ``zcrust``, ``imax`` (``shape``: the cell shape), the
 scalar ``ie_ca`` and the cumulative infiltrated depth
@@ -26,6 +25,7 @@ scalar ``ie_ca`` and the cumulative infiltrated depth
 Author: B.G (10/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 from pyfastflow.core.model import Helper
 
 from ._common import literal
@@ -48,7 +48,7 @@ def declare(b, shape):
 
 def make_infiltration(law: str, real: str) -> Helper:
     if law not in INFILTRATIONS:
-        raise ValueError(f"infiltration must be one of {INFILTRATIONS}, got {law!r}")
+        raise ArgumentError(f"infiltration must be one of {INFILTRATIONS}, got {law!r}")
     c = literal(real)
     if law == "none":
         body = f"(void)h; (void)infiltrated; (void)dt; (void)i; return {c(0)};"

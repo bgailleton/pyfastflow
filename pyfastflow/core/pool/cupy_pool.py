@@ -1,4 +1,7 @@
-"""CuPy backend pool."""
+"""CuPy backend pool.
+
+Author: B.G (11/2026)
+"""
 
 from ._bucketed_pool import BucketedPool
 from .cupy_handle import CupyDataHandle

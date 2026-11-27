@@ -2,11 +2,12 @@
 
 import math
 
-from pyfastflow.core import KernelBuilder, SequenceBuilder, new_uid
-from pyfastflow.flow._program_cupy import _cupy_only, _grid_leaf_plan
+from pyfastflow.core import new_uid
+from pyfastflow.core.model import Kernel, Sequence
+from pyfastflow.flow._program_cupy import _cupy_only, once
 
 
-def sediment_factory(be, bundles, config):
+def sediment_factory(be, view, config):
     """Build one explicit SPACE entrainment and transport-length step.
 
     Each pointer-jump pass pushes a cell's current flux to its receiver while
@@ -20,8 +21,7 @@ def sediment_factory(be, bundles, config):
         rounds += 1
     tag = f"golem_sed_{new_uid()}"
 
-    entrain = KernelBuilder(
-        f'''extern "C" __global__ void {tag}_entrain(
+    entrain = Kernel(f'''extern "C" __global__ void {tag}_entrain(
                 float* z, float* sediment_thickness, const int* rec,
                 const float* area, float* source, float* survival,
                 float* rock_erosion, float* sediment_entrainment) {{
@@ -57,10 +57,8 @@ def sediment_factory(be, bundles, config):
             float transport_length = $ctx.TRANSPORT_LENGTH.get(i)$;
             survival[i] = transport_length > 0.0f
                 ? expf(-length / transport_length) : 0.0f;
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
-    initialize = KernelBuilder(
-        f'''extern "C" __global__ void {tag}_initialize(
+        }}''', domain=n, grid=view["grid"])
+    initialize = Kernel(f'''extern "C" __global__ void {tag}_initialize(
                 const float* source, const float* survival, const int* rec,
                 float* q, float* path, int* rec_work) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -68,12 +66,10 @@ def sediment_factory(be, bundles, config):
             q[i] = source[i];
             path[i] = survival[i];
             rec_work[i] = rec[i];
-        }}''', domain=n,
-    ).freeze()
+        }}''', domain=n)
 
     def copy(name):
-        return KernelBuilder(
-            f'''extern "C" __global__ void {tag}_{name}(
+        return Kernel(f'''extern "C" __global__ void {tag}_{name}(
                     const float* q_current, float* q_next,
                     const float* path_current, float* path_next) {{
                 int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -81,12 +77,10 @@ def sediment_factory(be, bundles, config):
                     q_next[i] = q_current[i];
                     path_next[i] = path_current[i];
                 }}
-            }}''', domain=n,
-        ).freeze()
+            }}''', domain=n)
 
     def jump(name):
-        return KernelBuilder(
-            f'''extern "C" __global__ void {tag}_{name}(
+        return Kernel(f'''extern "C" __global__ void {tag}_{name}(
                     const int* rec_current, int* rec_next,
                     const float* q_current, float* q_next,
                     const float* path_current, float* path_next) {{
@@ -102,18 +96,14 @@ def sediment_factory(be, bundles, config):
                     rec_next[i] = grandparent;
                     path_next[i] = path_current[i] * path_current[parent];
                 }}
-            }}''', domain=n,
-        ).freeze()
+            }}''', domain=n)
 
     copy_a, copy_b = copy("copy_a"), copy("copy_b")
     jump_a, jump_b = jump("jump_a"), jump("jump_b")
-    reset_export = KernelBuilder(
-        f'''extern "C" __global__ void {tag}_reset_export(float* exported) {{
+    reset_export = Kernel(f'''extern "C" __global__ void {tag}_reset_export(float* exported) {{
             exported[0] = 0.0f;
-        }}''', domain=1, block=1,
-    ).freeze()
-    settle = KernelBuilder(
-        f'''extern "C" __global__ void {tag}_settle(
+        }}''', domain=1, block=1)
+    settle = Kernel(f'''extern "C" __global__ void {tag}_settle(
                 float* z, float* sediment_thickness, const float* survival,
                 float* q, float* deposition, float* exported) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -134,50 +124,34 @@ def sediment_factory(be, bundles, config):
             sediment_thickness[i] += dt * deposition[i];
             z[i] += dt * deposition[i];
             q[i] = incoming * retained;
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
+        }}''', domain=n, grid=view["grid"])
 
-    sequence = SequenceBuilder()
-    for name, node in (
-        ("entrain", entrain), ("initialize", initialize),
-        ("copy_a", copy_a), ("jump_a", jump_a),
-        ("copy_b", copy_b), ("jump_b", jump_b),
-        ("reset_export", reset_export), ("settle", settle),
-    ):
-        sequence.add(name, node)
-    sequence.step("entrain").step("initialize")
-    for _ in range(rounds // 2):
-        sequence.step("copy_a").step("jump_a").step("copy_b").step("jump_b")
-    sequence.step("reset_export").step("settle")
-    return sequence.freeze()
+    a = dict(q_current="q", q_next="q_alt", path_current="path", path_next="path_b",
+             rec_current="rec_work", rec_next="rec_b")
+    b = dict(q_current="q_alt", q_next="q", path_current="path_b", path_next="path",
+             rec_current="rec_b", rec_next="rec_work")
+    steps = (once("copy_a", copy_a, **a), once("jump_a", jump_a, **a),
+             once("copy_b", copy_b, **b), once("jump_b", jump_b, **b))
+    sequence = Sequence().add("entrain", entrain).add("initialize", initialize)
+    for k in range(rounds // 2):
+        for step, name in zip(steps, ("copy_a", "jump_a", "copy_b", "jump_b")):
+            sequence.add(f"{name}_{k}", step)
+    return sequence.add("reset_export", reset_export).add("settle", settle)
 
 
-def sediment_plan(frozen, _be):
-    """Bind the sediment transport sequence and its work buffers."""
-    plan = _grid_leaf_plan(frozen, {
-        "z": "z", "sediment_thickness": "sediment_thickness", "rec": "rec",
-        "area": "drainage_area", "source": "sediment_source_rate",
-        "survival": "sediment_survival", "rock_erosion": "rock_erosion_rate",
-        "sediment_entrainment": "sediment_entrainment_rate",
-        "ROCK_ERODIBILITY": "rock_erodibility",
-        "SEDIMENT_ERODIBILITY": "sediment_erodibility", "COVER_SCALE": "cover_scale",
-        "TRANSPORT_LENGTH": "transport_length", "MEXP": "m", "NEXP": "n",
-        "SLOPE_FLOOR": "slope_floor", "DT": "dt",
-        "q": "sediment_flux", "path": "sediment_path_a",
-        "rec_work": "sediment_rec_a", "q_current": "sediment_flux",
-        "q_next": "sediment_q_alt", "path_current": "sediment_path_a",
-        "path_next": "sediment_path_b", "rec_current": "sediment_rec_a",
-        "rec_next": "sediment_rec_b", "exported": "sediment_export_rate",
-        "deposition": "deposition_rate",
-    })
-    plan.update({
-        "copy_b.q_current": "sediment_q_alt", "copy_b.q_next": "sediment_flux",
-        "copy_b.path_current": "sediment_path_b", "copy_b.path_next": "sediment_path_a",
-        "jump_b.rec_current": "sediment_rec_b", "jump_b.rec_next": "sediment_rec_a",
-        "jump_b.q_current": "sediment_q_alt", "jump_b.q_next": "sediment_flux",
-        "jump_b.path_current": "sediment_path_b", "jump_b.path_next": "sediment_path_a",
-    })
-    return plan
+#: Names :func:`sediment_factory` reads, by GolemSedProgram's data and parameters.
+SEDIMENT_NAMES = {
+    "area": "drainage_area", "source": "sediment_source_rate",
+    "survival": "sediment_survival", "rock_erosion": "rock_erosion_rate",
+    "sediment_entrainment": "sediment_entrainment_rate",
+    "ROCK_ERODIBILITY": "rock_erodibility",
+    "SEDIMENT_ERODIBILITY": "sediment_erodibility", "COVER_SCALE": "cover_scale",
+    "TRANSPORT_LENGTH": "transport_length", "MEXP": "m", "NEXP": "n",
+    "SLOPE_FLOOR": "slope_floor", "DT": "dt",
+    "q": "sediment_flux", "q_alt": "sediment_q_alt", "path": "sediment_path_a", "path_b": "sediment_path_b",
+    "rec_work": "sediment_rec_a", "rec_b": "sediment_rec_b", "exported": "sediment_export_rate",
+    "deposition": "deposition_rate",
+}
 
 
-__all__ = ["sediment_factory", "sediment_plan"]
+__all__ = ["SEDIMENT_NAMES", "sediment_factory"]

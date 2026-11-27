@@ -7,7 +7,7 @@ the leaf-id raster; every device helper against numpy; link symmetry through
 ``reverse``; ``adapt`` against a fresh topology build with field conservation;
 every transfer rule, including a lake at rest; ``regrid``; capacity overflow; masks; raster transfer; static placeholders;
 ``SFDFlowProgram(tree=...)`` drained area on all accumulation and depression
-choices, across updates, with the tree surviving the Program.
+choices, across updates, with the tree surviving the model.
 
 Author: B.G (11/2026)
 """
@@ -17,7 +17,10 @@ import math
 import cupy as cp
 import numpy as np
 
-from pyfastflow.core import Backend, KernelBuilder
+from pyfastflow.core import Backend
+from pyfastflow.core.model import Kernel
+from pyfastflow.core.model.compile import Namespace
+from pyfastflow.core.model.sequence import compile_sequence
 from pyfastflow.flow import SFDFlowProgram
 from pyfastflow.quadtree import DynamicQuadtree, Quadtree, transfer as tf
 
@@ -122,12 +125,10 @@ K='''extern "C" __global__ void probe(int* nb,float* di,float* wi,float* dxo,flo
 }'''
 def probe(t,per):
     n=t.capacity;ns=t._dom.n_slots
-    k=KernelBuilder(K,domain=n).compose("grid",t.group).freeze().build()
-    k.bind_leaf(t.parameters,prefix=("grid",))
     arrs={}
     for name,dt,sz in (("nb","i32",n*ns),("di","f32",n*ns),("wi","f32",n*ns),("dxo","f32",n),("ar","f32",n),("cxo","f32",n),("cyo","f32",n),("lv","i32",n),("co","i32",n),("ac","i32",n),("nd","i32",n),("rv","i32",ns),("db","f32",n*ns),("jj","i32",n*ns),("dd","f32",n*ns),("ncnt","i32",n),("nsum","i32",n)):
-        h=pool.get_data(dt,(sz,)); arrs[name]=h; k.bind(name,h)
-    c=k.compile(be); c(); out={a:h.to_numpy() for a,h in arrs.items()}; c.close() if hasattr(c,"close") else None; k.close()
+        arrs[name]=pool.get_data(dt,(sz,))
+    c=compile_sequence(Kernel(K,domain=n,grid=t.group),be,Namespace(arrs,groups={"grid":t.parameters})); c(); out={a:h.to_numpy() for a,h in arrs.items()}; c.close()
     for h in arrs.values(): pool.release_data(h)
     return out
 def check_helpers(t,per,tag):
@@ -248,7 +249,7 @@ assert t.n==n0 and bool(cp.all(pa==t._array("PTR"))) and float(u[:n0].sum())==n0
 # raster kernels fail at compile
 t=Quadtree(be,pool,np.full((16,16),1,np.int32),1.0,1)
 try:
-    k=KernelBuilder('extern "C" __global__ void r(float* o){ o[0]=$ctx.grid.DX.get(0)$; }',domain=1).compose("grid",t.group).freeze(); raise SystemExit("DX accepted")
+    k=Kernel('extern "C" __global__ void r(float* o){ o[0]=$ctx.grid.DX.get(0)$; }',domain=1,grid=t.group); raise SystemExit("DX accepted")
 except Exception as e: print("DX rejected:",type(e).__name__,str(e)[:80])
 # transfer rules
 def random_flags(t,p_ref,p_coar):
@@ -345,7 +346,7 @@ exp=cp.asnumpy(t.from_raster(ramp)); assert np.allclose(cp.asnumpy(c)[:t.n][ok],
 try: t.regrid(np.full((64,64),2,np.int32),[(c,"linear")]); raise SystemExit("regrid accepted linear")
 except NotImplementedError: pass
 t.close(); print("water_fill and linear ok",flush=True)
-# SFD through the Program option
+# SFD through the model option
 D=512; rng=np.random.default_rng(7)
 fy=np.fft.fftfreq(D)[:,None]; fx=np.fft.rfftfreq(D)[None,:]; kk=np.hypot(fx,fy); kk[0,0]=1; amp=kk**-1.2; amp[0,0]=0
 zh=np.fft.irfft2(amp*np.exp(2j*np.pi*rng.random((D,D//2+1))),s=(D,D)).astype(np.float32); zh=(zh-zh.min())/(zh.max()-zh.min())*500

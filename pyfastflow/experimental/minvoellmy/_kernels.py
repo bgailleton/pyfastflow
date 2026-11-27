@@ -1,4 +1,4 @@
-"""Kernels and routines of MinVoellmyProgram (layout and scheme in the
+"""Kernels and sequences of MinVoellmyProgram (layout and scheme in the
 ``program`` module docstring).
 
   - ``mv_flags``: wet flags of the state per tile;
@@ -13,7 +13,8 @@
 Author: B.G (11/2026)
 """
 
-from pyfastflow.core import KernelBuilder, RoutineBuilder
+from pyfastflow.core.context.errors import ArgumentError
+from pyfastflow.core.model import Kernel, Sequence
 from pyfastflow.flood.fusw._common import literal
 from pyfastflow.flow._program_cupy import _cupy_only
 
@@ -33,15 +34,13 @@ def _n(config):
 
 def _check(config):
     if int(config["nx"]) < 3 or int(config["ny"]) < 3:
-        raise ValueError("MinVoellmyProgram needs nx, ny >= 3")
+        raise ArgumentError("MinVoellmyProgram needs nx, ny >= 3")
 
 
-def _tile_kernel(text, bundles, config, hp, names):
+def _tile_kernel(text, grid, config, hp, names):
     tx_n, ty_n = tiles(config)
-    kb = KernelBuilder(text, domain=tx_n * ty_n * NT, block=NT).compose("grid", bundles["grid"])
-    for name in names:
-        kb = kb.compose(name, hp[name])
-    return kb.freeze()
+    return Kernel(text, domain=tx_n * ty_n * NT, block=NT, grid=grid,
+                  **{name: hp[name] for name in names})
 
 
 def _tile_head(config):
@@ -60,7 +59,7 @@ __device__ __forceinline__ {real} mv_warp_max({real} v) {{
 '''
 
 
-def flags_kernel(bundles, config, hp):
+def flags_kernel(grid, config, hp):
     """Wet flags of (h, uh, vh, wh) per tile to ``flag_a`` (any value != 0),
     ``flag_b`` set (the second buffer is unknown)."""
     real = real_of(config)
@@ -82,10 +81,10 @@ extern "C" __global__ void mv_flags(const {real}* h, const {real}* uh, const {re
     }}
 }}
 '''
-    return _tile_kernel(text, bundles, config, hp, ())
+    return _tile_kernel(text, grid, config, hp, ())
 
 
-def cfl_kernel(bundles, config, hp, src):
+def cfl_kernel(grid, config, hp, src):
     """Largest Courant sum of the state ``src`` (names h, uh, vh, flag) to
     ``control``; tiles with no wet tile within 2 cells skipped, that test
     stored to ``flag_near``. Cell velocities of the tile and 1 cell around
@@ -137,7 +136,7 @@ extern "C" __global__ void mv_cfl_{H}(const {real}* {H}, const {real}* {U}, cons
     if ((t & 31) == 0 && v > {c(0)}) atomicMax(&control[0], __double_as_longlong((double)v));
 }}
 '''
-    return _tile_kernel(text, bundles, config, hp, ("cell", "near", "vel", "uf", "per_dx"))
+    return _tile_kernel(text, grid, config, hp, ("cell", "near", "vel", "uf", "per_dx"))
 
 
 def dt_kernel(config):
@@ -149,7 +148,7 @@ def dt_kernel(config):
         if (dtinv > 1.0 / dt) dt = 1.0 / dtinv;
     }
     control[0] = 0;''' if cfl else "\n    (void)control;"
-    return KernelBuilder(f'''
+    return Kernel(f'''
 extern "C" __global__ void mv_dt(double* clock, long long* control) {{
     if (blockIdx.x * blockDim.x + threadIdx.x != 0) return;
     double dt = (double)$ctx.DT_MAX.get(0)$;{limit}
@@ -157,10 +156,10 @@ extern "C" __global__ void mv_dt(double* clock, long long* control) {{
     clock[{C_TIME}] += dt;
     clock[{C_STEPS}] += 1.0;
 }}
-''', domain=1).freeze()
+''', domain=1)
 
 
-def step_kernel(bundles, config, hp, src, dst):
+def step_kernel(grid, config, hp, src, dst):
     """One time step from the state ``src`` to ``dst`` (names h, uh, vh,
     wh, flag): advection then sources, fused per tile."""
     real = real_of(config)
@@ -331,7 +330,7 @@ extern "C" __global__ void mv_step_{dH}(
     if (t == 0) {fd}[blockIdx.x] = wet ? 1 : 0;
 }}
 '''
-    return _tile_kernel(text, bundles, config, hp,
+    return _tile_kernel(text, grid, config, hp,
                         ("cell", "near", "vel", "uf", "upq", "bed", "slope", "pressure", "friction"))
 
 
@@ -339,7 +338,7 @@ def copy_kernel(config):
     """Second buffer and its flags back to the state (odd step counts)."""
     real, n = real_of(config), _n(config)
     nt = tiles(config)[0] * tiles(config)[1]
-    return KernelBuilder(f'''
+    return Kernel(f'''
 extern "C" __global__ void mv_copy(const {real}* h1, const {real}* uh1, const {real}* vh1,
                                    const {real}* wh1, {real}* h, {real}* uh, {real}* vh,
                                    {real}* wh, const unsigned char* flag_b,
@@ -352,35 +351,35 @@ extern "C" __global__ void mv_copy(const {real}* h1, const {real}* uh1, const {r
     vh[i] = vh1[i];
     wh[i] = wh1[i];
 }}
-''', domain=max(n, nt)).freeze()
+''', domain=max(n, nt))
 
 
-def _half(rb, bundles, config, hp, src, dst, tag):
+def _half(seq, grid, config, hp, src, dst, tag):
     if config["time_step"] == "cfl":
-        rb = rb.step(f"cfl_{tag}", cfl_kernel(bundles, config, hp, src[:3] + src[4:]))
-    return (rb.step(f"dt_{tag}", dt_kernel(config))
-            .step(f"step_{tag}", step_kernel(bundles, config, hp, src, dst)))
+        seq.add(f"cfl_{tag}", cfl_kernel(grid, config, hp, src[:3] + src[4:]))
+    seq.add(f"dt_{tag}", dt_kernel(config))
+    seq.add(f"step_{tag}", step_kernel(grid, config, hp, src, dst))
+    return seq
 
 
-def pair_factory(be, bundles, config):
-    """Routine of two steps: state -> second buffer -> state."""
+def pair_factory(be, view, config):
+    """Two steps: state -> second buffer -> state."""
     _cupy_only(be)
     _check(config)
-    hp = helpers(bundles, config)
-    rb = _half(RoutineBuilder(), bundles, config, hp, _A, _B, "ab")
-    return _half(rb, bundles, config, hp, _B, _A, "ba").freeze()
+    grid, hp = view["grid"], helpers(view["grid"], config)
+    seq = _half(Sequence(), grid, config, hp, _A, _B, "ab")
+    return _half(seq, grid, config, hp, _B, _A, "ba")
 
 
-def single_factory(be, bundles, config):
-    """Routine of one step: state -> second buffer, copied back."""
+def single_factory(be, view, config):
+    """One step: state -> second buffer, copied back."""
     _cupy_only(be)
     _check(config)
-    hp = helpers(bundles, config)
-    rb = _half(RoutineBuilder(), bundles, config, hp, _A, _B, "ab")
-    return rb.step("copy", copy_kernel(config)).freeze()
+    grid = view["grid"]
+    seq = _half(Sequence(), grid, config, helpers(grid, config), _A, _B, "ab")
+    return seq.add("copy", copy_kernel(config))
 
 
-def flags_factory(be, bundles, config):
+def flags_factory(be, view, config):
     _cupy_only(be)
-    return RoutineBuilder().step(
-        "flags", flags_kernel(bundles, config, helpers(bundles, config))).freeze()
+    return flags_kernel(view["grid"], config, helpers(view["grid"], config))

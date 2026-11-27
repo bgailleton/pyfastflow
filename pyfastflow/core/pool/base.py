@@ -1,4 +1,11 @@
-"""Interfaces for reusable backend arrays."""
+"""Interfaces for reusable backend arrays.
+
+A ``Pool`` hands out ``DataHandle``s of a dtype and shape; a released handle
+keeps its memory (and its contents, which are undefined to the next user)
+for reuse.
+
+Author: B.G (11/2026)
+"""
 
 import itertools
 from abc import ABC, abstractmethod
@@ -23,8 +30,8 @@ class DataHandle(ABC):
     """A checked-out backend buffer owned by a Pool.
 
     Release returns its memory to the pool for reuse; destroy discards that
-    memory. A handle bound as ``DATA`` cannot be released or destroyed until
-    every bound or compiled object using it has been closed.
+    memory. A handle held by an open compiled kernel (a data argument)
+    cannot be released or destroyed until every such kernel has closed.
     """
 
     dtype: str
@@ -33,15 +40,15 @@ class DataHandle(ABC):
     in_use: bool
 
     _BACKEND_NAME: str = None
-    # Number of bound or compiled objects that hold this handle as DATA.
+    # Number of open compiled kernels holding this handle as a data argument.
     _bound_by = 0
 
     def _assert_unbound(self, action: str) -> None:
-        """Reject a lifecycle change while this handle is bound as DATA."""
+        """Reject a lifecycle change while a compiled kernel holds this handle."""
         if self._bound_by > 0:
             raise PoolError(
                 f"handle uid={getattr(self, '_uid', '?')}: cannot {action} while still bound by "
-                f"{self._bound_by} object(s) - close() every Bound/compiled object holding it first"
+                f"{self._bound_by} object(s) - close() every compiled object holding it first"
             )
 
     @property
@@ -125,7 +132,9 @@ class Pool(ABC):
 
     @abstractmethod
     def clear_all(self, force: bool = False) -> None:
-        """Destroy every handle, rejecting checked-out ones unless forced."""
+        """Destroy every handle, rejecting checked-out ones unless forced. A
+        handle an open compiled kernel holds raises, forced or not, before
+        any handle is destroyed."""
         ...
 
     @abstractmethod

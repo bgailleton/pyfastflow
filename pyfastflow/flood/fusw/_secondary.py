@@ -56,8 +56,7 @@ The bed shear stress deviates towards +e_n by tan(delta) = A I / |U|,
 A = (2 / kappa^2)(1 - alpha / 2) (Delft3D 9.145), returned by
 ``FuswProgram.secondary_angle``.
 
-``declare(b, shape)`` declares on ``b`` (a model's ``Declarations`` or a
-ProgramBuilder) the config
+``declare(b, shape)`` declares on ``b`` (a model's ``Declarations``) the config
 ``secondary_flow`` and, with the model, the scalars ``beta_c`` and
 ``secondary_umin``, the spiral intensity ``spiral`` (output), its order-2
 stage copy ``spiral_s``, the cell terms ``SECONDARY_OUT`` and the h I face
@@ -90,7 +89,7 @@ def declare(b, shape):
     b.data("fyi", real, (ny + 1, nx), role="internal", when=on, reset=0)
 
 
-def secondary_kernel(bundles, config, helpers, src, gate):
+def secondary_kernel(view, config, helpers, src, gate):
     """Kernel writing ``SECONDARY_OUT`` from the state ``src``
     (h, u, v, I names)."""
     nx, ny, n, px, py = geometry(config)
@@ -138,7 +137,7 @@ extern "C" __global__ void fusw_secondary(
     sf_tyy[i] = {c(2)} * b * ui * vi;
 }}
 '''
-    return compose(text, bundles, helpers, ("friction",), domain=n)
+    return compose(text, view, helpers, ("friction",), domain=n)
 
 
 def dispersion_text(real):

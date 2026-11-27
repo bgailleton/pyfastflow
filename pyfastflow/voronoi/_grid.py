@@ -6,8 +6,8 @@ Author: B.G (11/2026)
 import cupy as cp
 import numpy as np
 
-from ..core import require_backend
-from ..core.context.program import BorrowedParams
+from ..core import ArgumentError, require_backend
+from ..core.model import BorrowedParams
 from ..quadtree import DynamicQuadtree
 from ..quadtree._ops import NODATA_BIT, OUT_BIT, linear_raster, side
 from ..quadtree.transfer import FromRaster, Mean, resolve
@@ -92,18 +92,18 @@ class Voronoi:
 
     Attributes
     ----------
-    group : FrozenGroup
-        Device helpers; compose it into kernels as a grid.
+    group : Group
+        Device helpers; a kernel's part ``grid``.
     parameters : dict[str, Parameter]
-        Parameters to bind to ``group``. The grid owns them: close every Program
-        and kernel using them before :meth:`close`.
+        The parameters of ``group``, the namespace group ``grid``. The grid owns
+        them: close every model and kernel using them before :meth:`close`.
     n, capacity : int
         Current and maximum cell count. Every per-cell field has ``capacity``
         entries. Entries from ``n`` on are isolated no-data outlets.
     n_links : int
         Stored directed links.
     topology : str
-        ``"D8"``, the value Programs taking a tree expect for a grid walking its
+        ``"D8"``, the value models taking a tree expect for a grid walking its
         slots up to ``N_NEIGHBOURS``.
     stats : dict
         Facts about the last build: ``fallback_cells``, the cells needing more
@@ -117,11 +117,11 @@ class Voronoi:
                  nodata_mask=None, outlet_mask=None, dx_mode="const", capacity=None, slots=None, faces=False):
         be = require_backend(be)
         if be.family != "cupy":
-            raise ValueError(f"Voronoi: cupy only, got backend family {be.family!r}")
+            raise ArgumentError(f"Voronoi: cupy only, got backend family {be.family!r}")
         if not 0.0 <= float(jitter) < 1.0:
-            raise ValueError(f"Voronoi: jitter must be in [0, 1), got {jitter}")
+            raise ArgumentError(f"Voronoi: jitter must be in [0, 1), got {jitter}")
         if slots is not None and not 1 <= int(slots) <= 32:
-            raise ValueError(f"Voronoi: slots must be in [1, 32], got {slots}")
+            raise ArgumentError(f"Voronoi: slots must be in [1, 32], got {slots}")
         self._be, self._pool, self.faces = be, pool, bool(faces)
         self.jitter, self.seed = float(jitter), int(seed)
         self._levels, self.boundary, self.dx0 = int(levels), boundary, float(dx)
@@ -179,7 +179,7 @@ class Voronoi:
                 break
             except OverflowError as err:
                 if table >= 32:
-                    raise ValueError(f"Voronoi: {err}; lower jitter") from err
+                    raise ArgumentError(f"Voronoi: {err}; lower jitter") from err
                 table = 32
         u, v, width, mids, dropped = _build.links_from_cells(nb, length, mid_x, mid_y, table, n)
         x = tree.x.astype(cp.float64) + ox
@@ -194,7 +194,7 @@ class Voronoi:
         colour = _build.colour_edges(u, v, n)
         colours = int(colour.max()) + 1 if colour.size else 1
         if colours > 32:
-            raise ValueError(f"Voronoi: {colours} slots needed, at most 32 fit; lower jitter")
+            raise ArgumentError(f"Voronoi: {colours} slots needed, at most 32 fit; lower jitter")
         sided = ()
         if self.faces:
             sided = ((-dx / dist, dx / dist), (-dy / dist, dy / dist), (mids[0], mids[2]), (mids[1], mids[3]))
@@ -205,9 +205,9 @@ class Voronoi:
 
     def _check_room(self, built):
         if built["n"] > self.capacity:
-            raise ValueError(f"Voronoi: {built['n']} cells exceed capacity {self.capacity}; grid left unchanged")
+            raise ArgumentError(f"Voronoi: {built['n']} cells exceed capacity {self.capacity}; grid left unchanged")
         if built["colours"] > self.n_neighbours:
-            raise ValueError(f"Voronoi: {built['colours']} slots exceed slots={self.n_neighbours}; grid left unchanged")
+            raise ArgumentError(f"Voronoi: {built['colours']} slots exceed slots={self.n_neighbours}; grid left unchanged")
 
     def _allocate(self):
         cls = self._be.ParameterCls
@@ -295,7 +295,7 @@ class Voronoi:
 
     @property
     def dims(self):
-        """Program dimensions of a per-cell field: ``capacity`` entries on one row."""
+        """Model dimensions of a per-cell field: ``capacity`` entries on one row."""
         return {"nx": self.capacity, "ny": 1}
 
     @property
@@ -381,10 +381,10 @@ class Voronoi:
         that is not finite. Entries from ``n`` on are zero.
         """
         if mode not in _RASTER_MODES:
-            raise ValueError(f"from_raster: unknown mode {mode!r}")
+            raise ArgumentError(f"from_raster: unknown mode {mode!r}")
         arr = cp.asarray(raster)
         if arr.shape != (self.ny, self.nx):
-            raise ValueError(f"from_raster: shape {arr.shape} differs from ({self.ny}, {self.nx})")
+            raise ArgumentError(f"from_raster: shape {arr.shape} differs from ({self.ny}, {self.nx})")
         dtype = arr.dtype if dtype is None else dtype
         n = self.n
         sx, sy = self.site_x, self.site_y
@@ -462,6 +462,30 @@ class Voronoi:
         """Return a field as a host array on the finest raster, piecewise constant per leaf square."""
         return self._tree.to_raster(_raw(field))
 
+    def state(self):
+        """The host copy of the grid: ``{"jitter", "seed", "leaves"}``, the
+        leaves those of its quadtree (``DynamicQuadtree.state``); the cells
+        follow from them."""
+        return {"jitter": self.jitter, "seed": self.seed, "leaves": self._tree.state()}
+
+    def load_state(self, payload):
+        """Rebuild the grid from a ``state()`` payload of a grid with the same
+        jitter, seed and domain; raises before anything is written when it
+        does not fit."""
+        if float(payload.get("jitter", -1)) != self.jitter or int(payload.get("seed", -1)) != self.seed:
+            raise ArgumentError(f"Voronoi state: jitter/seed {payload.get('jitter')}/{payload.get('seed')} "
+                                f"differ from {self.jitter}/{self.seed}")
+        leaves = self._tree.check_state(payload["leaves"])
+        previous = self._tree.state()
+        self._tree._commit(*leaves)
+        try:
+            built = self._geometry(self._tree)
+            self._check_room(built)
+        except BaseException:
+            self._tree.load_state(previous)
+            raise
+        self._commit(self._tree, built)
+
     def adapt(self, flags, fields=None):
         """Refine and coarsen leaves; unavailable on a Voronoi grid, see :meth:`regrid`."""
         raise NotImplementedError("Voronoi has no local refinement; use regrid")
@@ -482,10 +506,10 @@ class Voronoi:
         rasters, moved = [], []
         for arr, rule in pairs:
             if arr.size != self.capacity:
-                raise ValueError(f"{type(rule).__name__}: field has {arr.size} entries, expected {self.capacity}")
+                raise ArgumentError(f"{type(rule).__name__}: field has {arr.size} entries, expected {self.capacity}")
             if isinstance(rule, FromRaster):
                 if rule.op not in _RASTER_MODES:
-                    raise ValueError(f"regrid: unknown raster op {rule.op!r}")
+                    raise ArgumentError(f"regrid: unknown raster op {rule.op!r}")
                 rasters.append((arr, rule))
             elif not rule.regrid_ok:
                 raise NotImplementedError(f"regrid: {type(rule).__name__} works with adapt only")
@@ -575,7 +599,7 @@ class Voronoi:
         NaN marks cells to leave out.
         """
         if not self.faces:
-            raise ValueError("linear_raster: needs a grid built with faces=True")
+            raise ArgumentError("linear_raster: needs a grid built with faces=True")
         n, m = self.n, self.n_links
         ptr = self._array("PTR")[: n + 1].astype(cp.int64)
         rows = cp.repeat(cp.arange(n, dtype=cp.int64), ptr[1:] - ptr[:-1])

@@ -1,14 +1,15 @@
 """CuPy kernels of GraphFloodParticles.
 
-Every factory takes ``(be, bundles, config)`` and returns a frozen kernel or
-routine; the program binds them by leaf name. See ``particles.py`` for the
+Every factory takes ``(be, view, config)`` and returns a Kernel or
+Sequence; the program names what they read. See ``particles.py`` for the
 algorithm. Neighbour k and nk - 1 - k are opposite (grid convention), so
 pushed[j * nk + nk - 1 - k] is what neighbour j = neighbour(i, k) sends to i.
 
 Author: B.G (10/2026)
 """
 
-from pyfastflow.core import HelperBuilder, KernelBuilder, RoutineBuilder, new_uid
+from pyfastflow.core import new_uid
+from pyfastflow.core.model import Helper, Kernel, Sequence
 from pyfastflow.flow._cupy_mfd_accum import persistent_grid_block
 from pyfastflow.flow._program_cupy import _cupy_only
 
@@ -26,15 +27,9 @@ def _cells(config):
     return config["nx"] * config["ny"]
 
 
-def _kernel(be, bundles, text, domain, block=None, helpers=None):
+def _kernel(be, view, text, domain, block=None, helpers=None):
     _cupy_only(be)
-    text = _CONSTANTS + text
-    node = (KernelBuilder(text, domain=domain) if block is None
-            else KernelBuilder(text, domain=domain, block=block))
-    node.compose("grid", bundles["grid"])
-    for address, helper in (helpers or {}).items():
-        node.compose(address, helper)
-    return node.freeze()
+    return Kernel(_CONSTANTS + text, domain=domain, block=block, grid=view["grid"], **(helpers or {}))
 
 
 _QINIT = r'''
@@ -57,8 +52,8 @@ extern "C" __global__ void gfp_qinit(
 '''
 
 
-def qinit_factory(be, bundles, config):
-    return _kernel(be, bundles, _QINIT, _cells(config))
+def qinit_factory(be, view, config):
+    return _kernel(be, view, _QINIT, _cells(config))
 
 
 _REACH_SEED = r'''
@@ -139,13 +134,13 @@ extern "C" __global__ void gfp_reach_sweep(
 }
 '''
 
-def reach_factory(be, bundles, config):
+def reach_factory(be, view, config):
     """Steepest-descent paths downstream of the sources: seed, then sweep."""
     grid, block = persistent_grid_block(blocks_per_sm=1, threads=256)
-    seed = _kernel(be, bundles, _REACH_SEED, _cells(config))
-    sweep = _kernel(be, bundles, _REACH_SWEEP, grid[0] * block[0],
+    seed = _kernel(be, view, _REACH_SEED, _cells(config))
+    sweep = _kernel(be, view, _REACH_SWEEP, grid[0] * block[0],
                     block=block[0])
-    return RoutineBuilder().step("seed", seed).step("sweep", sweep).freeze()
+    return Sequence().add("seed", seed).add("sweep", sweep)
 
 
 _HUPDATE_NEWTON = r'''
@@ -468,12 +463,12 @@ def newton_depth_helper():
     """Frozen helper ``(h, q, width, drop_base, length, manning, alpha,
     relaxation) -> h`` of ``_HUPDATE_NEWTON`` under a unique name."""
     text = _HUPDATE_NEWTON.replace("HUPDATE", f"gfp_hupdate{new_uid()}")
-    return HelperBuilder(text.replace("MIN_SLOPE", f"{_MIN_SLOPE}f")).freeze()
+    return Helper(text.replace("MIN_SLOPE", f"{_MIN_SLOPE}f"))
 
 
-def walk_factory(be, bundles, config):
+def walk_factory(be, view, config):
     """Particle walk with the newton depth update."""
-    return _kernel(be, bundles, _WALK, int(config["threads"]),
+    return _kernel(be, view, _WALK, int(config["threads"]),
                    helpers={"hupdate": newton_depth_helper()})
 
 
@@ -528,5 +523,5 @@ extern "C" __global__ void gfp_outflow(
 '''
 
 
-def outflow_factory(be, bundles, config):
-    return _kernel(be, bundles, _OUTFLOW, _cells(config))
+def outflow_factory(be, view, config):
+    return _kernel(be, view, _OUTFLOW, _cells(config))

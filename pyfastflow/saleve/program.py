@@ -1,5 +1,6 @@
 """Salève: one capacity-sized analytical terrain program with active grid levels."""
 
+from pyfastflow.core.context.errors import ArgumentError
 import math
 from numbers import Integral
 
@@ -39,7 +40,7 @@ class _ActiveField:
     def from_numpy(self, array):
         arr = np.asarray(array)
         if arr.shape != self.shape or arr.dtype != self.dtype:
-            raise ValueError(f"expected {self.shape} {self.dtype}, got {arr.shape} {arr.dtype}")
+            raise ArgumentError(f"expected {self.shape} {self.dtype}, got {arr.shape} {arr.dtype}")
         self.array[...] = cp.asarray(arr)
 
     def to_numpy(self):
@@ -78,33 +79,33 @@ class SaleveProgram:
                  cliff_iterations=50, cliff_learning_rate=0.01,
                  cliff_river_weight=1.0 / 3.0):
         if slope_correction not in SLOPE_CORRECTIONS:
-            raise ValueError(f"slope_correction must be one of {SLOPE_CORRECTIONS}")
+            raise ArgumentError(f"slope_correction must be one of {SLOPE_CORRECTIONS}")
         if not math.isfinite(min_link_slope) or min_link_slope <= 0:
-            raise ValueError("min_link_slope must be finite and positive")
+            raise ArgumentError("min_link_slope must be finite and positive")
         if not math.isfinite(max_slope_correction) or max_slope_correction < 1:
-            raise ValueError("max_slope_correction must be finite and >= 1")
+            raise ArgumentError("max_slope_correction must be finite and >= 1")
         if not math.isfinite(critical_slope) or critical_slope <= 0:
-            raise ValueError("critical_slope must be finite and positive")
+            raise ArgumentError("critical_slope must be finite and positive")
         if np.ndim(thermal_erosion) == 0:
             if not math.isfinite(float(thermal_erosion)) or thermal_erosion < 0:
-                raise ValueError("thermal_erosion must be finite and non-negative")
+                raise ArgumentError("thermal_erosion must be finite and non-negative")
         else:
             thermal_array = np.asarray(thermal_erosion)
             if not np.isfinite(thermal_array).all() or (thermal_array < 0).any():
-                raise ValueError("thermal_erosion must be finite and non-negative")
+                raise ArgumentError("thermal_erosion must be finite and non-negative")
         hill_array = np.asarray(hillslope_erosion)
         if not np.isfinite(hill_array).all() or (hill_array < 0).any():
-            raise ValueError("hillslope_erosion must be finite and non-negative")
+            raise ArgumentError("hillslope_erosion must be finite and non-negative")
         if not math.isfinite(hack_constant) or hack_constant <= 0:
-            raise ValueError("hack_constant must be finite and positive")
+            raise ArgumentError("hack_constant must be finite and positive")
         if not math.isfinite(hack_exponent) or hack_exponent < 0:
-            raise ValueError("hack_exponent must be finite and non-negative")
+            raise ArgumentError("hack_exponent must be finite and non-negative")
         if not isinstance(cliff_iterations, Integral) or cliff_iterations < 0:
-            raise ValueError("cliff_iterations must be a non-negative integer")
+            raise ArgumentError("cliff_iterations must be a non-negative integer")
         if not math.isfinite(cliff_learning_rate) or cliff_learning_rate <= 0:
-            raise ValueError("cliff_learning_rate must be finite and positive")
+            raise ArgumentError("cliff_learning_rate must be finite and positive")
         if not math.isfinite(cliff_river_weight) or not 0 <= cliff_river_weight <= 1:
-            raise ValueError("cliff_river_weight must lie in [0, 1]")
+            raise ArgumentError("cliff_river_weight must lie in [0, 1]")
         self.nx, self.ny, self.dx = int(nx), int(ny), float(dx)
         self._finest_nx, self._finest_ny = self.nx, self.ny
         self._thermal_option = thermal_erosion
@@ -198,7 +199,7 @@ class SaleveProgram:
 
     def _set_active(self, nx, ny, dx):
         self.nx, self.ny, self.dx = int(nx), int(ny), float(dx)
-        grid = self.flow._bundle_params["grid"]
+        grid = self.flow._groups["grid"][1]
         grid["NX"].set(self.nx)
         grid["NY"].set(self.ny)
         grid["DX"].set(self.dx)
@@ -211,7 +212,7 @@ class SaleveProgram:
                 solver.active_dx.set(self.dx)
         if self._cliff is not None:
             self._cliff.active_n.set(n)
-            cliff_grid = self._cliff._bundle_params["grid"]
+            cliff_grid = self._cliff._groups["grid"][1]
             cliff_grid["NX"].set(self.nx)
             cliff_grid["NY"].set(self.ny)
         self._levels.active_nx.set(self.nx)
@@ -308,7 +309,7 @@ class SaleveProgram:
             raise RuntimeError("cliff_optimization=True is required")
         count = self._cliff_iterations if iterations is None else iterations
         if not isinstance(count, Integral) or count < 0:
-            raise ValueError("iterations must be a non-negative integer")
+            raise ArgumentError("iterations must be a non-negative integer")
         if count == 0:
             return
         n = self.nx * self.ny
@@ -325,7 +326,7 @@ class SaleveProgram:
         cliff.scale.set(maximum - minimum)
         cliff.learning_rate.set(self._cliff_learning_rate)
         cliff.river_weight.set(self._cliff_river_weight)
-        cliff._bundle_params["grid"]["NODATA_MASK"].handle().array.ravel()[:n] = (
+        cliff._groups["grid"][1]["NODATA_MASK"].handle().array.ravel()[:n] = (
             self.flow.nodata_mask.array.ravel()[:n])
         cliff._data["area"].array.ravel()[:n] = self.flow.drainage.array.ravel()[:n]
         cliff.initialize()
@@ -370,7 +371,7 @@ class SaleveProgram:
         """Solve at target time on the current receiver forest and drainage."""
         self._require_initialized()
         if not math.isfinite(time) or time < 0:
-            raise ValueError("time must be finite and non-negative")
+            raise ArgumentError("time must be finite and non-negative")
         if time == 0:
             n = self.nx * self.ny
             self.flow.z.array[:n] = self.steady.outlet_z.array[:n]
@@ -427,27 +428,27 @@ class SaleveProgram:
     def _run_multigrid(self, *, time, levels, iterations, relaxation):
         self._require_initialized()
         if not isinstance(levels, Integral) or isinstance(levels, bool) or levels < 1:
-            raise ValueError("levels must be a positive integer")
+            raise ArgumentError("levels must be a positive integer")
         if isinstance(iterations, Integral) and not isinstance(iterations, bool):
             schedule = (int(iterations),) * levels
         else:
             try:
                 schedule = tuple(iterations)
             except TypeError as exc:
-                raise ValueError("iterations must be an integer or a sequence") from exc
+                raise ArgumentError("iterations must be an integer or a sequence") from exc
         if len(schedule) != levels or any(
             not isinstance(n, Integral) or isinstance(n, bool) or n < 0
             for n in schedule
         ):
-            raise ValueError("iterations must give a non-negative count per level")
+            raise ArgumentError("iterations must give a non-negative count per level")
         if not math.isfinite(relaxation) or not 0 < relaxation <= 1:
-            raise ValueError("relaxation must be finite and in (0, 1]")
+            raise ArgumentError("relaxation must be finite and in (0, 1]")
         if time is not None and (not math.isfinite(time) or time < 0):
-            raise ValueError("time must be finite and non-negative")
+            raise ArgumentError("time must be finite and non-negative")
         nx, ny = self.nx, self.ny
         for _ in range(levels - 1):
             if nx < 4 or ny < 4 or nx % 2 or ny % 2:
-                raise ValueError("requested levels cannot be reached by 2x restriction")
+                raise ArgumentError("requested levels cannot be reached by 2x restriction")
             nx //= 2
             ny //= 2
         if time == 0:
@@ -496,7 +497,7 @@ class SaleveProgram:
         self._require_initialized()
         nx, ny = self.nx, self.ny
         if nx < 4 or ny < 4 or nx % 2 or ny % 2:
-            raise ValueError("restrict requires even nx, ny >= 4")
+            raise ArgumentError("restrict requires even nx, ny >= 4")
         n = nx * ny
         masks = {"nodata": cp.copy(self.flow.nodata_mask.array[:n])}
         if self._outlet_mode == "mask":
@@ -544,7 +545,7 @@ class SaleveProgram:
         """Return to the previous finer grid, prolonging the working z."""
         self._require_initialized()
         if not self._history:
-            raise ValueError("no coarser-level hop to undo")
+            raise ArgumentError("no coarser-level hop to undo")
         nx, ny, dx, z0, masks, fields = self._history[-1]
         self._levels.copy_n.set(nx * ny)
         self._levels.prolong_z()

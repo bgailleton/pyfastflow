@@ -2,19 +2,22 @@
 
 :class:`Voronoi` puts one site in each leaf of a balanced quadtree and takes the
 Voronoi cells of those sites as its cells. Links are orthogonal to their faces at
-every resolution change. Compose ``grid.group`` into a feature and bind
-``grid.parameters``, as with :func:`pyfastflow.grid.make_grid_group`.
+every resolution change. ``grid.group`` is a kernel's part ``grid`` and
+``grid.parameters`` the namespace group ``grid``, as with
+:func:`pyfastflow.grid.make_grid_group`.
 
 Author: B.G (11/2026)
 """
 
-from ..core import Backend, FrozenGroup, GroupBuilder, require_backend, share_leaf
+from pyfastflow.core.context.errors import ArgumentError
+from ..core import Backend, require_backend
+from ..core.model import Group
 
 _LEAVES = ("N", "CAPACITY", "DX0", "N_NEIGHBOURS", "LEVEL", "FLAGS", "PTR", "ADJ", "SLOTS",
            "X", "Y", "OX", "OY", "WIDTH", "DIST", "AREA", "NX", "NY", "MX", "MY", "BORDER", "SCALE", "REACH")
 
 
-def make_voronoi_group(be: Backend, *, nodata: bool = False) -> FrozenGroup:
+def make_voronoi_group(be: Backend, *, nodata: bool = False) -> Group:
     """Return reusable Voronoi grid helpers.
 
     Parameters
@@ -26,7 +29,7 @@ def make_voronoi_group(be: Backend, *, nodata: bool = False) -> FrozenGroup:
 
     Returns
     -------
-    FrozenGroup
+    Group
         Helpers with a parameter slot for each of ``N``, ``CAPACITY``, ``DX0``,
         ``N_NEIGHBOURS``, ``LEVEL``, ``FLAGS``, ``PTR``, ``ADJ``, ``SLOTS``,
         ``X``, ``Y``, ``OX``, ``OY``, ``WIDTH``, ``DIST``, ``AREA``, ``NX``, ``NY``,
@@ -63,16 +66,12 @@ def make_voronoi_group(be: Backend, *, nodata: bool = False) -> FrozenGroup:
     """
     be = require_backend(be)
     if be.family != "cupy":
-        raise ValueError(f"make_voronoi_group: cupy only, got backend family {be.family!r}")
+        raise ArgumentError(f"make_voronoi_group: cupy only, got backend family {be.family!r}")
     from . import _cupy_blocks as blocks
 
-    group = GroupBuilder()
-    for leaf in _LEAVES:
-        group.param(leaf)
-    blocks.build_group(group, nodata=nodata)
-    for leaf in _LEAVES:
-        share_leaf(group, leaf)
-    return group.freeze()
+    parts = {}
+    blocks.build_group(parts, nodata=nodata)
+    return Group(params=_LEAVES, **parts)
 
 
 from ._grid import Conserved, FilledRaster, Voronoi

@@ -15,6 +15,7 @@ import pyfastflow
 
 _MODULES = [
     "pyfastflow.core.context",
+    "pyfastflow.core.model",
     "pyfastflow.core.pool",
     "pyfastflow.grid",
     "pyfastflow.noise",

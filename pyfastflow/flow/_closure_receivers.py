@@ -2,8 +2,8 @@
 
 import math
 
-from ..core import HelperBuilder, KernelBuilder, SlotKind, share_leaf
 from ._closure_shared import _tensor_annotation
+from ..core.model import Helper, Kernel
 
 _SQRT2 = math.sqrt(2.0)
 
@@ -61,13 +61,13 @@ def _rand_unit_tmpl(ctx, i, k):
 def build_distance_slope_helpers(grid, *, topology: str, diagonal_partition_correction: bool):
     """
     dist_from_k_corrected/dist_between_nodes_corrected/slope_from_values_k/
-    slope_between_nodes, each composing its own occurrence of ``grid``.
+    slope_between_nodes, each with ``grid`` as its part ``grid``.
     ``diagonal_partition_correction`` only changes anything
     when `topology == "D8"` - the "corrected" distance helpers otherwise
     simply call straight through to `grid`'s own dist_from_k/
     dist_between_nodes, no correction applied.
 
-    Returns {name: HelperBuilder}.
+    Returns {name: Helper}.
 
     """
     d8 = topology == "D8"
@@ -76,18 +76,14 @@ def build_distance_slope_helpers(grid, *, topology: str, diagonal_partition_corr
     dist_from_k_tmpl = _dist_from_k_corrected_tmpl if correct else _dist_from_k_tmpl
     dist_between_tmpl = _dist_between_nodes_corrected_tmpl if correct else _dist_between_nodes_tmpl
 
-    dist_from_k_corrected = HelperBuilder(dist_from_k_tmpl).compose("grid", grid).freeze()
-    dist_between_nodes_corrected = HelperBuilder(dist_between_tmpl).compose("grid", grid).freeze()
+    dist_from_k_corrected = Helper(dist_from_k_tmpl, grid=grid)
+    dist_between_nodes_corrected = Helper(dist_between_tmpl, grid=grid)
 
     slope_from_values_k = (
-        HelperBuilder(_slope_from_values_k_tmpl)
-        .compose("dist_from_k_corrected", dist_from_k_corrected)
-        .freeze()
+        Helper(_slope_from_values_k_tmpl, dist_from_k_corrected=dist_from_k_corrected)
     )
     slope_between_nodes = (
-        HelperBuilder(_slope_between_nodes_tmpl)
-        .compose("dist_between_nodes_corrected", dist_between_nodes_corrected)
-        .freeze()
+        Helper(_slope_between_nodes_tmpl, dist_between_nodes_corrected=dist_between_nodes_corrected)
     )
 
     return {
@@ -100,11 +96,11 @@ def build_distance_slope_helpers(grid, *, topology: str, diagonal_partition_corr
 
 def build_rand_unit(hash_u32):
     """
-    rand_unit(i, k) HelperBuilder, wiring its own `SEED` PARAM slot and
-    composing the caller-supplied ``hash_u32`` helper from :mod:`pyfastflow.noise`.
+    rand_unit(i, k) ``Helper``, reading the parameter `SEED`, with the
+    caller-supplied ``hash_u32`` helper from :mod:`pyfastflow.noise` as a part.
 
     """
-    return HelperBuilder(_rand_unit_tmpl).compose("hash_u32", hash_u32).freeze()
+    return Helper(_rand_unit_tmpl, hash_u32=hash_u32)
 
 
 def build_receivers(
@@ -119,23 +115,21 @@ def build_receivers(
     h_aware: bool,
 ):
     """
-    Build one closure-backend `receivers` KernelBuilder (data args (z, rec) or
+    Build one closure-backend `receivers` ``Kernel`` (data args (z, rec) or
     (z, h, rec) depending on `h_aware`) plus the distance/slope (and, for
-    mode="stochastic", rand_unit) HelperBuilders it is made of - picking one
+    mode="stochastic", rand_unit) ``Helper`` recipes it is made of - picking one
     of four kernel body variants (mode x h_aware), never branching on either
     inside a single kernel body.
 
-    `hash_u32` is the noise module's public hash_u32 FrozenHelper, reused
+    `hash_u32` is the noise module's public hash_u32 ``Helper``, reused
     here rather than re-implemented, so rand_unit and noise's own white_unit
     share the exact same integer hash. Required, and only used, when
     mode="stochastic".
 
-    `receivers`'s own top-level PARAM slots are every name `grid` itself
-    wires (NX/NY/DX/N_NEIGHBOURS, plus NODATA_MASK/OUTLET_MASK if `grid` has
-    them), each build-phase-shared (`_share_leaf`) with both of `grid`'s own
-    independent occurrences in this kernel's composed subtree. A caller binds
-    e.g. ``NX`` once on the compiled
-    receivers kernel, not once per occurrence.
+    `grid`'s parameters (NX/NY/DX/N_NEIGHBOURS, plus NODATA_MASK/
+    OUTLET_MASK if `grid` has them) resolve in the namespace group ``grid``,
+    one entry each for the kernel and every helper that has `grid` as a
+    part.
 
     Parameters
     ----------
@@ -143,8 +137,8 @@ def build_receivers(
         "taichi" or "quadrants".
     backend_mod
         The bound `ti`/`qd` module.
-    grid : FrozenGroup
-    hash_u32 : FrozenHelper
+    grid : Group
+    hash_u32 : Helper
         Required for randomized modes.
     mode : str
         "steepest", "stochastic", or "slope_weighted_fixed".
@@ -156,7 +150,7 @@ def build_receivers(
     Returns
     -------
     dict
-        {name: HelperBuilder/KernelBuilder} - the distance/slope helpers
+        {name: Helper/Kernel} - the distance/slope helpers
         plus "receivers", plus "rand_unit" when mode="stochastic".
 
     """
@@ -315,17 +309,6 @@ def build_receivers(
                     draw -= weight
                 rec[i] = selected
 
-    kb = KernelBuilder(receivers_tmpl)
-    grid_param_names = grid.slots.names(SlotKind.PARAM)
-    for name in grid_param_names:
-        kb.param(name)
-    kb.compose("grid", grid)
-    kb.compose("slope", slope)
-    if mode in ("stochastic", "slope_weighted_fixed"):
-        kb.compose("rand_unit", out["rand_unit"])
-
-    for name in grid_param_names:
-        share_leaf(kb, name)
-
-    out["receivers"] = kb.freeze()
+    parts = {"rand_unit": out["rand_unit"]} if mode in ("stochastic", "slope_weighted_fixed") else {}
+    out["receivers"] = Kernel(receivers_tmpl, grid=grid, slope=slope, **parts)
     return out

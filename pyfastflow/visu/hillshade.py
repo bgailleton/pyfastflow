@@ -1,25 +1,31 @@
-"""Reusable CuPy single- and multi-direction hillshading Program."""
+"""Reusable CuPy hillshading model: ``render`` shades ``z`` into ``image`` with
+one light (``method="hillshade"``, azimuth ``azimuth``) or four lights 90
+degrees apart (``"multishade"``), at ``altitude`` degrees, with gradients
+of ``z_factor * z`` by central differences over ``dx``.
 
-from pyfastflow.core import Backend, KernelBuilder
-from pyfastflow.core.context.program import Dim, ProgramBuilder
+Author: B.G (11/2026)
+"""
+
+from pyfastflow.core.context.errors import ArgumentError
+from pyfastflow.core import Backend
+from pyfastflow.core.model import Dim, Kernel, Model
 
 
 def _cupy_only(be: Backend) -> None:
     if be.name != "cupy":
-        raise ValueError(f"HillshadeProgram is cupy-only, got {be.name!r}")
+        raise ArgumentError(f"HillshadeProgram is cupy-only, got {be.name!r}")
 
 
-def _shade_factory(multidirectional: bool):
-    def factory(be, _bundles, config):
-        _cupy_only(be)
-        nx, ny = int(config["nx"]), int(config["ny"])
-        n = nx * ny
-        dx = float(config["dx"])
-        altitude = float(config["altitude"])
-        azimuth = float(config["azimuth"])
-        z_factor = float(config["z_factor"])
-        nlights = 4 if multidirectional else 1
-        source = f'''
+def _render(be, _view, config):
+    _cupy_only(be)
+    nx, ny = int(config["nx"]), int(config["ny"])
+    n = nx * ny
+    dx = float(config["dx"])
+    altitude = float(config["altitude"])
+    azimuth = float(config["azimuth"])
+    z_factor = float(config["z_factor"])
+    nlights = 4 if config["method"] == "multishade" else 1
+    source = f'''
 __device__ float shade_one(float gx, float gy, float altitude, float azimuth) {{
     const float deg = 0.017453292519943295f;
     float slope = atan2f(sqrtf(gx * gx + gy * gy), 1.0f);
@@ -52,31 +58,28 @@ extern "C" __global__ void terrain_shade(const float* z, float* image) {{
     image[i] = value / {float(nlights):.1f}f;
 }}
 '''
-        return KernelBuilder(source, domain=n).freeze()
-
-    return factory
+    return Kernel(source, domain=n)
 
 
 def build_hillshade_program() -> type:
-    """Build a CuPy shading Program with single and four-light modes."""
-    b = ProgramBuilder("HillshadeProgram")
-    b.dim("ny").dim("nx")
-    b.config("ny").config("nx")
-    b.config("method", choices=("hillshade", "multishade"), default="multishade")
-    b.config("dx", default=1.0)
-    b.config("azimuth", default=315.0)
-    b.config("altitude", default=45.0)
-    b.config("z_factor", default=1.0)
-    b.data("z", "f32", (Dim("ny"), Dim("nx")), role="input", shape_source=True)
-    b.data("image", "f32", (Dim("ny"), Dim("nx")), role="output")
-    binding = {"z": "z", "image": "image"}
-    b.add("render_hillshade", _shade_factory(False), bind=binding)
-    b.add("render_multishade", _shade_factory(True), bind=binding)
-    b.dispatch("render", on="method", cases={
-        "hillshade": "render_hillshade",
-        "multishade": "render_multishade",
-    })
-    return b.freeze()
+    """The shading model class (module docstring)."""
+
+    class HillshadeProgram(Model):
+        @classmethod
+        def declare(cls, d):
+            super().declare(d)
+            d.dim("ny").dim("nx")
+            d.config("ny").config("nx")
+            d.config("method", choices=("hillshade", "multishade"), default="multishade")
+            d.config("dx", default=1.0)
+            d.config("azimuth", default=315.0)
+            d.config("altitude", default=45.0)
+            d.config("z_factor", default=1.0)
+            d.data("z", "f32", (Dim("ny"), Dim("nx")), role="input", shape_source=True)
+            d.data("image", "f32", (Dim("ny"), Dim("nx")), role="output")
+            d.sequence("render", _render)
+
+    return HillshadeProgram
 
 
 HillshadeProgram = build_hillshade_program()

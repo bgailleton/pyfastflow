@@ -1,6 +1,6 @@
 """Python white- and Perlin-noise templates for Taichi and Quadrants."""
 
-from ..core import freeze_helper as _helper
+from ..core.model import Helper
 
 # ---------------------------------------------------------------------------
 # shared: flat index -> row / column
@@ -136,37 +136,27 @@ def _at_perlin_tmpl(ctx, i):
 
 def build_hash_u32():
     """Build the standalone integer hash helper."""
-    return _helper(_hash_u32_tmpl)
+    return Helper(_hash_u32_tmpl)
 
 
 def build_group(group, *, kind):
-    """Compose the selected closure-backend noise helpers onto ``group``."""
-    row = _helper(_row_tmpl, params=["NX"])
-    col = _helper(_col_tmpl, params=["NX"])
+    """Add the selected closure-backend noise helpers to the parts mapping ``group``."""
+    row = Helper(_row_tmpl)
+    col = Helper(_col_tmpl)
     hash_u32 = build_hash_u32()
-    group.compose("hash_u32", hash_u32)
+    group["hash_u32"] = hash_u32
 
     if kind == "white":
-        white_unit = _helper(
-            _white_unit_tmpl,
-            params=["SEED"],
-            helpers={"_ROW": row, "_COL": col, "_HASH": hash_u32},
-        )
-        at = _helper(_at_white_tmpl, params=["AMPLITUDE"], helpers={"_WHITEUNIT": white_unit})
-        group.compose("at", at)
-        group.compose("white_unit", white_unit)
+        white_unit = Helper(_white_unit_tmpl, _ROW=row, _COL=col, _HASH=hash_u32)
+        at = Helper(_at_white_tmpl, _WHITEUNIT=white_unit)
+        group["at"] = at
+        group["white_unit"] = white_unit
         return
 
-    fade = _helper(_fade_tmpl)
-    lerp = _helper(_lerp_tmpl)
-    grad = _helper(_grad_tmpl)
-    perlin_at = _helper(
-        _perlin_at_tmpl, params=["PERM"], helpers={"_FADE": fade, "_LERP": lerp, "_GRAD": grad}
-    )
-    at = _helper(
-        _at_perlin_tmpl,
-        params=["NX", "NY", "FX", "FY", "OCTAVES", "PERSISTENCE", "AMPLITUDE"],
-        helpers={"_ROW": row, "_COL": col, "_PERLINAT": perlin_at},
-    )
-    group.compose("at", at)
-    group.compose("perlin_at", perlin_at)
+    fade = Helper(_fade_tmpl)
+    lerp = Helper(_lerp_tmpl)
+    grad = Helper(_grad_tmpl)
+    perlin_at = Helper(_perlin_at_tmpl, _FADE=fade, _LERP=lerp, _GRAD=grad)
+    at = Helper(_at_perlin_tmpl, _ROW=row, _COL=col, _PERLINAT=perlin_at)
+    group["at"] = at
+    group["perlin_at"] = perlin_at

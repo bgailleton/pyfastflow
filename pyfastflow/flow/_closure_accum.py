@@ -1,6 +1,6 @@
 """Taichi and Quadrants templates for flow accumulation."""
 
-from ..core import HelperBuilder, KernelBuilder, SequenceBuilder
+from ..core.model import Helper, Kernel, Sequence
 from ._closure_shared import _tensor_annotation
 
 
@@ -25,26 +25,20 @@ def _update_src_tmpl(ctx, src, tid, flip):
 
 def build_ping_pong_helpers():
     """
-    get_src(src, tid)/update_src(src, tid, flip) HelperBuilders - same
-    sign/magnitude encoding as the shared ping-pong helpers, each wiring its
-    own ``ITER`` parameter. A caller composing both into a kernel that also
-    wires its own `ITER` (rake_compress_accum does not - it only reaches
-    `ITER` through these two helpers) would `share("ITER", "get_src.ITER",
-    "update_src.ITER")` to collapse the two occurrences; rake_compress_accum
-    reaches `ITER` directly at its own top level in addition to composing
-    both helpers, so it shares its own wired `ITER` with both instead (see
-    build_rake_compress).
+    get_src(src, tid)/update_src(src, tid, flip) ``Helper`` recipes - same
+    sign/magnitude encoding as the shared ping-pong helpers, each reading
+    the parameter ``ITER``. Every ``ITER`` of a kernel and its helpers
+    resolves to the one namespace entry ``ITER``.
 
     """
-    get_src = HelperBuilder(_get_src_tmpl).freeze()
-    update_src = HelperBuilder(_update_src_tmpl).freeze()
+    get_src = Helper(_get_src_tmpl)
+    update_src = Helper(_update_src_tmpl)
     return get_src, update_src
 
 
 def build_atomic(*, backend: str, backend_mod, n_flat: int):
     """
-    accum_downstream_atomic KernelBuilder (new builder/frozen/bound stack -
-    ../core/context/builder.py, frozen.py, bound.py), data args (rec, q):
+    accum_downstream_atomic ``Kernel``, data args (rec, q):
     q[i] is initialized from `ctx.SOURCE.get(i)`, then every node walks its
     receiver chain to the root atomic-adding its own weight into each
     downstream node. Requires an acyclic receiver graph (run after
@@ -52,12 +46,11 @@ def build_atomic(*, backend: str, backend_mod, n_flat: int):
     the result instead of hanging, rather than guaranteeing correctness on
     one.
 
-    `SOURCE` is this kernel's own wired PARAM slot (any mode - const,
-    scalar or field) - a caller binds a Parameter there after `.build()`,
-    exactly like any other PARAM slot. ``ctx.bk.atomic_add`` is what a genuinely concurrent
-    accumulation into a DATA-typed `q` needs - PARAM access stays strict
-    get()/set_node() (a plain, non-atomic write), so `q` is wired as DATA,
-    not PARAM, the same "genuinely concurrent write" classification
+    `SOURCE` is a parameter (any mode - const, scalar or field) of the
+    caller's namespace. ``ctx.bk.atomic_add`` is what a genuinely concurrent
+    accumulation into a data `q` needs - parameter access stays strict
+    get()/set_node() (a plain, non-atomic write), so `q` is data, not a
+    parameter, the same "genuinely concurrent write" classification
     ../ops/__init__.py's Reduce already establishes for its own accumulator.
 
     Parameters
@@ -70,7 +63,7 @@ def build_atomic(*, backend: str, backend_mod, n_flat: int):
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -91,13 +84,13 @@ def build_atomic(*, backend: str, backend_mod, n_flat: int):
                 guard += 1
             ctx.bk.atomic_add(q[j], wi)
 
-    return KernelBuilder(accum_downstream_atomic_tmpl).freeze()
+    return Kernel(accum_downstream_atomic_tmpl)
 
 
 def build_rake_compress(*, backend: str, backend_mod, n_neighbours: int, logn: int):
     """
-    SequenceBuilder for the rake-and-compress accumulation, plus the
-    KernelBuilders it is made of.
+    ``Sequence`` for the rake-and-compress accumulation, plus the
+    ``Kernel`` recipes it is made of.
 
     Steps: zero_init (ndonors, ndonors_alt, src) -> reset_iteration (ITER=0)
     -> q_init (q[i]=SOURCE.get(i)) -> receivers_to_donors (atomic donor-list
@@ -108,15 +101,12 @@ def build_rake_compress(*, backend: str, backend_mod, n_neighbours: int, logn: i
     `for` loop bumps ITER by 1 after every rake pass, as a separate
     offloaded task ordered after it) -> fuse_accum_buffers.
 
-    Composed names: "zero_init", "reset_iteration", "q_init",
-    "receivers_to_donors", "rake_step" (the rake_compress_accum kernel,
-    referenced by the loop), "decrement_iteration", "fuse_accum_buffers".
-    PARAM addresses needing a bound Parameter: "q_init.SOURCE",
-    "reset_iteration.ITER", "rake_step.ITER", "rake_step.get_src.ITER",
-    "rake_step.update_src.ITER", "decrement_iteration.ITER",
-    "fuse_accum_buffers.get_src.ITER" (the same Parameter at all six ITER
-    addresses. DATA addresses: this sequence's own {step}.{arg}
-    for every kernel's own DATA name (see each template below).
+    Step names: "zero_init", "reset_iteration", "q_init",
+    "receivers_to_donors", the loop "rake" over "rake_step" (the
+    rake_compress_accum kernel), "decrement_iteration",
+    "fuse_accum_buffers". The namespace holds the parameters ``SOURCE`` and
+    ``ITER`` (one entry for every step and helper) and the data under each
+    template's own argument names (see each template below).
 
     Parameters
     ----------
@@ -129,11 +119,10 @@ def build_rake_compress(*, backend: str, backend_mod, n_neighbours: int, logn: i
 
     Returns
     -------
-    tuple[SequenceBuilder, dict]
-        (sequence_builder, kernel_builders_dict) - the dict exposes every
-        constituent FrozenKernel individually (keyed by its own name,
-        "rake_step" aliased as "rake_compress_accum" for parity with the
-        pre-port naming), for direct standalone use if ever wanted.
+    tuple[Sequence, dict]
+        (sequence, kernels) - the dict exposes every constituent ``Kernel``
+        by its template name ("rake_step" is "rake_compress_accum"), for
+        standalone use.
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -223,21 +212,16 @@ def build_rake_compress(*, backend: str, backend_mod, n_neighbours: int, logn: i
             if ctx.get_src(src, tid):
                 q[tid] = q_alt[tid]
 
-    zero_init = KernelBuilder(zero_init_tmpl).freeze()
-    reset_iteration = KernelBuilder(reset_iteration_tmpl).freeze()
-    decrement_iteration = KernelBuilder(decrement_iteration_tmpl).freeze()
-    q_init = KernelBuilder(q_init_tmpl).freeze()
-    receivers_to_donors = KernelBuilder(receivers_to_donors_tmpl).freeze()
+    zero_init = Kernel(zero_init_tmpl)
+    reset_iteration = Kernel(reset_iteration_tmpl)
+    decrement_iteration = Kernel(decrement_iteration_tmpl)
+    q_init = Kernel(q_init_tmpl)
+    receivers_to_donors = Kernel(receivers_to_donors_tmpl)
     rake_compress_accum = (
-        KernelBuilder(rake_compress_accum_tmpl)
-        .compose("get_src", get_src)
-        .compose("update_src", update_src)
-        .freeze()
+        Kernel(rake_compress_accum_tmpl, get_src=get_src, update_src=update_src)
     )
     fuse_accum_buffers = (
-        KernelBuilder(fuse_accum_buffers_tmpl)
-        .compose("get_src", get_src)
-        .freeze()
+        Kernel(fuse_accum_buffers_tmpl, get_src=get_src)
     )
 
     kernels = {
@@ -250,48 +234,35 @@ def build_rake_compress(*, backend: str, backend_mod, n_neighbours: int, logn: i
         "fuse_accum_buffers": fuse_accum_buffers,
     }
 
-    sb = SequenceBuilder()
-    sb.add("zero_init", zero_init)
-    sb.add("reset_iteration", reset_iteration)
-    sb.add("q_init", q_init)
-    sb.add("receivers_to_donors", receivers_to_donors)
-    sb.add("rake_step", rake_compress_accum)
-    sb.add("decrement_iteration", decrement_iteration)
-    sb.add("fuse_accum_buffers", fuse_accum_buffers)
-
-    sb.step("zero_init")
-    sb.step("reset_iteration")
-    sb.step("q_init")
-    sb.step("receivers_to_donors")
-    sb.loop(body=["rake_step"], max_times=logn + 1)
-    sb.step("decrement_iteration")
-    sb.step("fuse_accum_buffers")
-
-    return sb, kernels
+    seq = (Sequence().add("zero_init", zero_init).add("reset_iteration", reset_iteration)
+           .add("q_init", q_init).add("receivers_to_donors", receivers_to_donors)
+           .loop("rake", Sequence().add("rake_step", rake_compress_accum), logn + 1)
+           .add("decrement_iteration", decrement_iteration).add("fuse_accum_buffers", fuse_accum_buffers))
+    return seq, kernels
 
 
 def build_pointer_jump_push(*, backend: str, backend_mod, rounds: int):
     """
-    SequenceBuilder for pointer-jump-push accumulation and its constituent
-    kernels. Two independently bound steps provide the ping-pong state.
+    ``Sequence`` for pointer-jump-push accumulation and its constituent
+    kernels. Two steps of the same kernel, renamed oppositely, provide the
+    ping-pong state.
 
     Steps: q_init (q[i]=SOURCE.get(i)) -> copy_rec_to_work (rec -> work, so
     round 0 is not a special case and rec itself is never written) ->
-    loop(["step_a", "step_b"], max_times=rounds // 2) (`rounds`, already
+    loop "rounds" over ["step_a", "step_b"], rounds // 2 times (`rounds`, already
     rounded to even by the caller - see make_accumulation). An even round
     count makes the net effect of alternating step_a/step_b land back in the
     same buffer roles it started from, so the result always ends up in
-    whichever buffers "step_a"'s own rec_curr/q_curr address was bound to,
-    with no host-side conditional copy-back.
+    whichever buffers "step_a"'s rec_curr/q_curr are renamed to, with no
+    host-side conditional copy-back.
 
-    Composed names: ``q_init``, ``copy_rec_to_work``, ``step_a``, and
-    ``step_b``. The same ``accum_pointer_jump_push_step`` FrozenKernel is
-    composed twice with different DATA bindings.
-    PARAM addresses needing a bound Parameter: "q_init.SOURCE". DATA
-    addresses: "q_init.q", "copy_rec_to_work.rec"/"copy_rec_to_work.work",
-    "step_a.rec_curr"/"step_a.rec_next"/"step_a.q_curr"/"step_a.q_next" bound
-    to (work, work2, q, q_work), "step_b"'s own four bound to the mirror
-    (work2, work, q_work, q).
+    Step names: ``q_init``, ``copy_rec_to_work``, ``step_a`` and
+    ``step_b``; the same ``accum_pointer_jump_push_step`` kernel is added
+    twice with different renames. The namespace holds the parameter
+    ``SOURCE`` and the data ``q``, ``rec``, ``work``, ``work2`` and
+    ``q_work``: "step_a" renames (rec_curr, rec_next, q_curr, q_next) to
+    (work, work2, q, q_work), "step_b" to the mirror (work2, work, q_work,
+    q).
 
     Retirement rule: when a node's parent
     is a sink in the current jumped graph (grandparent == parent), the node
@@ -309,7 +280,7 @@ def build_pointer_jump_push(*, backend: str, backend_mod, rounds: int):
 
     Returns
     -------
-    tuple[SequenceBuilder, dict]
+    tuple[Sequence, dict]
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -335,20 +306,14 @@ def build_pointer_jump_push(*, backend: str, backend_mod, rounds: int):
                 grandparent = rec_curr[parent]
                 rec_next[i] = i if grandparent == parent else grandparent
 
-    q_init = KernelBuilder(q_init_tmpl).freeze()
-    copy_rec_to_work = KernelBuilder(copy_rec_to_work_tmpl).freeze()
-    step = KernelBuilder(accum_pointer_jump_push_step_tmpl).freeze()
+    q_init = Kernel(q_init_tmpl)
+    copy_rec_to_work = Kernel(copy_rec_to_work_tmpl)
+    step = Kernel(accum_pointer_jump_push_step_tmpl)
 
     kernels = {"q_init": q_init, "copy_rec_to_work": copy_rec_to_work, "accum_pointer_jump_push_step": step}
 
-    sb = SequenceBuilder()
-    sb.add("q_init", q_init)
-    sb.add("copy_rec_to_work", copy_rec_to_work)
-    sb.add("step_a", step)
-    sb.add("step_b", step)
-
-    sb.step("q_init")
-    sb.step("copy_rec_to_work")
-    sb.loop(body=["step_a", "step_b"], max_times=rounds // 2)
-
-    return sb, kernels
+    body = (Sequence()
+            .add("step_a", step, rec_curr="work", rec_next="work2", q_curr="q", q_next="q_work")
+            .add("step_b", step, rec_curr="work2", rec_next="work", q_curr="q_work", q_next="q"))
+    seq = Sequence().add("q_init", q_init).add("copy_rec_to_work", copy_rec_to_work).loop("rounds", body, rounds // 2)
+    return seq, kernels

@@ -1,11 +1,13 @@
 """Linear shared stream-power coefficients and GOLEM layer bookkeeping."""
 
-from pyfastflow.core import KernelBuilder, SequenceBuilder, new_uid
+from pyfastflow.core.context.errors import ArgumentError
+from pyfastflow.core import new_uid
+from pyfastflow.core.model import Kernel, Sequence
 from pyfastflow.flow import make_sfd_linear_decline
-from pyfastflow.flow._program_cupy import _cupy_only, _grid_leaf_plan
+from pyfastflow.flow._program_cupy import _cupy_only
 
 
-def shared_stream_power_factory(be, bundles, config):
+def shared_stream_power_factory(be, view, config):
     """Build one implicit, mass-conserving ``n=1`` shared-power step.
 
     ``detachment_erodibility`` is Kd and ``transport_erodibility`` is Kt.
@@ -14,12 +16,12 @@ def shared_stream_power_factory(be, bundles, config):
     """
     _cupy_only(be)
     if config["local_minima"] == "cordonnier_jump":
-        raise ValueError("shared_stream_power requires local SFD receiver links")
+        raise ArgumentError("shared_stream_power requires local SFD receiver links")
     n = config["nx"] * config["ny"]
     nk = 8 if config["topology"] == "D8" else 4
     tag = f"golem_shared_{new_uid()}"
 
-    coefficients = KernelBuilder(f'''
+    coefficients = Kernel(f'''
 extern "C" __global__ void {tag}_coefficients(
         const float* area, float* phi, float* psi) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -33,18 +35,18 @@ extern "C" __global__ void {tag}_coefficients(
         phi[i] = kd * powf(a, fmaxf($ctx.MEXP.get(i)$, 0.0f));
         psi[i] = kd / (kt * a);
     }}
-}}''', domain=n).compose("grid", bundles["grid"]).freeze()
+}}''', domain=n, grid=view["grid"])
 
     solve = make_sfd_linear_decline(
-        be, bundles["grid"], n_flat=n, n_neighbours=nk,
+        be, view["grid"], n_flat=n, n_neighbours=nk,
     )
 
-    reset_export = KernelBuilder(f'''
+    reset_export = Kernel(f'''
 extern "C" __global__ void {tag}_reset_export(float* exported) {{
     exported[0] = 0.0f;
-}}''', domain=1, block=1).freeze()
+}}''', domain=1, block=1)
 
-    phase = KernelBuilder(f'''
+    phase = Kernel(f'''
 extern "C" __global__ void {tag}_phase(
         const float* z, const float* old_z, float* q,
         float* sediment_thickness,
@@ -75,32 +77,28 @@ extern "C" __global__ void {tag}_phase(
         sediment_thickness[i] = h + dz;
         deposition[i] = dz / dt;
     }}
-}}''', domain=n).compose("grid", bundles["grid"]).freeze()
+}}''', domain=n, grid=view["grid"])
 
-    sb = SequenceBuilder()
+    sb = Sequence()
     for name, kernel in (("coefficients", coefficients), ("solve", solve),
                          ("reset_export", reset_export), ("phase", phase)):
-        sb.add(name, kernel).step(name)
-    return sb.freeze()
+        sb.add(name, kernel)
+    return sb
 
 
-def shared_stream_power_plan(frozen, _be):
-    """Bind the direct solver, reusing rate outputs until the phase step."""
-    return _grid_leaf_plan(frozen, {
-        "area": "drainage_area", "phi": "shared_phi", "psi": "shared_psi",
-        "KD": "detachment_erodibility", "KT": "transport_erodibility",
-        "MEXP": "m", "DT": "dt", "rec": "rec", "z": "z",
-        "old_z": "shared_old_z", "remaining": "shared_remaining",
-        "sum_q0": "sediment_source_rate", "sum_qp": "deposition_rate",
-        "q0": "rock_erosion_rate", "qp": "sediment_entrainment_rate",
-        "q": "sediment_flux",
-        "queue": "shared_queue",
-        "count": "shared_count", "sediment_thickness": "sediment_thickness",
-        "rock_erosion": "rock_erosion_rate",
-        "sediment_entrainment": "sediment_entrainment_rate",
-        "source": "sediment_source_rate", "deposition": "deposition_rate",
-        "exported": "sediment_export_rate",
-    })
+#: Names :func:`shared_stream_power_factory` reads, by GolemSedProgram's data and parameters.
+SHARED_NAMES = {
+    "area": "drainage_area", "phi": "shared_phi", "psi": "shared_psi",
+    "KD": "detachment_erodibility", "KT": "transport_erodibility",
+    "MEXP": "m", "DT": "dt",
+    "old_z": "shared_old_z", "remaining": "shared_remaining",
+    "sum_q0": "sediment_source_rate", "sum_qp": "deposition_rate",
+    "q0": "rock_erosion_rate", "qp": "sediment_entrainment_rate",
+    "q": "sediment_flux", "queue": "shared_queue", "count": "shared_count",
+    "rock_erosion": "rock_erosion_rate", "sediment_entrainment": "sediment_entrainment_rate",
+    "source": "sediment_source_rate", "deposition": "deposition_rate",
+    "exported": "sediment_export_rate",
+}
 
 
-__all__ = ["shared_stream_power_factory", "shared_stream_power_plan"]
+__all__ = ["SHARED_NAMES", "shared_stream_power_factory"]

@@ -3,7 +3,8 @@
 import cupy as cp
 
 from ._cupy_mfd_topology import direction_mask
-from ..core import KernelBuilder, RoutineBuilder, new_uid
+from ..core import new_uid
+from ..core.model import Kernel, Sequence
 
 
 def persistent_grid_block(*, blocks_per_sm: int = 2, threads: int = 256) -> tuple:
@@ -71,22 +72,21 @@ def build_persistent_mfd(
     quantized_weight: bool = False,
 ):
     """
-    Two FrozenKernels (new builder/frozen/bound stack): "q_init" (composes
-    `grid`, data arg (accum,), ordinary grid-stride over n_flat: accum[i] =
+    Two ``Kernel`` recipes: "q_init" (with the part `grid`, data arg (accum,), ordinary grid-stride over n_flat: accum[i] =
     nodata(i) ? 0 : SOURCE.get(i) - the nodata gate keeps a nodata cell's
     sentinel `filled` from injecting a spurious source unit into the live
-    domain, so a caller must bind q_init's own `grid` PARAM leaves too, not
-    just SOURCE/accum) and "accum" (data args (frontier0, frontier1, count,
+    domain, so a caller's namespace must hold q_init's `grid` parameters too,
+    not just SOURCE/accum) and "accum" (data args (frontier0, frontier1, count,
     barrier, dirs,
     mfd_w, accum, indegree), the persistent kernel described in the module
-    docstring). Both are bare FrozenKernels, not a Sequence - "q_init" is
+    docstring). Both are bare kernels, not a Sequence - "q_init" is
     one ordinary n_flat-sized launch, "accum" is one persistent launch on
     `persistent_grid_block(...)`'s dims; there is no per-round host loop to
     sequence, unlike rake_compress/pointer_jump_push. `count` holds three
     ints: the caller stores the initial frontier size in `count[0]` and zero
     in `count[1]`; the kernel clears `count[2]` itself before first use. A
-    caller `.build()`s each, binds "q_init"'s `SOURCE` PARAM slot and both
-    kernels' composed `grid`, then calls `.compile()` on each. The q-init kernel declares an
+    caller compiles each against a namespace holding "q_init"'s parameter
+    `SOURCE`, the data and the grid group. The q-init kernel declares an
     n_flat-sized domain; the accumulation kernel stores
     `persistent_grid_block(blocks_per_sm=..., threads=...)` as its fixed
     resident domain, so callers never pass launch dimensions.
@@ -98,7 +98,7 @@ def build_persistent_mfd(
 
     Parameters
     ----------
-    grid : FrozenGroup
+    grid : Group
     n_flat, n_neighbours : int
     fr_stage, blocks_per_sm, threads : int, optional
         Default 2048.
@@ -109,7 +109,7 @@ def build_persistent_mfd(
     Returns
     -------
     dict
-        {"q_init": FrozenKernel, "accum": FrozenKernel}.
+        {"q_init": Kernel, "accum": Kernel}.
 
     """
     NN = int(n_neighbours)
@@ -133,21 +133,17 @@ def build_persistent_mfd(
     )
 
     q_init = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 extern "C" __global__ void {t}_q_init(float* accum) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     accum[i] = $ctx.grid.nodata(i)$ ? 0.0f : $ctx.SOURCE.get(i)$;
 }}
-""", domain=n_flat)
-        .compose("grid", grid)
-        .freeze()
+""", domain=n_flat, grid=grid)
     )
 
     accum = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 extern "C" __global__ void {t}_persistent_mfd(
     int* __restrict__ frontier0, int* __restrict__ frontier1,
     int* __restrict__ count, unsigned int* __restrict__ barrier,
@@ -239,9 +235,7 @@ extern "C" __global__ void {t}_persistent_mfd(
         p = 1 - p;
     }}
 }}
-""", domain=resident_threads, block=threads)
-        .compose("grid", grid)
-        .freeze()
+""", domain=resident_threads, block=threads, grid=grid)
     )
 
     return {"q_init": q_init, "accum": accum}
@@ -289,8 +283,7 @@ def build_persistent_subset_mfd(
         if quantized_weight else "mfd_w[base + k]"
     )
 
-    clear = KernelBuilder(
-        f'''extern "C" __global__ void {t}_clear(
+    clear = Kernel(f'''extern "C" __global__ void {t}_clear(
                 const int* active_ids, float* accum, int* remaining,
                 int* count, unsigned int* barrier) {{
             int p = blockIdx.x * blockDim.x + threadIdx.x;
@@ -303,11 +296,9 @@ def build_persistent_subset_mfd(
             accum[i] = $ctx.grid.nodata(i)$ ? 0.0f
                      : $ctx.SOURCE.get(i)$ * dx * dx;
             remaining[i] = 0;
-        }}''', domain="active_ids",
-    ).compose("grid", grid).freeze()
+        }}''', domain="active_ids", grid=grid)
 
-    prepare = KernelBuilder(
-        f'''extern "C" __global__ void {t}_prepare(
+    prepare = Kernel(f'''extern "C" __global__ void {t}_prepare(
                 const int* active_ids, const unsigned char* active,
                 const {mask_type}* dirs, const {weight_type}* mfd_w,
                 const float* boundary, float* accum, int* remaining,
@@ -335,11 +326,9 @@ def build_persistent_subset_mfd(
                 int out = atomicAdd(&count[0], 1);
                 frontier[out] = i;
             }}
-        }}''', domain="active_ids",
-    ).compose("grid", grid).freeze()
+        }}''', domain="active_ids", grid=grid)
 
-    accum = KernelBuilder(
-        f'''extern "C" __global__ void {t}_accum(
+    accum = Kernel(f'''extern "C" __global__ void {t}_accum(
                 int* frontier0, int* frontier1, int* count,
                 unsigned int* barrier, const unsigned char* active,
                 const {mask_type}* dirs, const {weight_type}* mfd_w,
@@ -395,8 +384,6 @@ def build_persistent_subset_mfd(
                 ++level;
                 phase = 1 - phase;
             }}
-        }}''', domain=resident_threads, block=threads,
-    ).compose("grid", grid).freeze()
+        }}''', domain=resident_threads, block=threads, grid=grid)
 
-    return (RoutineBuilder().step("clear", clear).step("prepare", prepare)
-            .step("accum", accum).freeze())
+    return Sequence().add("clear", clear).add("prepare", prepare).add("accum", accum)

@@ -45,11 +45,8 @@ Author: B.G (11/2026)
 """
 
 import cupy as cp
-import numpy as np
 
-from pyfastflow.core import KernelBuilder, RoutineBuilder
-from pyfastflow.core.context.program import Dim, ProgramBuilder
-from pyfastflow.core.model.bridge import export
+from pyfastflow.core.model import Dim, Kernel, Sequence
 from pyfastflow.flood.fusw._boundary import make_ghost
 from pyfastflow.flood.fusw._common import BOUNDARY_CODES, OUTLET_TYPES, PRECISIONS, literal, warp_reduce
 from pyfastflow.flood.fusw._friction import FRICTIONS, make_friction
@@ -60,17 +57,12 @@ from pyfastflow.flood.quadtree.fusw import (
     ALIAS, SLOPES, STAGE_STATE, STATE, _check_kernel, _dt_kernel, _dtype, _extent, _finalize_kernel, _gate, _order,
     _real, _skip,
 )
-from pyfastflow.quadtree import check_conditions, condition_flags, condition_names, footprint, transfer
-from pyfastflow.voronoi import FilledRaster
-
-from pyfastflow.flood.quadtree._shared import tree_options
-
-from ._shared import VORONOI_OPTIONS, VoronoiBudget, build_voronoi
+from pyfastflow.flood.mesh import MeshFlood, VoronoiGeometry
 
 SHAPE = (Dim("ny"), Dim("nx"))
 
 
-def _slopes_kernel(bundles, config, src, gated):
+def _slopes_kernel(view, config, src, gated):
     real, c = _real(config), literal(_real(config))
     h, u, v = src
     out = ", ".join(f"{real}* {name}" for name in SLOPES)
@@ -106,7 +98,7 @@ extern "C" __global__ void vf_slopes(const {real}* {h}, const {real}* {u}, const
     {store}
 }}
 '''
-    return KernelBuilder(text, domain=_extent(config)).compose("grid", bundles["grid"]).freeze()
+    return Kernel(text, domain=_extent(config), grid=view["grid"])
 
 
 def _recon_text(config):
@@ -146,7 +138,7 @@ __device__ void vf_recon(const {real}* h, const {real}* u, const {real}* v, cons
 '''
 
 
-def _rhs_kernel(bundles, config, src, rate_slot, out_slot, gated):
+def _rhs_kernel(view, config, src, rate_slot, out_slot, gated):
     real, c = _real(config), literal(_real(config))
     h, u, v = src
     second = _order(config) == 2
@@ -253,15 +245,13 @@ extern "C" __global__ void vf_rhs(const {real}* {h}, const {real}* {u}, const {r
     }}{reduce}
 }}
 '''
-    kb = (KernelBuilder(text, domain=_extent(config)).compose("grid", bundles["grid"])
-          .compose("flux", export(make_flux(config["flux"], real)))
-          .compose("ghost", export(make_ghost(real, "discharge"))))
+    parts = dict(grid=view["grid"], flux=make_flux(config["flux"], real), ghost=make_ghost(real, "discharge"))
     if second:
-        kb.compose("limiter", export(make_limiter(config["limiter"], real)))
-    return kb.freeze()
+        parts["limiter"] = make_limiter(config["limiter"], real)
+    return Kernel(text, domain=_extent(config), **parts)
 
 
-def _apply_kernel(bundles, config, kind, gated):
+def _apply_kernel(view, config, kind, gated):
     real, c = _real(config), literal(_real(config))
     src, dst = {"euler": (STATE, STATE), "first": (STATE, STAGE_STATE),
                 "second": (STAGE_STATE, STATE)}[kind]
@@ -318,84 +308,42 @@ extern "C" __global__ void vf_apply({state}, const {real}* rh, const {real}* rx,
     {dh}[i] = hn; {du}[i] = un; {dv}[i] = vn;
 }}
 '''
-    return (KernelBuilder(text, domain=_extent(config)).compose("grid", bundles["grid"])
-            .compose("friction", export(make_friction(config["friction"], real))).freeze())
+    return (Kernel(text, domain=_extent(config), grid=view["grid"], friction=make_friction(config["friction"], real)))
 
 
-def _step_factory(be, bundles, config):
-    rb = RoutineBuilder()
+def _step_factory(be, view, config):
+    seq = Sequence()
     if _order(config) == 1:
-        rb.step("rhs", _rhs_kernel(bundles, config, STATE, K_RATE0, S_OUT0, False))
-        rb.step("dt", _dt_kernel(bundles, config))
-        rb.step("euler", _apply_kernel(bundles, config, "euler", False))
+        seq.add("rhs", _rhs_kernel(view, config, STATE, K_RATE0, S_OUT0, False))
+        seq.add("dt", _dt_kernel(view, config))
+        seq.add("euler", _apply_kernel(view, config, "euler", False))
     else:
-        rb.step("slopes", _slopes_kernel(bundles, config, STATE, False))
-        rb.step("rhs", _rhs_kernel(bundles, config, STATE, K_RATE0, S_OUT0, False))
-        rb.step("dt", _dt_kernel(bundles, config))
-        rb.step("first", _apply_kernel(bundles, config, "first", False))
-        rb.step("slopes_stage", _slopes_kernel(bundles, config, STAGE_STATE, False))
-        rb.step("rhs_stage", _rhs_kernel(bundles, config, STAGE_STATE, K_RATE1, S_OUT1, False))
-        rb.step("check", _check_kernel(config, False))
+        seq.add("slopes", _slopes_kernel(view, config, STATE, False))
+        seq.add("rhs", _rhs_kernel(view, config, STATE, K_RATE0, S_OUT0, False))
+        seq.add("dt", _dt_kernel(view, config))
+        seq.add("first", _apply_kernel(view, config, "first", False))
+        seq.add("slopes_stage", _slopes_kernel(view, config, STAGE_STATE, False))
+        seq.add("rhs_stage", _rhs_kernel(view, config, STAGE_STATE, K_RATE1, S_OUT1, False))
+        seq.add("check", _check_kernel(config, False))
         for r in range(int(config["max_restarts"])):
-            rb.step(f"redo{r}_slopes", _slopes_kernel(bundles, config, STATE, True))
-            rb.step(f"redo{r}_rhs", _rhs_kernel(bundles, config, STATE, None, S_OUT0, True))
-            rb.step(f"redo{r}_first", _apply_kernel(bundles, config, "first", True))
-            rb.step(f"redo{r}_slopes_stage", _slopes_kernel(bundles, config, STAGE_STATE, True))
-            rb.step(f"redo{r}_rhs_stage", _rhs_kernel(bundles, config, STAGE_STATE, K_RATE1, S_OUT1, True))
-            rb.step(f"redo{r}_check", _check_kernel(config, True))
-        rb.step("second", _apply_kernel(bundles, config, "second", False))
-    rb.step("finalize", _finalize_kernel(config))
-    return rb.freeze()
+            seq.add(f"redo{r}_slopes", _slopes_kernel(view, config, STATE, True))
+            seq.add(f"redo{r}_rhs", _rhs_kernel(view, config, STATE, None, S_OUT0, True))
+            seq.add(f"redo{r}_first", _apply_kernel(view, config, "first", True))
+            seq.add(f"redo{r}_slopes_stage", _slopes_kernel(view, config, STAGE_STATE, True))
+            seq.add(f"redo{r}_rhs_stage", _rhs_kernel(view, config, STAGE_STATE, K_RATE1, S_OUT1, True))
+            seq.add(f"redo{r}_check", _check_kernel(config, True))
+        seq.add("second", _apply_kernel(view, config, "second", False))
+    seq.add("finalize", _finalize_kernel(config))
+    return seq
 
 
-def _build_program():
-    b = ProgramBuilder("VoronoiFusw")
-    b.dim("ny").dim("nx")
-    b.config("ny").config("nx")
-    b.structure("tree", build_voronoi, options=VORONOI_OPTIONS, dims=lambda tree: tree.dims)
-    b.config("precision", choices=tuple(PRECISIONS), default="f32")
-    b.config("time_step", choices=("cfl",), default="cfl")
-    b.config("order", choices=(1, 2), default=2)
-    b.config("limiter", choices=LIMITERS, default="minmod")
-    b.config("flux", choices=FLUXES, default="hll")
-    b.config("friction", choices=FRICTIONS, default="manning")
-    b.config("max_restarts", default=2)
-    b.config("outlet_type", choices=OUTLET_TYPES, default="normal_depth")
-    b.param("friction_coefficient", "auto", "f32", value=0.033, shape=SHAPE)
-    for name, value in (("rain", 0.0), ("gravity", 9.81), ("cfl", 0.5), ("dt_max", 0.0),
-                        ("redo_tolerance", 0.0), ("he_ca", 1.0e-12), ("ve_ca", 1.0e-12), ("epsilon", 1.0e-13),
-                        ("stage", 0.0), ("inflow", 0.0), ("outlet_slope", 0.0), ("outlet_manning", 0.033),
-                        ("rating_a", 0.0), ("rating_b", 1.5), ("rating_eta0", 0.0)):
-        b.param(name, "auto", "f32", value=value)
-    b.param("newton_iterations", "auto", "i32", value=100)
-    second = lambda config: _order(config) == 2
-    b.data("z", _dtype, SHAPE, role="input", shape_source=True)
-    b.data("source", _dtype, SHAPE, role="input")
-    for name in STATE:
-        b.data(name, _dtype, SHAPE, role="state")
-    for name in RATES:
-        b.data(name, _dtype, SHAPE, role="internal")
-    for name in STAGE_STATE + SLOPES:
-        b.data(name, _dtype, lambda c: (c["ny"], c["nx"]) if second(c) else (0, 0), role="internal")
-    b.data("clock", "f64", (3,), role="internal")
-    b.data("control", "u32", (5,), role="internal")
-    b.data("step_budget", "f64", (N_STEP_BUDGET,), role="internal")
-    b.data("budget", "f64", (3,), role="output")
-    b.bundle("grid", lambda be, *, tree, **_: tree.group,
-             lambda be, pool, *, tree, **_: tree.parameters, dims=("nx", "ny"), config=("tree",))
-    b.add("_step", _step_factory, alias=ALIAS)
-    # What a regrid moves besides the water (Voronoi.regrid_water).
-    b.transfer("tree", [("source", lambda f: f.source_map)])
-    return b.freeze(bases=(_VoronoiFuswHost,))
-
-
-class _VoronoiFuswHost(VoronoiBudget):
+class VoronoiFusw(MeshFlood):
     """FullSWOF solver on a Voronoi grid regridded from its own solution.
 
-    A Program (``ProgramBuilder.structure``): it builds its grid, ``tree``,
-    from ``dem`` and the grid options and closes it with ``close()``;
-    ``regrid`` moves the water (``Voronoi.regrid_water``) and the sources
-    (``ProgramBuilder.transfer``). ``h``, ``u``, ``v``, ``z`` are per-cell
+    A ``MeshFlood`` (``pyfastflow.flood.mesh``) on a ``VoronoiGeometry``: it
+    builds its grid, ``tree``, from ``dem`` and the grid options and closes it
+    with ``close()``; ``regrid`` moves the water (``Voronoi.regrid_water``) and
+    the sources (``Declarations.transfer``). ``h``, ``u``, ``v``, ``z`` are per-cell
     device views; the parameters are attributes (``accessor(name)`` where a
     view hides one), the rain rate ``rain_rate`` (m/s, ``set_rain``) and the
     program parameter ``rain``.
@@ -442,49 +390,60 @@ class _VoronoiFuswHost(VoronoiBudget):
         ``normal_depth``: energy slope (<= 0: the bed slope) and Manning n.
     """
 
-    _CUT = B_THRESHOLD
+    geometry = VoronoiGeometry()
+    zeroed = STATE + STAGE_STATE + SLOPES + RATES + ("clock", "control", "step_budget", "budget")
     rain_param = "rain"
+    C_TIME, C_DT, K_STEP, B_OUT, B_CUT = C_TIME, C_DT, K_STEP, B_OUT, B_THRESHOLD
+
+    @classmethod
+    def declare(cls, d):
+        super().declare(d)
+        d.config("precision", choices=tuple(PRECISIONS), default="f32")
+        d.config("time_step", choices=("cfl",), default="cfl")
+        d.config("order", choices=(1, 2), default=2)
+        d.config("limiter", choices=LIMITERS, default="minmod")
+        d.config("flux", choices=FLUXES, default="hll")
+        d.config("friction", choices=FRICTIONS, default="manning")
+        d.config("max_restarts", default=2)
+        d.config("outlet_type", choices=OUTLET_TYPES, default="normal_depth")
+        d.param("friction_coefficient", "auto", "f32", value=0.033, shape=SHAPE)
+        for name, value in (("rain", 0.0), ("gravity", 9.81), ("cfl", 0.5), ("dt_max", 0.0),
+                            ("redo_tolerance", 0.0), ("he_ca", 1.0e-12), ("ve_ca", 1.0e-12), ("epsilon", 1.0e-13),
+                            ("stage", 0.0), ("inflow", 0.0), ("outlet_slope", 0.0), ("outlet_manning", 0.033),
+                            ("rating_a", 0.0), ("rating_b", 1.5), ("rating_eta0", 0.0)):
+            d.param(name, "auto", "f32", value=value)
+        d.param("newton_iterations", "auto", "i32", value=100)
+        second = lambda config: _order(config) == 2
+        d.data("z", _dtype, SHAPE, role="input", shape_source=True)
+        d.data("source", _dtype, SHAPE, role="input")
+        for name in STATE:
+            d.data(name, _dtype, SHAPE, role="state")
+        for name in RATES:
+            d.data(name, _dtype, SHAPE, role="internal")
+        for name in STAGE_STATE + SLOPES:
+            d.data(name, _dtype, lambda c: (c["ny"], c["nx"]) if second(c) else (0, 0), role="internal")
+        d.data("clock", "f64", (3,), role="internal")
+        d.data("control", "u32", (5,), role="internal")
+        d.data("step_budget", "f64", (N_STEP_BUDGET,), role="internal")
+        d.data("budget", "f64", (3,), role="output")
+        d.sequence("_step", _step_factory, alias=ALIAS)
+        # What a regrid moves besides the water (Voronoi.regrid_water).
+        d.transfer("tree", [("source", lambda f: f.source_map)])
 
     def __init__(self, be, dem, dx, rain, *, levels=5, max_level=None, jitter=0.5, seed=0, criterion="h",
                  threshold=0.05, coarsen_below=None, refine_neighbours=False, capacity=None, manning=0.033,
                  cfl=0.4, dt_max=0.0, order=2, limiter="minmod", flux="hll", friction="manning", precision="f32",
                  max_restarts=2, redo_tolerance=0.0, outlet_mask=None, outlet_type="normal_depth",
                  outlet_slope=0.01, outlet_manning=0.033, nodata_mask=None):
-        check_conditions(criterion, threshold, coarsen_below)
-        dem, nodata = footprint(np.asarray(dem, dtype=np.float64 if precision == "f64" else np.float32), nodata_mask)
         super().__init__(
-            be, **tree_options(dem, levels, dx, max_level, capacity, outlet_mask, nodata), jitter=jitter, seed=seed,
-            order=order, limiter=limiter, flux=flux, friction=friction,
-            precision=precision, max_restarts=max_restarts, gravity=9.81, cfl=cfl,
-            redo_tolerance=float(redo_tolerance), dt_max=dt_max, friction_coefficient=manning, outlet_type=outlet_type,
-            outlet_slope=outlet_slope, outlet_manning=outlet_manning)
-        self.criterion, self.threshold = criterion, threshold
-        self.refine_neighbours = bool(refine_neighbours)
-        self.coarsen_below, self.rain_rate, self.dx = coarsen_below, float(rain), float(dx)
-        self.rain.set(self.rain_rate)
-        self.real = cp.float64 if precision == "f64" else cp.float32
-        self.bed = transfer.FromRaster(dem, "mean") if nodata is None else FilledRaster(dem)
-        for name in STATE + STAGE_STATE + SLOPES + RATES + ("clock", "control", "step_budget", "budget", "source"):
-            self._handle(name).array.fill(0)
-        self.z[...] = self.tree.from_raster(dem, mode=self.bed.op, dtype=self.real)
+            be, dem, dx, rain, levels=levels, max_level=max_level, capacity=capacity, outlet_mask=outlet_mask,
+            nodata_mask=nodata_mask, criterion=criterion, threshold=threshold, coarsen_below=coarsen_below,
+            refine_neighbours=refine_neighbours, precision=precision, mesh={"jitter": jitter, "seed": seed},
+            config=dict(order=order, limiter=limiter, flux=flux, friction=friction, max_restarts=max_restarts,
+                        gravity=9.81, cfl=cfl, redo_tolerance=float(redo_tolerance), dt_max=dt_max,
+                        friction_coefficient=manning, outlet_type=outlet_type, outlet_slope=outlet_slope,
+                        outlet_manning=outlet_manning))
         self._dry = 1.0e-12
-        self.stop_reason = None
-        self._rain_reset()
-
-    def reset(self):
-        """Back to dry at time zero on the current grid; the balance restarts."""
-        for name in STATE + STAGE_STATE + SLOPES + RATES + ("clock", "control", "step_budget", "budget"):
-            self._handle(name).array.fill(0)
-        self.stop_reason = None
-        self._rain_reset()
-
-    def _field(self, name):
-        return self._handle(name).array.reshape(-1)
-
-    @property
-    def h(self):
-        """Water depth per cell, as a device array of ``capacity`` entries."""
-        return self._field("h")
 
     @property
     def u(self):
@@ -496,107 +455,31 @@ class _VoronoiFuswHost(VoronoiBudget):
         """Velocity along y per cell."""
         return self._field("v")
 
-    @property
-    def z(self):
-        """Bed elevation per cell."""
-        return self._field("z")
-
-    @property
-    def time(self):
-        """Simulated time, in s."""
-        return float(self._field("clock")[C_TIME])
-
-    @property
-    def dt(self):
-        """Last time step, in s."""
-        return float(self._field("clock")[C_DT])
-
-    @property
-    def steps(self):
-        """Time steps run."""
-        return int(self._field("control")[K_STEP])
-
-    def to_raster(self, field):
-        """Return a per-cell field as a host array on the finest raster."""
-        return self.tree.to_raster(field)
-
-    def run(self, n=1):
-        """Advance ``n`` time steps."""
-        self._step(int(n))
-
-    def area(self):
-        """Cell areas, ``n`` entries."""
-        return (self.dx * self.dx) * self.tree.area.astype(cp.float64)
-
-    def volume(self):
-        """Water volume on the domain, in m3."""
-        return float((self.h[: self.tree.n].astype(cp.float64) * self.area()).sum())
-
-    def outflow(self):
-        """Volume gone through the outlets, in m3."""
-        return float(self._field("budget")[B_OUT])
+    def velocity(self):
+        """Return device arrays ``(u, v)`` per cell."""
+        return self.u, self.v
 
     def inflow(self):
         """Volume come in through the outlet faces, in m3."""
         return float(self._field("budget")[B_IN])
 
-    def cut(self):
-        """Volume removed by the dry threshold and regrids, in m3 (negative: added)."""
-        return float(self._field("budget")[B_THRESHOLD])
-
     def mass_error(self):
         """Return ``volume - rain - source - inflow + outflow + cut``, in m3; zero for a closed balance."""
         return self.volume() - self.rain_volume() - self.source_volume() - self.inflow() + self.outflow() + self.cut()
 
-    def quantity(self, name):
-        """Return the absolute value of a refinement quantity per current cell."""
-        n = self.tree.n
-        if name == "h":
-            return cp.abs(self.h[:n])
-        if name == "u":
-            return cp.abs(self.u[:n])
-        if name == "v":
-            return cp.abs(self.v[:n])
-        speed = cp.sqrt(self.u[:n] ** 2 + self.v[:n] ** 2)
-        return speed * cp.abs(self.h[:n]) if name == "q" else speed
 
-    def indicator(self):
-        """Return the first refinement quantity per current cell."""
-        return self.quantity(condition_names(self.criterion)[0])
-
-    def flags(self):
-        """Return the per-leaf update flags for the current state."""
-        return self._held(condition_flags(self.tree, self.quantity, self.criterion, self.threshold,
-                                          self.coarsen_below, self.refine_neighbours))
-
-    def refine(self, flags=None):
-        """Regrid from ``flags`` (default: the criterion); return the cell count.
-
-        When the update does not fit the capacity the grid stays as it is and
-        ``stop_reason`` tells why.
-        """
-        return self.regrid(self._level_map(self.flags() if flags is None else flags))
-
-    def regrid(self, level_map):
-        """Replace the grid from a level map and move the state; return the cell count."""
+    def _regrid(self, level_map):
         tree, h = self.tree, self.h
         qx, qy = cp.zeros(tree.capacity, self.real), cp.zeros(tree.capacity, self.real)
         qx[: tree.n], qy[: tree.n] = self.u[: tree.n] * h[: tree.n], self.v[: tree.n] * h[: tree.n]
-        try:
-            fx, fy = self._regrid_state(level_map, (qx, qy))
-        except ValueError as error:
-            if "exceed" not in str(error):
-                raise
-            self.stop_reason = str(error)
-            return tree.n
+        moved = self._regrid_water(level_map, (qx, qy))
+        if moved is None:
+            return False
+        fx, fy = moved
         n = tree.n
         wet = h[:n] > self._dry
         safe = cp.where(wet, h[:n], 1.0)
         for target, field in ((self.u, fx), (self.v, fy)):
             target[...] = 0
             target[:n] = cp.where(wet, field[:n] / safe, 0.0).astype(self.real)
-        return n
-
-
-VoronoiFusw = _build_program()
-VoronoiFusw.__doc__ = _VoronoiFuswHost.__doc__
+        return True

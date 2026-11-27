@@ -1,28 +1,23 @@
-"""GPU restriction and prolongation between grids differing by a factor of two."""
+"""GPU restriction and prolongation between grids differing by a factor of two.
 
-from pyfastflow.core import KernelBuilder
-from pyfastflow.core.context.program import Dim, ProgramBuilder
+``coarse`` is (ny, nx), ``fine`` (2 ny, 2 nx). ``restrict`` averages 2x2 fine
+cells into ``coarse``; ``prolong`` interpolates ``coarse`` bilinearly to
+``fine`` at points jittered by ``jitter`` fine cells (seeded by ``seed``,
+wrapped on the periodic axes of ``boundary``); ``prolong_mask`` copies
+``coarse_mask`` to ``fine_mask`` by nearest cell.
+
+Author: B.G (11/2026)
+"""
+
+from pyfastflow.core.context.errors import ArgumentError
+from pyfastflow.core.model import Dim, Kernel, Model
 
 
 def build_grid_transfer_program():
-    b = ProgramBuilder("GridTransferProgram")
-    b.dim("ny").dim("nx")
-    b.config("ny").config("nx")
-    b.config("boundary", choices=("normal", "periodic_EW", "periodic_NS",
-                                  "periodic_EW_NS"),
-             default="normal")
-    b.config("jitter", default=0.25)
-    b.config("seed", default=0)
-    coarse = (Dim("ny"), Dim("nx"))
-    fine = (2 * Dim("ny"), 2 * Dim("nx"))
-    b.data("coarse", "f32", coarse, role="input")
-    b.data("fine", "f32", fine, role="output")
-    b.data("coarse_mask", "u8", coarse, role="input")
-    b.data("fine_mask", "u8", fine, role="output")
-
-    def restrict(_be, _bundles, config):
+    """The grid-transfer model class (module docstring)."""
+    def restrict(_be, _view, config):
         nx, ny = config["nx"], config["ny"]
-        return KernelBuilder(f'''
+        return Kernel(f'''
 extern "C" __global__ void grid_restrict_2x(
     const float* fine, float* coarse) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -31,17 +26,17 @@ extern "C" __global__ void grid_restrict_2x(
     int j = (2 * y) * {2 * nx} + 2 * x;
     coarse[i] = 0.25f * (fine[j] + fine[j + 1]
                 + fine[j + {2 * nx}] + fine[j + {2 * nx} + 1]);
-}}''', domain=nx * ny).freeze()
+}}''', domain=nx * ny)
 
-    def prolong(_be, _bundles, config):
+    def prolong(_be, _view, config):
         nx, ny = config["nx"], config["ny"]
         periodic_x = config["boundary"] in ("periodic_EW", "periodic_EW_NS")
         periodic_y = config["boundary"] in ("periodic_NS", "periodic_EW_NS")
         jitter = float(config["jitter"])
         seed = int(config["seed"])
         if not 0.0 <= jitter <= 0.5:
-            raise ValueError("jitter must be between 0 and 0.5 fine-grid cells")
-        return KernelBuilder(f'''
+            raise ArgumentError("jitter must be between 0 and 0.5 fine-grid cells")
+        return Kernel(f'''
 __device__ unsigned int grid_mix(unsigned int x) {{
     x ^= x >> 16; x *= 0x7feb352du;
     x ^= x >> 15; x *= 0x846ca68bu;
@@ -83,25 +78,40 @@ extern "C" __global__ void grid_prolong_2x(
     float d = coarse[y1 * {nx} + x1];
     fine[i] = (1.0f - ty) * ((1.0f - tx) * a + tx * b)
             + ty * ((1.0f - tx) * c + tx * d);
-}}''', domain=4 * nx * ny).freeze()
+}}''', domain=4 * nx * ny)
 
-    def prolong_mask(_be, _bundles, config):
+    def prolong_mask(_be, _view, config):
         nx, ny = config["nx"], config["ny"]
-        return KernelBuilder(f'''
+        return Kernel(f'''
 extern "C" __global__ void grid_prolong_mask_2x(
     const unsigned char* coarse_mask, unsigned char* fine_mask) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {4 * nx * ny}) return;
     int y = i / {2 * nx}, x = i % {2 * nx};
     fine_mask[i] = coarse_mask[(y / 2) * {nx} + x / 2];
-}}''', domain=4 * nx * ny).freeze()
+}}''', domain=4 * nx * ny)
 
-    b.add("restrict", restrict, bind={"fine": "fine", "coarse": "coarse"})
-    b.add("prolong", prolong, bind={"coarse": "coarse", "fine": "fine"})
-    b.add("prolong_mask", prolong_mask, bind={
-        "coarse_mask": "coarse_mask", "fine_mask": "fine_mask",
-    })
-    return b.freeze()
+    class GridTransferProgram(Model):
+        @classmethod
+        def declare(cls, d):
+            super().declare(d)
+            d.dim("ny").dim("nx")
+            d.config("ny").config("nx")
+            d.config("boundary", choices=("normal", "periodic_EW", "periodic_NS", "periodic_EW_NS"),
+                     default="normal")
+            d.config("jitter", default=0.25)
+            d.config("seed", default=0)
+            coarse = (Dim("ny"), Dim("nx"))
+            fine = (2 * Dim("ny"), 2 * Dim("nx"))
+            d.data("coarse", "f32", coarse, role="input")
+            d.data("fine", "f32", fine, role="output")
+            d.data("coarse_mask", "u8", coarse, role="input")
+            d.data("fine_mask", "u8", fine, role="output")
+            d.sequence("restrict", restrict)
+            d.sequence("prolong", prolong)
+            d.sequence("prolong_mask", prolong_mask)
+
+    return GridTransferProgram
 
 
 GridTransferProgram = build_grid_transfer_program()

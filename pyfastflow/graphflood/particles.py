@@ -45,85 +45,87 @@ Typical use::
     gf.run(10)
     gf.finish()
 
-Author: B.G (10/2026)
+Author: B.G (11/2026)
 """
 
 from pyfastflow.core import ProgramError
-from pyfastflow.flow._program_cupy import _grid_leaf_plan
+from pyfastflow.core.model import Model
 
-from ._base import FLAT, TOPOLOGY, add_warmup, finish_program, graphflood_builder
-from ._convergence import add_convergence, attach_convergence
+from ._base import FLAT, TOPOLOGY, GraphFloodHost, declare_graphflood, declare_warmup
+from ._convergence import attach_convergence, declare_convergence
 from ._particle import outflow_factory, qinit_factory, reach_factory, walk_factory
 
 
-def build_graphflood_particles() -> type:
-    """Build the GraphFloodParticles class."""
-    b = add_warmup(graphflood_builder("GraphFloodParticles"))
-    b.config("threads", default=32768)
+class GraphFloodParticles(GraphFloodHost, Model):
+    """GraphFlood by particle walks (module docstring).
 
-    b.param("cell_count", "const", "i32",
-            value=lambda dims: dims["nx"] * dims["ny"])
-    b.param("n_particles", "auto", "i32", value=1_000_000)
-    b.param("relaxation", "auto", "f32", value=0.01)
-    b.param("propagate", "auto", "f32", value=0.5)
-    b.param("spawn_pad", "auto", "i32", value=2)
-    b.param("walk_steps", "auto", "i32", value=100)
-    b.param("source_percentile", "auto", "f32", value=99.0)
-    b.param("source_q", "scalar", "f32", value=0.0)
-    b.param("clock_base", "scalar", "i32", value=0)
-    b.param("seed", "scalar", "i32", value=1)
+    Author: B.G (11/2026)
+    """
 
-    b.data("Qacc", "f64", (FLAT,), role="internal")
-    b.data("pushed", "f32", (8 * FLAT,), role="internal")
-    b.data("visits", "u32", (FLAT,), role="internal")
-    b.data("locks", "i32", (FLAT,), role="internal")
-    b.data("claim", "i32", (2,), role="internal")
-    b.data("stats", "f64", (8,), role="internal")
-    b.data("reach", "i32", (FLAT,), role="internal")
-    b.data("reach_frontier0", "i32", (FLAT,), role="internal")
-    b.data("reach_frontier1", "i32", (FLAT,), role="internal")
-    b.data("reach_count", "i32", (3,), role="internal")
-    b.data("reach_barrier", "u32", (1,), role="internal")
-    b.data("spawn_cdf", "f64", (FLAT,), role="internal")
-    b.data("final_stats", "f32", (4,), role="internal")
+    @classmethod
+    def declare(cls, d):
+        declare_graphflood(d)
+        declare_warmup(d)
+        d.config("threads", default=32768)
 
-    b.pipeline("_topology", TOPOLOGY)
-    b.add("init_field", qinit_factory,
-          bind=lambda f, be: _grid_leaf_plan(f, {
-              "Qi": "Qi", "directions": "directions", "weights": "weights",
-              "Qacc": "Qacc", "pushed": "pushed", "CELL_COUNT": "cell_count",
-          }))
-    b.add("sweep_active_area", reach_factory,
-          bind=lambda f, be: _grid_leaf_plan(f, {
-              "Qi": "Qi", "reach": "reach", "dirs": "directions",
-              "weights": "weights", "frontier0": "reach_frontier0",
-              "frontier1": "reach_frontier1", "count": "reach_count",
-              "barrier": "reach_barrier", "CELL_COUNT": "cell_count",
-              "SOURCE_Q": "source_q",
-          }))
-    b.add("walk", walk_factory,
-          bind=lambda f, be: _grid_leaf_plan(f, {
-              "cdf": "spawn_cdf", "z": "z", "h": "h", "Qacc": "Qacc",
-              "pushed": "pushed", "dirs": "directions",
-              "weights": "weights", "visits": "visits", "locks": "locks",
-              "claim": "claim", "stats": "stats",
-              "CELL_COUNT": "cell_count", "N_PARTICLES": "n_particles",
-              "CLOCK_BASE": "clock_base", "PRECIPITATION": "precipitation",
-              "MANNING": "friction_coefficient",
-              "FRICTION_EXPONENT": "friction_exponent",
-              "RELAXATION": "relaxation", "WALK_STEPS": "walk_steps",
-              "SPAWN_PAD": "spawn_pad", "SEED": "seed",
-              "PROPAGATE": "propagate",
-          }))
-    b.add("compute_outflow", outflow_factory,
-          bind=lambda f, be: _grid_leaf_plan(f, {
-              "z": "z", "h": "h", "Qacc": "Qacc", "Qi": "Qi", "Qo": "Qo",
-              "stats": "final_stats", "CELL_COUNT": "cell_count",
-              "MANNING": "friction_coefficient",
-              "FRICTION_EXPONENT": "friction_exponent",
-          }))
-    add_convergence(b, particles=True)
-    program = b.freeze()
+        d.param("cell_count", "const", "i32",
+                value=lambda dims: dims["nx"] * dims["ny"])
+        d.param("n_particles", "auto", "i32", value=1_000_000)
+        d.param("relaxation", "auto", "f32", value=0.01)
+        d.param("propagate", "auto", "f32", value=0.5)
+        d.param("spawn_pad", "auto", "i32", value=2)
+        d.param("walk_steps", "auto", "i32", value=100)
+        d.param("source_percentile", "auto", "f32", value=99.0)
+        d.param("source_q", "scalar", "f32", value=0.0)
+        d.param("clock_base", "scalar", "i32", value=0)
+        d.param("seed", "scalar", "i32", value=1)
+
+        d.data("Qacc", "f64", (FLAT,), role="internal")
+        d.data("pushed", "f32", (8 * FLAT,), role="internal")
+        d.data("visits", "u32", (FLAT,), role="internal")
+        d.data("locks", "i32", (FLAT,), role="internal")
+        d.data("claim", "i32", (2,), role="internal")
+        d.data("stats", "f64", (8,), role="internal")
+        d.data("reach", "i32", (FLAT,), role="internal")
+        d.data("reach_frontier0", "i32", (FLAT,), role="internal")
+        d.data("reach_frontier1", "i32", (FLAT,), role="internal")
+        d.data("reach_count", "i32", (3,), role="internal")
+        d.data("reach_barrier", "u32", (1,), role="internal")
+        d.data("spawn_cdf", "f64", (FLAT,), role="internal")
+        d.data("final_stats", "f32", (4,), role="internal")
+
+        d.pipeline("_topology", TOPOLOGY)
+        d.sequence("init_field", qinit_factory, alias={
+            "Qi": "Qi", "directions": "directions", "weights": "weights",
+            "Qacc": "Qacc", "pushed": "pushed", "CELL_COUNT": "cell_count",
+        })
+        d.sequence("sweep_active_area", reach_factory, alias={
+            "Qi": "Qi", "reach": "reach", "dirs": "directions",
+            "weights": "weights", "frontier0": "reach_frontier0",
+            "frontier1": "reach_frontier1", "count": "reach_count",
+            "barrier": "reach_barrier", "CELL_COUNT": "cell_count",
+            "SOURCE_Q": "source_q",
+        })
+        d.sequence("walk", walk_factory, alias={
+            "cdf": "spawn_cdf", "z": "z", "h": "h", "Qacc": "Qacc",
+            "pushed": "pushed", "dirs": "directions",
+            "weights": "weights", "visits": "visits", "locks": "locks",
+            "claim": "claim", "stats": "stats",
+            "CELL_COUNT": "cell_count", "N_PARTICLES": "n_particles",
+            "CLOCK_BASE": "clock_base", "PRECIPITATION": "precipitation",
+            "MANNING": "friction_coefficient",
+            "FRICTION_EXPONENT": "friction_exponent",
+            "RELAXATION": "relaxation", "WALK_STEPS": "walk_steps",
+            "SPAWN_PAD": "spawn_pad", "SEED": "seed",
+            "PROPAGATE": "propagate",
+        })
+        d.sequence("compute_outflow", outflow_factory, alias={
+            "z": "z", "h": "h", "Qacc": "Qacc", "Qi": "Qi", "Qo": "Qo",
+            "stats": "final_stats", "CELL_COUNT": "cell_count",
+            "MANNING": "friction_coefficient",
+            "FRICTION_EXPONENT": "friction_exponent",
+        })
+        declare_convergence(d, particles=True)
 
     def warmup(self, n=5):
         """Warm-up, sources and active area; returns the active cell count.
@@ -202,13 +204,13 @@ def build_graphflood_particles() -> type:
             "cells": int(stats[2]),
         }
 
-    program.warmup = warmup
-    program.run = run
-    program.finish = finish
-    return attach_convergence(finish_program(program), discharge="Qacc",
-                              particles=True)
+
+attach_convergence(GraphFloodParticles, discharge="Qacc", particles=True)
 
 
-GraphFloodParticles = build_graphflood_particles()
+def build_graphflood_particles() -> type:
+    """The GraphFloodParticles class."""
+    return GraphFloodParticles
+
 
 __all__ = ["GraphFloodParticles", "build_graphflood_particles"]

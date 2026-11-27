@@ -25,27 +25,39 @@ Typical use::
     gf.dt.set(1.0)
     gf.run(1000)
 
-Author: B.G (10/2026)
+Author: B.G (11/2026)
 """
 
-from ._base import TOPOLOGY, finish_program, graphflood_builder
-from ._convergence import add_convergence, attach_convergence
-from ._vanilla import (
-    _transient_factory, _transient_plan, _update_factory, _update_plan,
-)
+from pyfastflow.core.model import Model
+
+from ._base import TOPOLOGY, GraphFloodHost, declare_graphflood
+from ._convergence import attach_convergence, declare_convergence
+from ._vanilla import UPDATE_NAMES, _transient_factory, _update_factory
+
+
+class GraphFloodVanilla(GraphFloodHost, Model):
+    """The iterative GraphFlood (module docstring).
+
+    Author: B.G (11/2026)
+    """
+
+    @classmethod
+    def declare(cls, d):
+        declare_graphflood(d)
+        declare_convergence(d)
+        d.param("dt", "auto", "f32", value=1.0e-3)
+        d.sequence("update_depth", _update_factory, alias=UPDATE_NAMES)
+        d.sequence("transport_transient", _transient_factory, alias=UPDATE_NAMES)
+        d.pipeline("run", TOPOLOGY + ("update_depth",))
+        d.pipeline("run_transient", ("make_surface", "transport_transient"))
+
+
+attach_convergence(GraphFloodVanilla)
 
 
 def build_graphflood_vanilla() -> type:
-    """Build the GraphFloodVanilla class."""
-    b = add_convergence(graphflood_builder("GraphFloodVanilla"))
-    b.param("dt", "auto", "f32", value=1.0e-3)
-    b.add("update_depth", _update_factory, bind=_update_plan)
-    b.add("transport_transient", _transient_factory, bind=_transient_plan)
-    b.pipeline("run", TOPOLOGY + ("update_depth",))
-    b.pipeline("run_transient", ("make_surface", "transport_transient"))
-    return attach_convergence(finish_program(b.freeze()))
+    """The GraphFloodVanilla class."""
+    return GraphFloodVanilla
 
-
-GraphFloodVanilla = build_graphflood_vanilla()
 
 __all__ = ["GraphFloodVanilla", "build_graphflood_vanilla"]

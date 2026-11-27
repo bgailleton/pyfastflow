@@ -6,8 +6,8 @@ Author: B.G (11/2026)
 import cupy as cp
 import numpy as np
 
-from ..core import require_backend
-from ..core.context.program import BorrowedParams
+from ..core import ArgumentError, require_backend
+from ..core.model import BorrowedParams
 from types import SimpleNamespace
 
 from . import transfer as _transfer
@@ -74,11 +74,11 @@ class Quadtree:
 
     Attributes
     ----------
-    group : FrozenGroup
-        Device helpers; compose it into kernels as a grid.
+    group : Group
+        Device helpers; a kernel's part ``grid``.
     parameters : dict[str, Parameter]
-        Parameters to bind to ``group``. The tree owns them: close every Program
-        and kernel using them before :meth:`close`.
+        The parameters of ``group``, the namespace group ``grid``. The tree owns
+        them: close every model and kernel using them before :meth:`close`.
     n, capacity : int
         Current and maximum leaf count. Every per-cell field has ``capacity``
         entries. Entries from ``n`` on are isolated no-data outlets.
@@ -91,25 +91,25 @@ class Quadtree:
                  capacity=None, adj_capacity=None):
         be = require_backend(be)
         if be.family != "cupy":
-            raise ValueError(f"Quadtree: cupy only, got backend family {be.family!r}")
+            raise ArgumentError(f"Quadtree: cupy only, got backend family {be.family!r}")
         if topology not in _SLOTS:
-            raise ValueError(f"Quadtree: topology must be one of {sorted(_SLOTS)}, got {topology!r}")
+            raise ArgumentError(f"Quadtree: topology must be one of {sorted(_SLOTS)}, got {topology!r}")
         if boundary not in _BOUNDARIES:
-            raise ValueError(f"Quadtree: boundary must be one of {sorted(_BOUNDARIES)}, got {boundary!r}")
+            raise ArgumentError(f"Quadtree: boundary must be one of {sorted(_BOUNDARIES)}, got {boundary!r}")
         if dx_mode not in ("const", "scalar"):
-            raise ValueError(f"Quadtree: dx_mode must be 'const' or 'scalar', got {dx_mode!r}")
+            raise ArgumentError(f"Quadtree: dx_mode must be 'const' or 'scalar', got {dx_mode!r}")
         if level_map.ndim != 2:
-            raise ValueError(f"Quadtree: level_map must be 2D, got shape {level_map.shape}")
+            raise ArgumentError(f"Quadtree: level_map must be 2D, got shape {level_map.shape}")
         ny, nx = int(level_map.shape[0]), int(level_map.shape[1])
         if nx > MAX_EXTENT or ny > MAX_EXTENT:
-            raise ValueError(f"Quadtree: raster extent is limited to {MAX_EXTENT}, got {ny}x{nx}")
+            raise ArgumentError(f"Quadtree: raster extent is limited to {MAX_EXTENT}, got {ny}x{nx}")
         levels = int(levels)
         if levels < 0:
-            raise ValueError(f"Quadtree: levels must be >= 0, got {levels}")
+            raise ArgumentError(f"Quadtree: levels must be >= 0, got {levels}")
         periodic_x = boundary in ("periodic_EW", "periodic_EW_NS")
         periodic_y = boundary in ("periodic_NS", "periodic_EW_NS")
         if (periodic_x and nx % (1 << levels)) or (periodic_y and ny % (1 << levels)):
-            raise ValueError(f"Quadtree: a periodic axis must be a multiple of {1 << levels}, got {ny}x{nx}")
+            raise ArgumentError(f"Quadtree: a periodic axis must be a multiple of {1 << levels}, got {ny}x{nx}")
 
         self._be, self._pool = be, pool
         self._dom = Domain(nx, ny, levels, topology == "D8", periodic_x, periodic_y)
@@ -146,7 +146,7 @@ class Quadtree:
             return None
         arr = cp.asarray(mask) != 0
         if arr.shape != (self._dom.ny, self._dom.nx):
-            raise ValueError(f"Quadtree: mask shape {arr.shape} differs from ({self._dom.ny}, {self._dom.nx})")
+            raise ArgumentError(f"Quadtree: mask shape {arr.shape} differs from ({self._dom.ny}, {self._dom.nx})")
         return pyramid(pad_to_levels(arr, self._dom, bool(fill)), op, self._dom.levels)
 
     def _allocate(self, dx_mode, n):
@@ -177,9 +177,9 @@ class Quadtree:
 
     def _check_room(self, n, n_links):
         if n > self.capacity:
-            raise ValueError(f"Quadtree: {n} leaves exceed capacity {self.capacity}; tree left unchanged")
+            raise ArgumentError(f"Quadtree: {n} leaves exceed capacity {self.capacity}; tree left unchanged")
         if n_links > self.adj_capacity:
-            raise ValueError(f"Quadtree: {n_links} links exceed adj_capacity {self.adj_capacity}; tree left unchanged")
+            raise ArgumentError(f"Quadtree: {n_links} links exceed adj_capacity {self.adj_capacity}; tree left unchanged")
 
     def _full_topology(self, level, x, y, key):
         table = neighbour_rows(self._dom, level, x, y, key, cp.arange(level.size))
@@ -247,7 +247,7 @@ class Quadtree:
 
     @property
     def dims(self):
-        """Program dimensions of a per-cell field: ``capacity`` entries on one row."""
+        """Model dimensions of a per-cell field: ``capacity`` entries on one row."""
         return {"nx": self.capacity, "ny": 1}
 
     @property
@@ -301,10 +301,10 @@ class Quadtree:
         or ``max``. Entries from ``n`` on are zero.
         """
         if mode not in ("mean", "sum", "min", "max"):
-            raise ValueError(f"from_raster: unknown mode {mode!r}")
+            raise ArgumentError(f"from_raster: unknown mode {mode!r}")
         arr = cp.asarray(raster)
         if arr.shape != (self.ny, self.nx):
-            raise ValueError(f"from_raster: shape {arr.shape} differs from ({self.ny}, {self.nx})")
+            raise ArgumentError(f"from_raster: shape {arr.shape} differs from ({self.ny}, {self.nx})")
         pyr = pyramid(pad_to_levels(arr, self._dom, 0), mode, self.levels)
         dtype = arr.dtype if dtype is None else dtype
         out = cp.zeros(self.capacity, dtype=dtype)
@@ -344,6 +344,40 @@ class Quadtree:
         cells = owner(self._key, gx.ravel(), gy.ravel()).astype(cp.int64)
         return linear_raster(_raw(field)[:n].astype(cp.float64), rows, cols, dx / length, dy / length, length, cells,
                              gx.ravel() + 0.5 - cx[cells], gy.ravel() + 0.5 - cy[cells], (self.ny, self.nx), device)
+
+    def _domain_key(self):
+        dom = self._dom
+        return [dom.nx, dom.ny, dom.levels, self.topology, self.boundary]
+
+    def state(self):
+        """The host copy of the leaves: ``{"domain", "level", "x", "y"}``, the
+        first ``n`` entries of each (``load_state`` rebuilds the rest)."""
+        return {"domain": self._domain_key(), "level": cp.asnumpy(self._level).astype(np.uint8),
+                "x": cp.asnumpy(self._x).astype(np.int32), "y": cp.asnumpy(self._y).astype(np.int32)}
+
+    def check_state(self, payload):
+        """The leaves of a ``state()`` payload of a tree over the same domain,
+        as device ``(level, x, y, key, ptr, adj, slots, flags)``; raises when
+        the payload does not fit this tree, before anything is written."""
+        if list(payload.get("domain", ())) != self._domain_key():
+            raise ArgumentError(f"tree state: domain {payload.get('domain')} differs from {self._domain_key()}")
+        level = cp.asarray(np.asarray(payload["level"])).astype(self._level.dtype)
+        x = cp.asarray(np.asarray(payload["x"])).astype(self._x.dtype)
+        y = cp.asarray(np.asarray(payload["y"])).astype(self._y.dtype)
+        if not level.size == x.size == y.size:
+            raise ArgumentError("tree state: level, x and y differ in length")
+        key = morton(x, y)
+        if level.size > 1 and not bool(cp.all(key[1:] > key[:-1])):
+            raise ArgumentError("tree state: leaves are not in Morton order")
+        if not self.dynamic and int(level.size) != self.n:
+            raise ArgumentError(f"tree state: a static tree keeps its {self.n} leaves, got {level.size}")
+        ptr, adj, slots = self._full_topology(level, x, y, key)
+        self._check_room(int(level.size), int(adj.size))
+        return level, x, y, key, ptr, adj, slots, self._cell_flags(level, x, y)
+
+    def load_state(self, payload):
+        """Replace the leaves by those of a ``state()`` payload (``check_state``)."""
+        self._commit(*self.check_state(payload))
 
     def adapt(self, flags, fields=None):
         """Refine and coarsen leaves; unavailable on a static tree."""
@@ -387,7 +421,7 @@ class DynamicQuadtree(Quadtree):
         for arr, rule in pairs:
             size = self.adj_capacity if rule.per_link else self.capacity
             if arr.size != size:
-                raise ValueError(f"{type(rule).__name__}: field has {arr.size} entries, expected {size}")
+                raise ArgumentError(f"{type(rule).__name__}: field has {arr.size} entries, expected {size}")
             rule.check(self, arr, targets)
         return sorted(pairs, key=lambda pair: pair[1].order)
 
@@ -464,7 +498,7 @@ class DynamicQuadtree(Quadtree):
         level, x, y, key = self._level, self._x, self._y, self._key
         f = cp.asarray(flags).reshape(-1)[:n0]
         if f.size != n0:
-            raise ValueError(f"adapt: flags have {f.size} entries, expected at least {n0}")
+            raise ArgumentError(f"adapt: flags have {f.size} entries, expected at least {n0}")
 
         split, groups = self._plan_update(f)
         parents = groups.size
@@ -572,7 +606,7 @@ class DynamicQuadtree(Quadtree):
             if not rule.regrid_ok:
                 raise NotImplementedError(f"regrid: {type(rule).__name__} works with adapt only")
         if tuple(level_map.shape) != (self.ny, self.nx):
-            raise ValueError(f"regrid: level_map shape {tuple(level_map.shape)} differs from ({self.ny}, {self.nx})")
+            raise ArgumentError(f"regrid: level_map shape {tuple(level_map.shape)} differs from ({self.ny}, {self.nx})")
         level, x, y, key = leaves_from_level_map(level_map, self._dom)
         ptr, adj, slots = self._full_topology(level, x, y, key)
         n1 = int(level.size)

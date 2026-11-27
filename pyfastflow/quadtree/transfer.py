@@ -25,6 +25,7 @@ integral: area-weighted for ``Mean``, ``Linear`` and ``Depth``, plain for
 Author: B.G (11/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 import cupy as cp
 
 from ._ops import owner, neighbour_rows, pad_to_levels, pyramid, side
@@ -211,9 +212,9 @@ class FromRaster(Transfer):
 
     def __init__(self, raster, op="mean", q=None):
         if op not in ("mean", "min", "max", "sum", "nanmean", "percentile"):
-            raise ValueError(f"FromRaster: unknown op {op!r}")
+            raise ArgumentError(f"FromRaster: unknown op {op!r}")
         if op == "percentile" and (q is None or not 0.0 <= q <= 100.0):
-            raise ValueError(f"FromRaster: percentile needs q in [0, 100], got {q!r}")
+            raise ArgumentError(f"FromRaster: percentile needs q in [0, 100], got {q!r}")
         self.raster, self.op, self.q = raster, op, q
         self._pyramid = None
 
@@ -221,7 +222,7 @@ class FromRaster(Transfer):
         if self._pyramid is None:
             arr = cp.asarray(self.raster)
             if arr.shape != (tree.ny, tree.nx):
-                raise ValueError(f"FromRaster: shape {arr.shape} differs from ({tree.ny}, {tree.nx})")
+                raise ArgumentError(f"FromRaster: shape {arr.shape} differs from ({tree.ny}, {tree.nx})")
             if self.op == "nanmean":
                 self._pyramid = _nanmean_pyramid(arr, tree)
             elif self.op == "percentile":
@@ -298,7 +299,7 @@ class Depth(Transfer):
 
         self._bed = _raw(self.bed)
         if self._bed.data.ptr not in targets:
-            raise ValueError("Depth: its bed field must be transferred in the same update")
+            raise ArgumentError("Depth: its bed field must be transferred in the same update")
 
     def apply(self, arr, step):
         old = arr[: step.n0].copy()
@@ -329,7 +330,7 @@ class Velocity(Transfer):
 
         self._depth = _raw(self.depth)
         if self._depth.data.ptr not in targets:
-            raise ValueError("Velocity: its depth field must be transferred in the same update")
+            raise ArgumentError("Velocity: its depth field must be transferred in the same update")
 
     def children(self, old, step):
         return cp.tile(old[step.split_ids], (4, 1))
@@ -356,7 +357,7 @@ class FaceDischarge(Transfer):
     def check(self, tree, arr, targets):
         super().check(tree, arr, targets)
         if tree.n_neighbours != 8:
-            raise ValueError("FaceDischarge: D4 only, a corner link has no face to split")
+            raise ArgumentError("FaceDischarge: D4 only, a corner link has no face to split")
 
     def apply(self, arr, step):
         old = arr[: step.n_links0].copy()
@@ -412,4 +413,4 @@ def resolve(rule):
         return rule
     if rule in _NAMED:
         return _NAMED[rule]()
-    raise ValueError(f"unknown field transfer {rule!r}; expected a Transfer or one of {sorted(_NAMED)}")
+    raise ArgumentError(f"unknown field transfer {rule!r}; expected a Transfer or one of {sorted(_NAMED)}")

@@ -1,4 +1,7 @@
-"""Pool implementation that reuses buffers with matching dtype and shape."""
+"""Pool implementation that reuses buffers with matching dtype and shape.
+
+Author: B.G (11/2026)
+"""
 
 from typing import Any, ClassVar
 
@@ -55,6 +58,12 @@ class BucketedPool(Pool):
                     f"clear_all: {len(in_use)} handle(s) still in use (uids {in_use}); "
                     f"release them or pass force=True"
                 )
+        held = [h.uid for bucket in self._buckets.values() for h in bucket if getattr(h, "_bound_by", 0)]
+        if held:
+            raise PoolError(
+                f"clear_all: {len(held)} handle(s) held by an open compiled kernel (uids {held}); "
+                f"close it first - nothing was cleared"
+            )
         for bucket in self._buckets.values():
             for handle in bucket[:]:
                 handle.destroy()

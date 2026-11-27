@@ -266,7 +266,7 @@ ARGS = '''const {r}* h, const {r}* u, const {r}* v, const {r}* z,
         const double* clock'''
 
 
-def cell_kernel(bundles, config, helpers, real, method):
+def cell_kernel(view, config, helpers, real, method):
     """Per-cell shear stress kernel (see the module docstring)."""
     n = int(config["nx"]) * int(config["ny"])
     c = literal(real)
@@ -291,10 +291,10 @@ extern "C" __global__ void fusw_tau_cell(
 }}
 '''
     part = "friction" if method == "friction" else "side"
-    return Kernel(text, domain=n, grid=bundles["grid"], **{part: helpers[part]})
+    return Kernel(text, domain=n, grid=view["grid"], **{part: helpers[part]})
 
 
-def face_kernel(bundles, config, helpers, real, method):
+def face_kernel(view, config, helpers, real, method):
     """Per-face shear stress kernel (see the module docstring)."""
     n = int(config["nx"]) * int(config["ny"])
     c = literal(real)
@@ -346,4 +346,4 @@ extern "C" __global__ void fusw_tau_face_kernel(
 }}
 '''
     parts = {"friction": helpers["friction"]} if method == "friction" else {}
-    return Kernel(text, domain=n, grid=bundles["grid"], side=helpers["side"], **parts)
+    return Kernel(text, domain=n, grid=view["grid"], side=helpers["side"], **parts)

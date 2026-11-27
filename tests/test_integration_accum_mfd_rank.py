@@ -94,21 +94,15 @@ def _reference_accum(dirs, weights, live, *, topology, boundary, nx, ny):
     return accum, outgoing
 
 
-def _compile(frozen, backend, bindings, grid_params=None, grid_prefix=()):
-    bound = frozen.build()
-    bound.bind_leaf(bindings)
-    if grid_params is not None:
-        bound.bind_leaf(grid_params, prefix=grid_prefix)
-    compiled = bound.compile(backend)
-    bound.close()
-    return compiled
+def _compile(recipe, backend, values, grid_params=None):
+    from pyfastflow.core.model import Namespace, compile_sequence
+
+    return compile_sequence(recipe, backend, Namespace(values, groups={"grid": grid_params or {}}))
 
 
 @pytest.mark.parametrize("topology,boundary,nodata,custom_outlet", _CONFIGS, ids=_IDS)
 def test_rank_gated_cordonnier_mfd(topology, boundary, nodata, custom_outlet):
     from pyfastflow.flow import (
-        bind_depression_solver,
-        bind_mfd_receiver_rank,
         make_accumulation,
         make_depression_solver,
         make_depressions,
@@ -175,35 +169,22 @@ def test_rank_gated_cordonnier_mfd(topology, boundary, nodata, custom_outlet):
 
     ndep = backend.ParameterCls("NDEP", dtype="i32", mode="scalar", value=0, pool=pool)
     carve_buffers = dict(
-        rec=rec, z=z,
+        rec=rec, z=z, ndep=ndep,
         bid=data("i32", (n,)), rec_jump=data("i32", (n,)),
         z_prime=data("f32", (n,)), is_border=data("u8", (n,)),
         basin_saddle=data("i64", (n,)), basin_saddlenode=data("i32", (n,)),
         outlet=data("i64", (n,)), basin_route=data("i32", (n,)),
         b_rcv=data("i32", (n,)),
     )
-    deps = make_depressions(
-        backend, grid, ndep, method="optimized", reroute="carve", n_flat=n,
-    )
-    carve_frozen, _ = make_depression_solver(
-        backend, deps, gp, method="optimized", reroute="carve", n_flat=n,
-    )
-    carve_bound = bind_depression_solver(
-        carve_frozen, gp, ndep_p=ndep, method="optimized", reroute="carve",
-        **carve_buffers,
-    )
-    carve = carve_bound.compile(backend)
-    carve_bound.close()
+    deps = make_depressions(backend, grid, method="optimized", reroute="carve", n_flat=n)
+    carve = _compile(make_depression_solver(backend, deps, method="optimized", reroute="carve"),
+                     backend, carve_buffers, gp)
     compiled.append(carve)
 
     ancestor, ancestor_alt = data("i32", (n,)), data("i32", (n,))
     rank, rank_alt = data("i32", (n,)), data("i32", (n,))
-    rank_bound = bind_mfd_receiver_rank(
-        topology_parts["receiver_rank"], rec=rec, ancestor=ancestor,
-        ancestor_alt=ancestor_alt, rank=rank, rank_alt=rank_alt,
-    )
-    rank_sequence = rank_bound.compile(backend)
-    rank_bound.close()
+    rank_sequence = _compile(topology_parts["receiver_rank"], backend, dict(
+        rec=rec, ancestor=ancestor, ancestor_alt=ancestor_alt, rank=rank, rank_alt=rank_alt))
     compiled.append(rank_sequence)
 
     dirs, weights = data("u8", (n,)), data("f32", (n * nn,))
@@ -231,7 +212,7 @@ def test_rank_gated_cordonnier_mfd(topology, boundary, nodata, custom_outlet):
     source = backend.ParameterCls("SOURCE", dtype="f32", mode="const", value=1.0, pool=pool)
     q_init = _compile(
         accum_parts["q_init"], backend,
-        {"SOURCE": source, "accum": accumulation}, gp, ("grid",),
+        {"SOURCE": source, "accum": accumulation}, gp,
     )
     frontier0, frontier1 = data("i32", (n,)), data("i32", (n,))
     count, barrier = data("i32", (3,)), data("u32", (1,))
@@ -240,7 +221,7 @@ def test_rank_gated_cordonnier_mfd(topology, boundary, nodata, custom_outlet):
         {"frontier0": frontier0, "frontier1": frontier1, "count": count,
          "barrier": barrier, "dirs": dirs, "mfd_w": weights,
          "accum": accumulation, "indegree": indegree},
-        gp, ("grid",),
+        gp,
     )
     compiled.extend((q_init, persistent))
 

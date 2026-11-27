@@ -16,6 +16,7 @@ corner slot holds a leaf only when that leaf shares exactly this corner vertex.
 Author: B.G (11/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 from dataclasses import dataclass
 
 import cupy as cp
@@ -320,12 +321,12 @@ def footprint(dem, nodata_mask=None):
     if nodata_mask is not None:
         given = np.asarray(nodata_mask) != 0
         if given.shape != dem.shape:
-            raise ValueError(f"footprint: mask shape {given.shape} differs from {dem.shape}")
+            raise ArgumentError(f"footprint: mask shape {given.shape} differs from {dem.shape}")
         mask |= given
     if not mask.any():
         return dem, None
     if mask.all():
-        raise ValueError("footprint: every cell is no-data")
+        raise ArgumentError("footprint: every cell is no-data")
     dem[mask] = np.nan
     return dem, mask
 
@@ -435,10 +436,10 @@ def check_conditions(criterion, threshold, coarsen_below=None):
     names = condition_names(criterion)
     unknown = [name for name in names if name not in CONDITIONS]
     if unknown:
-        raise ValueError(f"criterion must be among {CONDITIONS}, got {unknown}")
+        raise ArgumentError(f"criterion must be among {CONDITIONS}, got {unknown}")
     for value in (threshold, coarsen_below):
         if len(_per_condition(value, len(names))) != len(names):
-            raise ValueError(f"{len(names)} criteria, but the values are {value!r}")
+            raise ArgumentError(f"{len(names)} criteria, but the values are {value!r}")
 
 
 def condition_flags(tree, quantity, criterion, threshold, coarsen_below=None, neighbours=False):

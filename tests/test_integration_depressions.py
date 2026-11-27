@@ -23,7 +23,7 @@ import importlib
 import numpy as np
 import pytest
 
-from pyfastflow.core.context.backends import Backend
+from pyfastflow.core import Backend
 from pyfastflow.flow._verify_depressions import make_noisy_terrain, peel_all_reached
 
 DX = 1.0
@@ -118,11 +118,10 @@ def _assert_resolved(g: np.ndarray, can_out: np.ndarray, nodata: np.ndarray, lab
 
 @pytest.mark.parametrize("boundary,nodata,custom_outlet", _CONFIGS, ids=_IDS)
 def test_depressions_resolve(backend, boundary, nodata, custom_outlet):
+    from pyfastflow.core.model import Namespace, compile_sequence
     from pyfastflow.flow import (
-        bind_depression_solver,
         make_depressions,
         make_fill_reconstruct,
-        bind_fill_reconstruct_solver,
         make_depression_solver,
         make_fill_reconstruct_solver,
         make_receivers,
@@ -165,14 +164,9 @@ def test_depressions_resolve(backend, boundary, nodata, custom_outlet):
     rec = pool.get_data(i32, (n,))
 
     recv = make_receivers(bk, grid, topology="D8", mode="steepest")
-    rb = recv["receivers"].build()
-    rb.bind_leaf(gp)
-    rb.bind("z", z)
-    rb.bind("rec", rec)
-    recv_kernel = rb.compile(bk)
+    recv_kernel = compile_sequence(recv["receivers"], bk, Namespace({"z": z, "rec": rec}, groups={"grid": gp}))
     recv_kernel()
     recv_kernel.close()
-    rb.close()
     rec0 = rec.to_numpy().astype(np.int32)
 
     ndep_p = Param("NDEP", dtype="i32", mode="scalar", value=0, pool=pool)
@@ -190,39 +184,29 @@ def test_depressions_resolve(backend, boundary, nodata, custom_outlet):
     active_p = Param("ACTIVE", dtype="i32", mode="scalar", value=0, pool=pool)
 
     fr = make_fill_reconstruct(bk, grid, nx=nx, ny=ny)
-    fr_frozen, _ = make_fill_reconstruct_solver(
-        bk, fr, gp, pass_p=pass_p, active_p=active_p,
-        n_flat=n, nx=nx, ny=ny, block_size=BLOCK, max_passes=max_passes,
-    )
-    fr_bound = bind_fill_reconstruct_solver(
-        fr_frozen, gp, z=z, filled=filled, parent=parent, frontier=frontier,
-        counters=counters, queued_gen=queued_gen, pass_p=pass_p, active_p=active_p,
-    )
-    fr_solver = fr_bound.compile(bk)
-    fr_bound.close()
+    fr_seq = make_fill_reconstruct_solver(bk, fr, nx=nx, ny=ny, max_passes=max_passes)
+    fr_solver = compile_sequence(fr_seq, bk, Namespace(
+        dict(z=z, filled=filled, parent=parent, frontier=frontier, counters=counters,
+             queued_gen=queued_gen, pass_index=pass_p, active=active_p), groups={"grid": gp}))
     fr_solver()
     fr_solver.close()
     parent_np = parent.to_numpy().astype(np.int64)
     _assert_resolved(parent_np, can_out, nodata_np, "reconstruct")
 
     # device depression_counter on the reconstruct parent graph
-    dc_deps = make_depressions(bk, grid, ndep_p, method="vanilla", reroute="carve", n_flat=n)
+    dc_deps = make_depressions(bk, grid, method="vanilla", reroute="carve", n_flat=n)
     parent_scratch = pool.get_data(i32, (n,))
     parent_scratch.from_numpy(parent_np.astype(np.int32))
-    dc = dc_deps["depression_counter"].build()
-    dc.bind_leaf(gp)
-    dc.bind("rec", parent_scratch)
-    dc.bind("ndep", ndep_p.handle())
     ndep_p.set(0)
-    dc_kernel = dc.compile(bk)
+    dc_kernel = compile_sequence(dc_deps["depression_counter"], bk, Namespace(
+        {"rec": parent_scratch, "ndep": ndep_p.handle()}, groups={"grid": gp}))
     dc_kernel()
     dc_kernel.close()
-    dc.close()
     assert int(ndep_p.read()) == 0, "reconstruct: device depression_counter != 0"
 
     # ---- carve, vanilla and optimized -----------------------------------
     carve_bufs = dict(
-        rec=rec, z=z,
+        rec=rec, z=z, ndep=ndep_p,
         bid=pool.get_data(i32, (n,)), rec_jump=pool.get_data(i32, (n,)),
         z_prime=pool.get_data(f32, (n,)), is_border=pool.get_data(u8, (n,)),
         basin_saddle=pool.get_data(i64, (n,)), basin_saddlenode=pool.get_data(i32, (n,)),
@@ -234,15 +218,9 @@ def test_depressions_resolve(backend, boundary, nodata, custom_outlet):
 
     for method in ("vanilla", "optimized"):
         rec.from_numpy(rec0)
-        deps = make_depressions(bk, grid, ndep_p, method=method, reroute="carve", n_flat=n)
-        deps_frozen, _ = make_depression_solver(
-            bk, deps, gp, method=method, reroute="carve", n_flat=n, block_size=BLOCK,
-        )
-        deps_bound = bind_depression_solver(
-            deps_frozen, gp, ndep_p=ndep_p, method=method, reroute="carve", **carve_bufs,
-        )
-        solver = deps_bound.compile(bk)
-        deps_bound.close()
+        deps = make_depressions(bk, grid, method=method, reroute="carve", n_flat=n)
+        seq = make_depression_solver(bk, deps, method=method, reroute="carve")
+        solver = compile_sequence(seq, bk, Namespace(carve_bufs, groups={"grid": gp}))
         solver()
         solver.close()
         got = rec.to_numpy().astype(np.int64)

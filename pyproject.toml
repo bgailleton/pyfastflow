@@ -7,7 +7,7 @@ name = "pyfastflow"
 version = "0.2.0"
 description = "GPU geomorphological and hydraulic flow routines"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [
     {name = "Boris Gailleton", email = "boris.gailleton@univ-rennes.fr"},
@@ -19,22 +19,32 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Physics",
     "Topic :: Scientific/Engineering :: GIS",
 ]
 dependencies = [
     "taichi>=1.4.0",
     "numpy>=1.20.0",
-    "numba>=0.55.0",
     "matplotlib>=3.3.0",
-    "click>=7.0",
-    "pillow>=8.0.0",
 ]
 
 [project.optional-dependencies]
+# The cupy backend: install the wheel matching the CUDA toolkit (cupy-cuda12x, ...)
+# when the source package cannot build.
+cupy = [
+    "cupy>=13.0",
+]
+quadrants = [
+    "quadrants>=1.1",
+]
+# Voronoi grid construction (numba) and its drawing (scipy, pyfastflow.visu.mesh).
+voronoi = [
+    "numba>=0.55.0",
+    "scipy>=1.7",
+]
 dev = [
     "pytest>=6.0",
     "pytest-cov",
@@ -70,7 +80,7 @@ include = ["pyfastflow*"]
 
 [tool.ruff]
 line-length = 88
-target-version = "py39"
+target-version = "py310"
 
 [tool.ruff.lint]
 # Enable PEP8 style checks and more fixable rules

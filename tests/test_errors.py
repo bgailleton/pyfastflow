@@ -6,39 +6,27 @@ Every exception the framework raises on purpose derives from the one root
 single except clause. This pins that invariant down against the phase bases
 drifting off the root as later units move them around.
 
-Author: B.G (09/2026)
+Author: B.G (11/2026)
 """
 
 from pyfastflow.core.context.bk import BkError
-from pyfastflow.core.context.bound import BindError
-from pyfastflow.core.context.compile_shared import CompileError
 from pyfastflow.core.context.contract import ContractError
-from pyfastflow.core.context.errors import ParameterError, PyFastFlowError
-from pyfastflow.core.context.frozen import FrozenError
-from pyfastflow.core.context.routine import RoutineBuilderError
-from pyfastflow.core.context.sequence import SequenceBuilderError
-from pyfastflow.core.context.slot import (
-    BuildError,
-    ProgramBuilderError,
-    ProgramError,
-    SlotGroupError,
-)
+from pyfastflow.core.context.errors import ArgumentError, ParameterError, PyFastFlowError
+from pyfastflow.core.context.errors import BuildError, ProgramError
+from pyfastflow.core.model import CompileError, RecipeError, SequenceError
 from pyfastflow.core.pool.base import PoolError
 
 _ALL_FRAMEWORK_ERRORS = [
     BuildError,
-    SlotGroupError,
-    ProgramBuilderError,
     ContractError,
-    FrozenError,
-    RoutineBuilderError,
-    SequenceBuilderError,
-    BindError,
+    RecipeError,
+    SequenceError,
     CompileError,
     BkError,
     PoolError,
     ProgramError,
     ParameterError,
+    ArgumentError,
 ]
 
 
@@ -52,14 +40,7 @@ def test_every_framework_error_derives_from_root():
 
 
 def test_build_phase_errors_stay_under_build_error():
-    for cls in (
-        SlotGroupError,
-        ProgramBuilderError,
-        ContractError,
-        FrozenError,
-        RoutineBuilderError,
-        SequenceBuilderError,
-    ):
+    for cls in (ContractError, RecipeError, SequenceError):
         assert issubclass(cls, BuildError), cls
 
 
@@ -80,23 +61,38 @@ def test_parameter_constructors_accept_short_dtype_tags_without_storage():
         assert param.value == 1.5
 
 
-def test_data_slots_reject_raw_arrays_before_compile():
-    """DATA carries handles through bind; raw storage is compiler-only."""
+def test_data_rejects_raw_arrays_before_compile():
+    """Data resolves to handles; raw storage is compiler-only."""
     import numpy as np
     import pytest
 
-    from pyfastflow.core.context.builder import KernelBuilder
+    from pyfastflow.core.model import Namespace
 
-    bound = KernelBuilder(_data_template).data("z").freeze().build()
-    with pytest.raises(BindError, match="expected a DataHandle"):
-        bound.bind("z", np.zeros(1, dtype=np.float32))
+    with pytest.raises(CompileError, match="not a DataHandle"):
+        Namespace({"z": np.zeros(1, dtype=np.float32)}).data("z")
 
 
-def test_feature_factories_require_backend_objects():
-    """Feature factories own the strict Backend boundary in Unit 8."""
+def test_feature_factories_accept_backend_names():
+    """A feature factory takes a Backend or its name, and rejects anything else."""
+    import pytest
+    import taichi as ti
+
+    from pyfastflow.core import Backend
+    from pyfastflow.grid import make_grid_group
+
+    ti.init(arch=ti.cpu)
+    assert make_grid_group("taichi").__class__.__name__ == "Group"
+    with pytest.raises(TypeError, match="Backend"):
+        make_grid_group(3)
+    assert Backend.from_name("taichi") is Backend.from_name("taichi")
+
+
+def test_feature_argument_errors_are_framework_errors():
+    """A bad argument to a feature factory is an ArgumentError (a ValueError too)."""
     import pytest
 
     from pyfastflow.grid import make_grid_group
 
-    with pytest.raises(TypeError, match="require a Backend"):
-        make_grid_group("cupy")
+    with pytest.raises(ArgumentError) as info:
+        make_grid_group("taichi", topology="D5")
+    assert isinstance(info.value, ValueError) and isinstance(info.value, PyFastFlowError)

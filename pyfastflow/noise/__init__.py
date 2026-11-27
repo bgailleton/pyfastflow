@@ -5,9 +5,11 @@
 Bind the grid dimensions separately when the helper is used in a model.
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 import numpy as np
 
-from ..core import Backend, FrozenGroup, FrozenHelper, GroupBuilder, require_backend, share_leaf
+from ..core import Backend, require_backend
+from ..core.model import Group, Helper
 
 _KINDS = frozenset({"white", "perlin"})
 _MODES = ("const", "scalar")
@@ -30,21 +32,22 @@ def _blocks_for(be: Backend):
     elif be.family == "cupy":
         from . import _cupy_blocks as blocks
     else:
-        raise ValueError(f"make_noise_group: unsupported backend family {be.family!r}")
+        raise ArgumentError(f"make_noise_group: unsupported backend family {be.family!r}")
     return blocks
 
 
 def _check_kind(kind: str) -> None:
     if kind not in _KINDS:
-        raise ValueError(f"make_noise_group: kind must be one of {sorted(_KINDS)}, got {kind!r}")
+        raise ArgumentError(f"make_noise_group: kind must be one of {sorted(_KINDS)}, got {kind!r}")
 
 
 def make_noise_group(be: Backend, *, kind: str = "perlin", periodic_x: bool = False,
-                     periodic_y: bool = False) -> FrozenGroup:
+                     periodic_y: bool = False) -> Group:
     """Return reusable white- or Perlin-noise helper structure.
 
-    Bind its value parameters from ``make_noise_parameters`` and bind ``NX``
-    (and ``NY`` for Perlin) from the matching grid. ``periodic_x`` and
+    Its value parameters come from ``make_noise_parameters`` and ``NX``
+    (and ``NY`` for Perlin) from the matching grid, in the namespace it is
+    compiled against. ``periodic_x`` and
     ``periodic_y`` wrap the Perlin lattice around the raster on that axis, for
     a whole-number frequency; both are CuPy Perlin only.
     """
@@ -52,42 +55,19 @@ def make_noise_group(be: Backend, *, kind: str = "perlin", periodic_x: bool = Fa
     _check_kind(kind)
     blocks = _blocks_for(be)
     if (periodic_x or periodic_y) and (kind != "perlin" or be.family != "cupy"):
-        raise ValueError("make_noise_group: periodic noise is CuPy Perlin only")
+        raise ArgumentError("make_noise_group: periodic noise is CuPy Perlin only")
 
-    group = GroupBuilder()
-    group.param("NX")
-    group.param("AMPLITUDE")
-    if kind == "white":
-        group.param("SEED")
-    else:
-        group.param("NY")
-        group.param("PERM")
-        group.param("FX")
-        group.param("FY")
-        group.param("OCTAVES")
-        group.param("PERSISTENCE")
-
+    params = ["NX", "AMPLITUDE"] + (["SEED"] if kind == "white" else
+                                    ["NY", "PERM", "FX", "FY", "OCTAVES", "PERSISTENCE"])
+    parts = {}
     if periodic_x or periodic_y:
-        blocks.build_group(group, kind=kind, periodic_x=periodic_x, periodic_y=periodic_y)
+        blocks.build_group(parts, kind=kind, periodic_x=periodic_x, periodic_y=periodic_y)
     else:
-        blocks.build_group(group, kind=kind)
-
-    share_leaf(group, "NX")
-    share_leaf(group, "AMPLITUDE")
-    if kind == "white":
-        share_leaf(group, "SEED")
-    else:
-        share_leaf(group, "NY")
-        share_leaf(group, "PERM")
-        share_leaf(group, "FX")
-        share_leaf(group, "FY")
-        share_leaf(group, "OCTAVES")
-        share_leaf(group, "PERSISTENCE")
-
-    return group.freeze()
+        blocks.build_group(parts, kind=kind)
+    return Group(params=params, **parts)
 
 
-def make_hash_u32(be: Backend) -> FrozenHelper:
+def make_hash_u32(be: Backend) -> Helper:
     """Return the standalone integer hash helper used by white noise."""
     blocks = _blocks_for(require_backend(be))
     return blocks.build_hash_u32()
@@ -125,7 +105,7 @@ def make_noise_parameters(
         ("persistence_mode", persistence_mode),
     ):
         if mode not in _MODES:
-            raise ValueError(f"make_noise_parameters: {label} must be 'const' or 'scalar', got {mode!r}")
+            raise ArgumentError(f"make_noise_parameters: {label} must be 'const' or 'scalar', got {mode!r}")
 
     be = require_backend(be)
     ParamCls = be.ParameterCls

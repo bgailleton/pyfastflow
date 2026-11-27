@@ -1,42 +1,36 @@
-"""Public interfaces for PyFastFlow computation assembly."""
+"""The backend and value layer beneath ``core.model``: backends, Parameters,
+backend intrinsics, template contracts, run-time extents and the error
+hierarchy.
+
+``backends`` (``Backend``, ``require_backend``) selects a backend and its
+Parameter class, pool, dtypes and graph capture; ``parameter`` is the
+``Parameter`` base and its modes, ``taichi_backend`` / ``quadrants_backend``
+/ ``cupy_backend`` the per-backend Parameters (``_closure_backend`` the
+Taichi/Quadrants device views, ``cupy_backend`` also the CUDA text utilities
+``core.model.compile`` uses); ``bk`` the closure-backend intrinsics
+``ctx.bk.*``, ``ctx`` the template's first-argument name, ``contract`` the
+extraction of a template's ``ctx`` chains, ``extent`` the run-time
+``Extent``, ``errors`` the exception hierarchy.
+
+Author: B.G (11/2026)
+"""
 
 from ..pool.base import DataHandle, Pool, PoolError, new_uid
 from .backends import Backend, require_backend
-from .bound import BindError
-from .builder import (
-    GroupBuilder,
-    HelperBuilder,
-    KernelBuilder,
-    freeze_helper,
-    freeze_kernel,
-    find_param_paths,
-    share_leaf,
-)
-from .compile_shared import CompileError, CompiledKernel
 from .contract import ContractError
-from .errors import ParameterError, PyFastFlowError
+from .errors import (
+    ArgumentError,
+    BuildError,
+    DeclarationError,
+    ParameterError,
+    ProgramError,
+    PyFastFlowError,
+)
 from .extent import Extent
-from .frozen import FrozenError, FrozenGroup, FrozenHelper, FrozenKernel, Node
-from .host_block import HostBlockBuilder
 from .parameter import Parameter
-from .program import REQUIRED, Dim, ProgramBuilder
-from .routine import CompiledRoutine, RoutineBuilder
-from .sequence import CompiledSequence, SequenceBuilder
-from .slot import BuildError, ProgramError, SlotKind
 
 __all__ = [
-    # backends / values / storage
-    "Backend", "require_backend", "Parameter", "Pool", "DataHandle",
-    # builders
-    "KernelBuilder", "HelperBuilder", "GroupBuilder", "HostBlockBuilder",
-    "freeze_helper", "freeze_kernel",
-    "RoutineBuilder", "SequenceBuilder", "ProgramBuilder", "REQUIRED", "Dim", "Extent",
-    # frozen node + compiled results
-    "Node", "FrozenKernel", "FrozenHelper", "FrozenGroup", "SlotKind",
-    "CompiledKernel", "CompiledRoutine", "CompiledSequence", "new_uid",
-    # build-phase sharing helpers
-    "share_leaf", "find_param_paths",
-    # error hierarchy
-    "PyFastFlowError", "BuildError", "ContractError", "FrozenError", "BindError",
-    "CompileError", "ParameterError", "PoolError", "ProgramError",
+    "Backend", "require_backend", "Parameter", "Pool", "DataHandle", "Extent", "new_uid",
+    "PyFastFlowError", "ArgumentError", "BuildError", "ContractError", "DeclarationError", "ParameterError", "PoolError",
+    "ProgramError",
 ]

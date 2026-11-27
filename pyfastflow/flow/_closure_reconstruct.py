@@ -1,18 +1,18 @@
 """Taichi and Quadrants templates for fill-and-reconstruct routing."""
 
-from ..core import KernelBuilder
 from ._closure_shared import _tensor_annotation
+from ..core.model import Kernel
 
 _POS_SENTINEL = 1.0e9
 
 
 def build_fill_reconstruct_init(*, backend: str, backend_mod, grid):
     """
-    init_filled KernelBuilder, data args (z, filled, parent): on a can_out
+    init_filled ``Kernel``, data args (z, filled, parent): on a can_out
     node, filled[i] = z[i] and parent[i] = i (self-receiving, the base-level
     convention); elsewhere filled[i] = +inf sentinel, parent[i] = -1 (never
     yet claimed) - the seed state every sweep/relax pass decreases from.
-    Composes its own `grid` occurrence.
+    Its part ``grid`` is `grid`.
 
     Parameters
     ----------
@@ -20,11 +20,11 @@ def build_fill_reconstruct_init(*, backend: str, backend_mod, grid):
         "taichi" or "quadrants".
     backend_mod
         The bound `ti`/`qd` module.
-    grid : FrozenGroup
+    grid : Group
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -38,12 +38,12 @@ def build_fill_reconstruct_init(*, backend: str, backend_mod, grid):
                 filled[i] = _POS_SENTINEL
                 parent[i] = -1
 
-    return KernelBuilder(init_filled_tmpl).compose("grid", grid).freeze()
+    return Kernel(init_filled_tmpl, grid=grid)
 
 
 def build_fill_reconstruct_sweeps(*, backend: str, backend_mod, nx: int, ny: int):
     """
-    Four KernelBuilders, each data args (z, filled, parent) - one raster
+    Four ``Kernel`` recipes, each data args (z, filled, parent) - one raster
     sweep per direction (row left-to-right, row right-to-left, column
     top-to-bottom, column bottom-to-top), one thread per row/column walking
     it serially - no atomics needed, since distinct rows/columns never touch
@@ -61,7 +61,7 @@ def build_fill_reconstruct_sweeps(*, backend: str, backend_mod, nx: int, ny: int
     -------
     dict
         {"row_lr": ..., "row_rl": ..., "col_tb": ..., "col_bt": ...}, all
-        KernelBuilders.
+        ``Kernel`` recipes.
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -113,7 +113,7 @@ def build_fill_reconstruct_sweeps(*, backend: str, backend_mod, nx: int, ny: int
                     parent[i] = down
 
     def _kb(tmpl):
-        return KernelBuilder(tmpl).freeze()
+        return Kernel(tmpl)
 
     return {
         "row_lr": _kb(sweep_row_lr_tmpl),
@@ -125,7 +125,7 @@ def build_fill_reconstruct_sweeps(*, backend: str, backend_mod, nx: int, ny: int
 
 def build_fill_reconstruct_frontier_init(*, backend: str, backend_mod):
     """
-    frontier_init KernelBuilder, data args (z, filled, frontier, counters):
+    frontier_init ``Kernel``, data args (z, filled, frontier, counters):
     every cell not yet sealed after the sweeps (filled[i] > z[i]) is pushed
     into `frontier`'s first half (indices [0, n_flat)) and counted into
     `counters[0]` - the seed frontier the relax loop's pass 0 reads.
@@ -139,7 +139,7 @@ def build_fill_reconstruct_frontier_init(*, backend: str, backend_mod):
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -150,12 +150,12 @@ def build_fill_reconstruct_frontier_init(*, backend: str, backend_mod):
                 pos = ctx.bk.atomic_add(counters[0], 1)
                 frontier[pos] = i
 
-    return KernelBuilder(frontier_init_tmpl).freeze()
+    return Kernel(frontier_init_tmpl)
 
 
 def build_fill_reconstruct_relax(*, backend: str, backend_mod, grid, n_flat: int):
     """
-    relax KernelBuilder, data args (z, filled, parent, frontier, counters,
+    relax ``Kernel``, data args (z, filled, parent, frontier, counters,
     queued_gen): one pass over the `counters[ctx.P.get(0)]`-sized input half
     of `frontier`, relaxing each active cell against its neighbours and
     pushing any neighbour whose candidate could still improve into the
@@ -163,11 +163,11 @@ def build_fill_reconstruct_relax(*, backend: str, backend_mod, grid, n_flat: int
     The gate may schedule unnecessary work, but never omits a potential
     improvement.
 
-    `P` is this kernel's own wired PARAM slot (mode "scalar" - the host
-    bumps it between passes); composes its own `grid` occurrence.
+    `P` is a parameter of the namespace (mode "scalar" - the host
+    bumps it between passes); its part ``grid`` is `grid`.
 
     `active` is the raw backing field of a caller's scalar Parameter
-    (`active_p.handle().array`, same "concurrently mutated is DATA by
+    (`active_p.handle().array`, same "concurrently mutated is data by
     definition" classification as `counters`/`queued_gen` - see
     _closure_depressions.py's `build_depression_counter` for the identical
     pattern with `ndep`) - every push into the output frontier half also
@@ -182,12 +182,12 @@ def build_fill_reconstruct_relax(*, backend: str, backend_mod, grid, n_flat: int
         "taichi" or "quadrants".
     backend_mod
         The bound `ti`/`qd` module.
-    grid : FrozenGroup
+    grid : Group
     n_flat : int
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     T = _tensor_annotation(backend_mod, backend)
@@ -228,4 +228,4 @@ def build_fill_reconstruct_relax(*, backend: str, backend_mod, grid, n_flat: int
                                 frontier[out_base + pos] = j
                                 ctx.bk.atomic_add(active[None], 1)
 
-    return KernelBuilder(relax_tmpl).compose("grid", grid).freeze()
+    return Kernel(relax_tmpl, grid=grid)

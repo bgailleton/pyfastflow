@@ -52,14 +52,14 @@ discharges, config ``bank_friction``:
 Across a periodic wrap with a bed drop the neighbour bed is read in the
 frame of the cell (``_common.zoff``).
 
-``declare(b, shape)`` declares on ``b`` (a model's ``Declarations`` or a
-ProgramBuilder) the configs
+``declare(b, shape)`` declares on ``b`` (a model's ``Declarations``) the configs
 ``friction`` and ``bank_friction`` and the per-cell parameter
 ``friction_coefficient`` (``shape``: the cell shape).
 
 Author: B.G (10/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 from pyfastflow.core.model import Helper
 
 from ._common import BOUNDARY_CODES, literal, zoff
@@ -77,7 +77,7 @@ def declare(b, shape):
 def make_bank(config, grid, real: str) -> Helper:
     mode = config["bank_friction"]
     if mode not in BANK_FRICTIONS:
-        raise ValueError(f"bank_friction must be one of {BANK_FRICTIONS}, got {mode!r}")
+        raise ArgumentError(f"bank_friction must be one of {BANK_FRICTIONS}, got {mode!r}")
     c = literal(real)
     signature = f'''
 __device__ void fusw_bank({real} den, {real} hn, {real} dx, const {real}* z,
@@ -124,7 +124,7 @@ __device__ void fusw_bank({real} den, {real} hn, {real} dx, const {real}* z,
 
 def make_friction(law: str, real: str) -> Helper:
     if law not in FRICTIONS:
-        raise ValueError(f"friction must be one of {FRICTIONS}, got {law!r}")
+        raise ArgumentError(f"friction must be one of {FRICTIONS}, got {law!r}")
     c = literal(real)
     term = {
         "none": None,
@@ -144,7 +144,7 @@ def make_friction(law: str, real: str) -> Helper:
 
 def make_uniform(law: str, real: str) -> Helper:
     if law not in FRICTIONS:
-        raise ValueError(f"friction must be one of {FRICTIONS}, got {law!r}")
+        raise ArgumentError(f"friction must be one of {FRICTIONS}, got {law!r}")
     c = literal(real)
     g = f"({real})$ctx.GRAVITY.get(0)$"
     q = {

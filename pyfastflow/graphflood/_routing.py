@@ -2,11 +2,14 @@
 
 The u8 quantized-weight branches are kept but no program exposes them:
 ``config.get("quantized_weight", False)`` always selects f32 weights.
+The ``*_NAMES`` dicts give the model names a factory's recipe reads.
+
+Author: B.G (11/2026)
 """
 
-from pyfastflow.core import KernelBuilder, RoutineBuilder
+from pyfastflow.core.model import Kernel, Sequence
 from pyfastflow.flow import direction_mask, make_accumulation, make_mfd_topology
-from pyfastflow.flow._program_cupy import _cupy_only, _grid_leaf_plan
+from pyfastflow.flow._program_cupy import _cupy_only
 
 def n_slots(config):
     """Neighbour slots per cell of a config's grid or tree."""
@@ -31,8 +34,7 @@ def _build_hydraulic_topology(be, grid, n, topology, quantized_weight, slots=8):
         "weights[i * nk + k] = sum_score > 0.0 "
         "? (float)(scores[k] / sum_score) : 0.0f;"
     )
-    dirs_weights = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_ranked_mfd(
+    dirs_weights = Kernel(f'''extern "C" __global__ void graphflood_ranked_mfd(
                 const double* surface, const int* rec_initial, const int* rec,
                 const int* rank, {mask_type}* dirs, {weight_type}* weights,
                 float* steepest_slope, float* flow_width) {{
@@ -93,9 +95,7 @@ def _build_hydraulic_topology(be, grid, n, topology, quantized_weight, slots=8):
             dirs[i] = mask;
             steepest_slope[i] = (float)best_slope;
             flow_width[i] = best_width;
-        }}''',
-        domain=n,
-    ).compose("grid", grid).freeze()
+        }}''', domain=n, grid=grid)
 
     generic = make_mfd_topology(
         be, grid,
@@ -119,8 +119,7 @@ def _build_filled_hydraulic_topology(
         "weights[i * nk + k] = sum_score > 0.0f "
         "? scores[k] / sum_score : 0.0f;"
     )
-    dirs_weights = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_filled_mfd(
+    dirs_weights = Kernel(f'''extern "C" __global__ void graphflood_filled_mfd(
                 const float* surface, const int* rank,
                 {mask_type}* dirs, {weight_type}* weights,
                 float* steepest_slope, float* flow_width) {{
@@ -173,14 +172,12 @@ def _build_filled_hydraulic_topology(
             dirs[i] = mask;
             steepest_slope[i] = best_slope;
             flow_width[i] = best_width;
-        }}''', domain=n,
-    ).compose("grid", grid).freeze()
+        }}''', domain=n, grid=grid)
 
     # Do not perturb the conditioned DAG. Only replace its hydraulic
     # diagnostic where neither endpoint was raised/rerouted and the true
     # double-precision surface has a valid downslope link.
-    diagnostics = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_filled_diagnostics_f64(
+    diagnostics = Kernel(f'''extern "C" __global__ void graphflood_filled_diagnostics_f64(
                 const double* physical_surface,
                 const unsigned char* conditioned,
                 const {mask_type}* dirs,
@@ -206,8 +203,7 @@ def _build_filled_hydraulic_topology(
                 steepest_slope[i] = (float)best_slope;
                 flow_width[i] = best_width;
             }}
-        }}''', domain=n,
-    ).compose("grid", grid).freeze()
+        }}''', domain=n, grid=grid)
     generic = make_mfd_topology(
         be, grid, method="cordonnier_rank", n_flat=n, topology=topology,
         quantized_weight=quantized_weight, n_neighbours=slots,
@@ -217,38 +213,37 @@ def _build_filled_hydraulic_topology(
         generic["indegree_reset"], generic["indegree_count"],
     )
 
-def _topology_factory(be, bundles, config):
+def _topology_factory(be, view, config):
     _cupy_only(be)
     dirs, reset, count = _build_hydraulic_topology(
-        be, bundles["grid"], config["nx"] * config["ny"],
+        be, view["grid"], config["nx"] * config["ny"],
         config["topology"],
         config.get("quantized_weight", False), n_slots(config),
     )
-    return (RoutineBuilder().step("dirs_weights", dirs)
-            .step("indegree_reset", reset).step("indegree_count", count).freeze())
+    return (Sequence().add("dirs_weights", dirs)
+            .add("indegree_reset", reset).add("indegree_count", count))
 
-def _filled_topology_factory(be, bundles, config):
+def _filled_topology_factory(be, view, config):
     _cupy_only(be)
     dirs, diagnostics, reset, count = _build_filled_hydraulic_topology(
-        be, bundles["grid"], config["nx"] * config["ny"],
+        be, view["grid"], config["nx"] * config["ny"],
         config["topology"],
         config.get("quantized_weight", False), n_slots(config),
     )
-    return (RoutineBuilder().step("dirs_weights", dirs)
-            .step("diagnostics", diagnostics)
-            .step("indegree_reset", reset).step("indegree_count", count).freeze())
+    return (Sequence().add("dirs_weights", dirs)
+            .add("diagnostics", diagnostics)
+            .add("indegree_reset", reset).add("indegree_count", count))
 
-def _carve_topology_factory(be, bundles, config):
+def _carve_topology_factory(be, view, config):
     """MFD on the virtual fill, with physical-or-subgrid hydraulic slope."""
     _cupy_only(be)
     mask_type = direction_mask(n_slots(config))[1]
     n = config["nx"] * config["ny"]
     dirs, diagnostics, reset, count = _build_filled_hydraulic_topology(
-        be, bundles["grid"], n, config["topology"],
+        be, view["grid"], n, config["topology"],
         config.get("quantized_weight", False), n_slots(config),
     )
-    effective_slope = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_carve_effective_slope(
+    effective_slope = Kernel(f'''extern "C" __global__ void graphflood_carve_effective_slope(
                 const double* physical_surface,
                 const {mask_type}* dirs,
                 float* steepest_slope, float* flow_width) {{
@@ -273,27 +268,24 @@ def _carve_topology_factory(be, bundles, config):
                 ? (float)best
                 : fmaxf($ctx.CARVE_SLOPE.get(i)$, 1.0e-12f);
             flow_width[i] = width_best;
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
-    return (RoutineBuilder().step("dirs_weights", dirs)
-            .step("diagnostics", diagnostics)
-            .step("effective_slope", effective_slope)
-            .step("indegree_reset", reset).step("indegree_count", count)
-            .freeze())
+        }}''', domain=n, grid=view["grid"])
+    return (Sequence().add("dirs_weights", dirs)
+            .add("diagnostics", diagnostics)
+            .add("effective_slope", effective_slope)
+            .add("indegree_reset", reset).add("indegree_count", count))
 
-def _reconstructed_topology_factory(be, bundles, config):
+def _reconstructed_topology_factory(be, view, config):
     """MFD and Manning diagnostics on reconstruct+epsilon potential."""
     _cupy_only(be)
     mask_type = direction_mask(n_slots(config))[1]
     n = config["nx"] * config["ny"]
     topology = make_mfd_topology(
-        be, bundles["grid"], method="surface", n_flat=n,
+        be, view["grid"], method="surface", n_flat=n,
         topology=config["topology"], n_neighbours=n_slots(config),
         diagonal_partition_correction=config.get("tree") is None,
         quantized_weight=config.get("quantized_weight", False),
     )
-    diagnostics = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_reconstruct_diagnostics(
+    diagnostics = Kernel(f'''extern "C" __global__ void graphflood_reconstruct_diagnostics(
                 const float* filled, const float* dist,
                 const double* physical_surface,
                 const unsigned char* conditioned,
@@ -327,90 +319,60 @@ def _reconstructed_topology_factory(be, bundles, config):
             }}
             steepest_slope[i] = (float)best_slope;
             flow_width[i] = best_width;
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
-    return (RoutineBuilder()
-            .step("dirs_weights", topology["dirs_weights"])
-            .step("diagnostics", diagnostics)
-            .step("indegree_reset", topology["indegree_reset"])
-            .step("indegree_count", topology["indegree_count"]).freeze())
+        }}''', domain=n, grid=view["grid"])
+    return (Sequence()
+            .add("dirs_weights", topology["dirs_weights"])
+            .add("diagnostics", diagnostics)
+            .add("indegree_reset", topology["indegree_reset"])
+            .add("indegree_count", topology["indegree_count"]))
 
-def _topology_plan(frozen, _be):
-    return _grid_leaf_plan(frozen, {
-        "surface": "hydraulic_surface",
-        "rec_initial": "rec_initial", "rec": "rec",
-        "rank": "rank", "dirs": "directions", "weights": "weights",
-        "steepest_slope": "steepest_slope", "flow_width": "flow_width",
-        "indegree": "indegree",
-    })
+TOPOLOGY_NAMES = {"surface": "hydraulic_surface", "dirs": "directions"}
+FILLED_TOPOLOGY_NAMES = {"physical_surface": "hydraulic_surface", "conditioned": "is_border",
+                         "dirs": "directions"}
+CARVE_TOPOLOGY_NAMES = {**FILLED_TOPOLOGY_NAMES, "conditioned": "hydraulic_conditioned",
+                        "CARVE_SLOPE": "carve_slope_min"}
+RECONSTRUCTED_TOPOLOGY_NAMES = {"filled": "z_prime", "dist": "surface", "mfd_w": "weights",
+                                **FILLED_TOPOLOGY_NAMES}
 
-def _filled_topology_plan(frozen, _be):
-    return _grid_leaf_plan(frozen, {
-        "surface": "surface", "physical_surface": "hydraulic_surface",
-        "conditioned": "is_border", "rank": "rank",
-        "dirs": "directions",
-        "weights": "weights", "steepest_slope": "steepest_slope",
-        "flow_width": "flow_width", "indegree": "indegree",
-    })
-
-def _carve_topology_plan(frozen, _be):
-    return _grid_leaf_plan(frozen, {
-        "surface": "surface", "physical_surface": "hydraulic_surface",
-        "conditioned": "hydraulic_conditioned", "rank": "rank",
-        "dirs": "directions", "weights": "weights",
-        "steepest_slope": "steepest_slope",
-        "flow_width": "flow_width", "indegree": "indegree",
-        "CARVE_SLOPE": "carve_slope_min",
-    })
-
-def _reconstructed_topology_plan(frozen, _be):
-    return _grid_leaf_plan(frozen, {
-        "filled": "z_prime", "dist": "surface",
-        "physical_surface": "hydraulic_surface",
-        "conditioned": "is_border", "dirs": "directions",
-        "mfd_w": "weights",
-        "steepest_slope": "steepest_slope",
-        "flow_width": "flow_width", "indegree": "indegree",
-    })
-
-def _frontier_factory(be, _bundles, config):
+def _frontier_factory(be, _view, config):
     _cupy_only(be)
     n = config["nx"] * config["ny"]
-    clear = KernelBuilder(
-        '''extern "C" __global__ void graphflood_clear_frontier(
+    clear = Kernel('''extern "C" __global__ void graphflood_clear_frontier(
                 int* count, unsigned int* barrier) {
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < 2) count[i] = 0;
             if (i == 0) barrier[0] = 0u;
-        }''', domain=2,
-    ).freeze()
-    compact = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_compact_frontier(
+        }''', domain=2)
+    compact = Kernel(f'''extern "C" __global__ void graphflood_compact_frontier(
                 const int* indegree, int* frontier, int* count) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < {n} && indegree[i] == 0) {{
                 int p = atomicAdd(&count[0], 1);
                 frontier[p] = i;
             }}
-        }}''', domain=n,
-    ).freeze()
-    return RoutineBuilder().step("clear", clear).step("compact", compact).freeze()
+        }}''', domain=n)
+    return Sequence().add("clear", clear).add("compact", compact)
 
-def _accumulation_factory(be, bundles, config):
+
+FRONTIER_NAMES = {"count": "mfd_count", "barrier": "mfd_barrier", "frontier": "mfd_frontier0"}
+
+def _accumulation_factory(be, view, config):
     _cupy_only(be)
     n = config["nx"] * config["ny"]
-    q_init = KernelBuilder(
-        f'''extern "C" __global__ void graphflood_q_init(float* Qi) {{
+    q_init = Kernel(f'''extern "C" __global__ void graphflood_q_init(float* Qi) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= {n}) return;
             float dx = $ctx.grid.dx(i)$;
             Qi[i] = $ctx.grid.nodata(i)$ ? 0.0f
                 : $ctx.PRECIPITATION.get(i)$ * dx * dx;
-        }}''', domain=n,
-    ).compose("grid", bundles["grid"]).freeze()
+        }}''', domain=n, grid=view["grid"])
     accum = make_accumulation(
-        be, bundles["grid"], method="persistent_mfd", n_flat=n,
+        be, view["grid"], method="persistent_mfd", n_flat=n,
         n_neighbours=n_slots(config),
         quantized_weight=config.get("quantized_weight", False),
     )["accum"]
-    return RoutineBuilder().step("q_init", q_init).step("accum", accum).freeze()
+    return Sequence().add("q_init", q_init).add("accum", accum)
+
+
+ACCUMULATION_NAMES = {"frontier0": "mfd_frontier0", "frontier1": "mfd_frontier1", "count": "mfd_count",
+                      "barrier": "mfd_barrier", "dirs": "directions", "mfd_w": "weights", "accum": "Qi"}

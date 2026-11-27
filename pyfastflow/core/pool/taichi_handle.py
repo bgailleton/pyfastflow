@@ -1,4 +1,7 @@
-"""Taichi field-backed DataHandle."""
+"""Taichi field-backed DataHandle.
+
+Author: B.G (11/2026)
+"""
 
 import taichi as ti
 

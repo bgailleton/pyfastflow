@@ -29,57 +29,62 @@ Typical use::
 
 On a D4 quadtree, ``GraphFloodRelax(be, tree=tree, topology="D4", **tree.dims)``
 runs the same passes; ``reconstruct_epsilon`` and ``fill_topography`` need the
-raster and are unavailable there. ``relax_builder`` / ``finish_relax`` give
-the recipe and its host methods to programs that own their grid
+raster and are unavailable there. ``declare_relax`` / ``RelaxHost`` give
+the declarations and the host methods to models that own their grid
 (``pyfastflow.graphflood.quadtree``).
 
-Author: B.G (10/2026)
+Author: B.G (11/2026)
 """
 
-from ._base import (
-    FLAT, SHAPE, TOPOLOGY, add_warmup, finish_program, graphflood_builder,
-)
-from ._convergence import add_convergence, attach_convergence
+from pyfastflow.core.model import Model
+
+from ._base import FLAT, SHAPE, TOPOLOGY, GraphFloodHost, declare_graphflood, declare_warmup
+from ._convergence import attach_convergence, declare_convergence
 from ._relax import (
-    _bottom_up_analytical_update_factory, _bottom_up_analytical_update_plan,
-    _local_analytical_update_factory, _local_analytical_update_plan,
+    BOTTOM_UP_NAMES, LOCAL_NAMES, _bottom_up_analytical_update_factory, _local_analytical_update_factory,
 )
 
 
-def relax_builder(name, **options):
-    """ProgramBuilder of GraphFloodRelax; ``options`` go to ``graphflood_builder``."""
-    b = add_convergence(add_warmup(graphflood_builder(name, **options)))
-    b.config("analytical_solver", choices=("local", "bottom_up"),
-             default="bottom_up")
-    b.param("relaxation", "auto", "f32", value=0.1, shape=SHAPE)
-    b.data("hydraulic_cut", "u8", (FLAT,), role="internal")
-    b.add("update_depth_local", _local_analytical_update_factory,
-          bind=_local_analytical_update_plan)
-    b.add("update_depth_bottom_up", _bottom_up_analytical_update_factory,
-          bind=_bottom_up_analytical_update_plan)
-    b.dispatch("update_depth", on="analytical_solver", cases={
-        "local": "update_depth_local", "bottom_up": "update_depth_bottom_up",
-    })
-    b.pipeline("run", TOPOLOGY + ("update_depth",))
-    return b
+def declare_relax(d, **options):
+    """The GraphFloodRelax declarations; ``options`` go to ``declare_graphflood``."""
+    declare_graphflood(d, **options)
+    declare_warmup(d)
+    declare_convergence(d)
+    d.config("analytical_solver", choices=("local", "bottom_up"), default="bottom_up")
+    d.param("relaxation", "auto", "f32", value=0.1, shape=SHAPE)
+    d.data("hydraulic_cut", "u8", (FLAT,), role="internal")
+    d.sequence("update_depth_local", _local_analytical_update_factory, alias=LOCAL_NAMES)
+    d.sequence("update_depth_bottom_up", _bottom_up_analytical_update_factory, alias=BOTTOM_UP_NAMES)
+    d.dispatch("update_depth", "analytical_solver", {
+        "local": "update_depth_local", "bottom_up": "update_depth_bottom_up"})
+    d.pipeline("run", TOPOLOGY + ("update_depth",))
 
 
-def _warmup(self, n=5):
-    """Capped analytical hillslope warm-up (see module doc)."""
-    self._warmup_pass(n)
+class RelaxHost(GraphFloodHost):
+    """Host methods of the GraphFloodRelax models."""
+
+    def warmup(self, n=5):
+        """Capped analytical hillslope warm-up (see module doc)."""
+        self._warmup_pass(n)
 
 
-def finish_relax(program):
-    """Attach the GraphFloodRelax host methods to the frozen ``program``."""
-    program.warmup = _warmup
-    return attach_convergence(finish_program(program))
+attach_convergence(RelaxHost)
+
+
+class GraphFloodRelax(RelaxHost, Model):
+    """GraphFlood by analytical depth relaxation (module docstring).
+
+    Author: B.G (11/2026)
+    """
+
+    @classmethod
+    def declare(cls, d):
+        declare_relax(d, supports_tree=True)
 
 
 def build_graphflood_relax() -> type:
-    """Build the GraphFloodRelax class."""
-    return finish_relax(relax_builder("GraphFloodRelax", supports_tree=True).freeze())
+    """The GraphFloodRelax class."""
+    return GraphFloodRelax
 
 
-GraphFloodRelax = build_graphflood_relax()
-
-__all__ = ["GraphFloodRelax", "build_graphflood_relax", "finish_relax", "relax_builder"]
+__all__ = ["GraphFloodRelax", "RelaxHost", "build_graphflood_relax", "declare_relax"]

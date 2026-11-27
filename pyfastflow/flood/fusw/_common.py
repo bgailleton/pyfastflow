@@ -37,6 +37,7 @@ Budget (f64, volumes in m3, momentum in m4/s, all cumulative):
 Author: B.G (10/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 from pyfastflow.core import Backend
 from pyfastflow.core.model import Kernel
 
@@ -71,7 +72,7 @@ SERIES = ("rain", "inflow", "source")
 
 def cupy_only(be: Backend) -> None:
     if be.name != "cupy":
-        raise ValueError(f"FuswProgram is cupy-only, got {be.name!r}")
+        raise ArgumentError(f"FuswProgram is cupy-only, got {be.name!r}")
 
 
 def real_type(config) -> str:
@@ -120,10 +121,10 @@ def tile_geometry(config):
     return t, -(-int(config["ny"]) // t), -(-int(config["nx"]) // t)
 
 
-def compose(text, bundles, helpers, names, **launch):
+def compose(text, view, helpers, names, **launch):
     """The ``Kernel`` of ``text`` (``launch``: domain, block) with the grid
     group and the helpers ``names`` of ``helpers`` as parts."""
-    return Kernel(text, **launch, grid=bundles["grid"], **{name: helpers[name] for name in names})
+    return Kernel(text, **launch, grid=view["grid"], **{name: helpers[name] for name in names})
 
 
 def east_south_faces(config):
@@ -241,7 +242,7 @@ def face_bed(kind: str, real: str) -> str:
     """
     c = literal(real)
     if kind not in FACE_BEDS:
-        raise ValueError(f"face_bed must be one of {FACE_BEDS}, got {kind!r}")
+        raise ArgumentError(f"face_bed must be one of {FACE_BEDS}, got {kind!r}")
     if kind == "max":
         body = "(void)hL; (void)hR; return fmax(zL, zR);"
     else:

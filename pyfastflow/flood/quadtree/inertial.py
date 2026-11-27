@@ -56,8 +56,8 @@ def _extent(config):
     return int(config["nx"]) * int(config["ny"])
 
 
-def _kernel(text, config, bundles):
-    return Kernel(text, domain=_extent(config), grid=bundles["grid"])
+def _kernel(text, config, view):
+    return Kernel(text, domain=_extent(config), grid=view["grid"])
 
 
 def _closed(config, i, j):
@@ -67,7 +67,7 @@ def _closed(config, i, j):
     return f"($ctx.grid.nodata({i})$ || $ctx.grid.nodata({j})$)"
 
 
-def _rate_kernel(bundles, config):
+def _rate_kernel(view, config):
     real, c = _real(config), literal(_real(config))
     return _kernel(warp_reduce(real) + f'''
 extern "C" __global__ void ti_rate(const {real}* h, unsigned int* control) {{
@@ -93,10 +93,10 @@ extern "C" __global__ void ti_rate(const {real}* h, unsigned int* control) {{
     if ((threadIdx.x & 31) == 0 && rate > {c(0)})
         atomicMax(&control[{K_RATE}], __float_as_uint((float)rate));
 }}
-''', config, bundles)
+''', config, view)
 
 
-def _dt_kernel(bundles, config):
+def _dt_kernel(view, config):
     real, c = _real(config), literal(_real(config))
     if config["time_step"] == "fixed":
         body = f"clock[{C_DT}] = (double)$ctx.dt.get(0)$;"
@@ -111,10 +111,10 @@ extern "C" __global__ void ti_dt(double* clock, const unsigned int* control) {{
     if (blockIdx.x * blockDim.x + threadIdx.x != 0) return;
     {body}
 }}
-''', domain=1, grid=bundles["grid"])
+''', domain=1, grid=view["grid"])
 
 
-def _flux_kernel(bundles, config):
+def _flux_kernel(view, config):
     real, c = _real(config), literal(_real(config))
     filtered = config["regulator"] != "bates"
     out = "Q_reg" if filtered else "Q"
@@ -170,10 +170,10 @@ extern "C" __global__ void ti_flux(const {real}* z, const {real}* h, {args}, con
         ++p;
     }}
 }}
-''', config, bundles)
+''', config, view)
 
 
-def _regulate_kernel(bundles, config):
+def _regulate_kernel(view, config):
     real, c = _real(config), literal(_real(config))
     upwind = config["regulator"] in ("q_upwind", "s_upwind")
     adaptive = config["regulator"] in ("s_upwind", "s_centered")
@@ -207,7 +207,7 @@ __device__ int ti_side(const {real}* Q_reg, int i, int sd, {real}* q) {{
     if (count > 0) *q = total / ({real})count;
     return count;
 }}
-''', grid=bundles["grid"])
+''', grid=view["grid"])
     text = f'''
 extern "C" __global__ void ti_regulate({real}* Q, const {real}* Q_reg, const {real}* h, const double* clock) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -242,10 +242,10 @@ extern "C" __global__ void ti_regulate({real}* Q, const {real}* Q_reg, const {re
     }}
 }}
 '''
-    return Kernel(text, domain=_extent(config), grid=bundles["grid"], side=side)
+    return Kernel(text, domain=_extent(config), grid=view["grid"], side=side)
 
 
-def _depth_kernel(bundles, config):
+def _depth_kernel(view, config):
     real, c = _real(config), literal(_real(config))
     depth = config["outlet_depth"]
     hold = "" if depth is None else f'''
@@ -290,7 +290,7 @@ extern "C" __global__ void ti_depth({real}* h, const {real}* Q, const {real}* so
     if (out != 0.0) atomicAdd(&budget[{B_OUT}], out);
     h[i] = h_new;
 }}
-''', config, bundles)
+''', config, view)
 
 
 def _finalize_kernel():
@@ -304,7 +304,7 @@ extern "C" __global__ void ti_finalize(double* clock, unsigned int* control) {{
 ''', domain=1)
 
 
-def _velocity_kernel(bundles, config):
+def _velocity_kernel(view, config):
     real, c = _real(config), literal(_real(config))
     return _kernel(f'''
 extern "C" __global__ void ti_velocity(const {real}* h, const {real}* Q, {real}* u, {real}* v) {{
@@ -323,24 +323,24 @@ extern "C" __global__ void ti_velocity(const {real}* h, const {real}* Q, {real}*
     u[i] = (side[2] - side[1]) * wet;
     v[i] = (side[3] - side[0]) * wet;
 }}
-''', config, bundles)
+''', config, view)
 
 
-def _step_factory(be, bundles, config):
+def _step_factory(be, view, config):
     seq = Sequence()
     if config["time_step"] == "cfl":
-        seq.add("rate", _rate_kernel(bundles, config))
-    seq.add("dt", _dt_kernel(bundles, config))
-    seq.add("flux", _flux_kernel(bundles, config))
+        seq.add("rate", _rate_kernel(view, config))
+    seq.add("dt", _dt_kernel(view, config))
+    seq.add("flux", _flux_kernel(view, config))
     if config["regulator"] != "bates":
-        seq.add("regulate", _regulate_kernel(bundles, config))
-    seq.add("depth", _depth_kernel(bundles, config))
+        seq.add("regulate", _regulate_kernel(view, config))
+    seq.add("depth", _depth_kernel(view, config))
     seq.add("finalize", _finalize_kernel())
     return seq
 
 
-def _velocity_factory(be, bundles, config):
-    return _velocity_kernel(bundles, config)
+def _velocity_factory(be, view, config):
+    return _velocity_kernel(view, config)
 
 
 class QuadtreeInertial(MeshFlood):

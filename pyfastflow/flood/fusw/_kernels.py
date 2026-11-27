@@ -127,6 +127,7 @@ row (time, dt, probe h / u / v, budget) every RECORD_INTERVAL steps.
 Author: B.G (10/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 from dataclasses import dataclass
 
 from pyfastflow.core import Extent
@@ -180,12 +181,12 @@ def tile_check(config):
     """Raise when ``tiles`` is combined with what it does not support."""
     t = int(config["tile_size"])
     if t < 2 or (t * t) % 32 or t * t > 1024:
-        raise ValueError(f"tiles: tile_size {t} needs tile_size**2 a multiple of 32, at most 1024")
+        raise ArgumentError(f"tiles: tile_size {t} needs tile_size**2 a multiple of 32, at most 1024")
     bad = [name for name, on in (("turbulence", config["turbulence"] != "none"),
                                  ("secondary_flow", config["secondary_flow"] != "none"),
                                  ("an Rp edge", has_rp(config))) if on]
     if bad:
-        raise ValueError(f"tiles: not available with {', '.join(bad)}")
+        raise ArgumentError(f"tiles: not available with {', '.join(bad)}")
 
 
 def _cell_index(config, stage):
@@ -246,11 +247,11 @@ def _mean_text(config, kind, real):
     return f", {real}* fx1m, {real}* fy1m", text
 
 
-def _helpers(bundles, config):
+def _helpers(view, config):
     """Ghost, side, axis, flux, inflow and uniform-flow helpers, and the
     stage term slots (``_terms.stage_helpers``)."""
     real = real_type(config)
-    grid = bundles["grid"]
+    grid = view["grid"]
     ghost = make_ghost(real, config["inflow_unit"])
     side = make_side(grid, ghost, real, lambda i, j: zoff(config, real, i, j))
     limiter = make_limiter(config["limiter"], real)
@@ -423,7 +424,7 @@ def _face_zero(t, axis, index):
     return " ".join(f"{name}[{index}] = {t.c(0)};" for name in names)
 
 
-def _flux_kernel(bundles, config, helpers, src, slot, gated):
+def _flux_kernel(view, config, helpers, src, slot, gated):
     nx, ny, n, px, py = geometry(config)
     real = real_type(config)
     c = literal(real)
@@ -482,7 +483,7 @@ extern "C" __global__ void fusw_flux(
     }}{reduce}
 }}
 '''
-    return compose(text, bundles, helpers,
+    return compose(text, view, helpers,
                    ("axis", "side", "flux") + (("inflow",) if t.lines else ()), **launch)
 
 
@@ -493,7 +494,7 @@ extern "C" __global__ void fusw_flux(
 LINE_BLOCK = 256
 
 
-def _line_kernel(bundles, config, helpers):
+def _line_kernel(view, config, helpers):
     real = real_type(config)
     n_lines = _lines(config)
     text = block_reduce_text() + f'''
@@ -551,10 +552,10 @@ extern "C" __global__ void fusw_lines(
     if (threadIdx.x == 0) line_last[l] = q_total;
 }}
 '''
-    return Kernel(text, domain=n_lines * LINE_BLOCK, block=LINE_BLOCK, grid=bundles["grid"], uniform=helpers["uniform"])
+    return Kernel(text, domain=n_lines * LINE_BLOCK, block=LINE_BLOCK, grid=view["grid"], uniform=helpers["uniform"])
 
 
-def _rc_kernel(bundles, config, helpers):
+def _rc_kernel(view, config, helpers):
     """``fusw_rc``: one block per unit; on an ``Rc`` unit the faces of its
     line take, from the line discharge, the share of the relaxed smoothed
     outflow pattern of the source at their position (``_edges.py``), and
@@ -634,7 +635,7 @@ extern "C" __global__ void fusw_rc(
     }}
 }}
 '''
-    return Kernel(text, domain=units * LINE_BLOCK, block=LINE_BLOCK, grid=bundles["grid"], uniform=helpers["uniform"])
+    return Kernel(text, domain=units * LINE_BLOCK, block=LINE_BLOCK, grid=view["grid"], uniform=helpers["uniform"])
 
 
 # ----------------------------------------------------------------------------
@@ -669,7 +670,7 @@ def _dt_text(config, real, growth):
     if ({lead}) clock[{C_DT}] = (double)dt;'''
 
 
-def _rp_kernel(bundles, config):
+def _rp_kernel(view, config):
     """``fusw_rp``: one block per unit; on an ``Rp`` unit, the water added
     to the cells of its edge after the step (``_edges.py``): (f - 1) times
     the unit discharge that entered through each wrap face (the
@@ -734,7 +735,7 @@ extern "C" __global__ void fusw_rp(
     }}
 }}
 '''
-    return Kernel(text, domain=units * LINE_BLOCK, block=LINE_BLOCK, grid=bundles["grid"])
+    return Kernel(text, domain=units * LINE_BLOCK, block=LINE_BLOCK, grid=view["grid"])
 
 
 def _wave_text(real, src):
@@ -753,7 +754,7 @@ def _wave_text(real, src):
             }}'''
 
 
-def _wave_kernel(bundles, config):
+def _wave_kernel(view, config):
     """``fusw_wave`` (order 1, ``time_stepping`` local; after the flux, before
     the in-place stage, which would otherwise read neighbours it is
     overwriting): the wave speed c_i of ``_local_dt_text`` of the step-start
@@ -770,7 +771,7 @@ extern "C" __global__ void fusw_wave(
     }}
 }}
 '''
-    return Kernel(text, **launch, grid=bundles["grid"])
+    return Kernel(text, **launch, grid=view["grid"])
 
 
 def _local_dt_text(config, real, kind, src):
@@ -972,7 +973,7 @@ def _sink_text(real, kind, secondary):
         }}'''
 
 
-def _stage_kernel(bundles, config, helpers, kind, gated):
+def _stage_kernel(view, config, helpers, kind, gated):
     nx, ny, n, px, py = geometry(config)
     real = real_type(config)
     c = literal(real)
@@ -1061,7 +1062,7 @@ extern "C" __global__ void fusw_stage(
     names = ("infiltration", "momentum", "friction", "bank", "velocity") + (
         ("heun",) if kind == "second" else ()) + (
         ("axis",) if int(config["order"]) == 2 else () if stored else ("side",))
-    return compose(text, bundles, helpers, names, **launch)
+    return compose(text, view, helpers, names, **launch)
 
 
 
@@ -1069,7 +1070,7 @@ extern "C" __global__ void fusw_stage(
 # control kernels
 # ----------------------------------------------------------------------------
 
-def _check_kernel(bundles, config, again):
+def _check_kernel(view, config, again):
     real = real_type(config)
     gate = f"if (control[{K_REDO}] == 0u) return;" if again else ""
     if config["time_step"] == "cfl":
@@ -1105,7 +1106,7 @@ extern "C" __global__ void fusw_check(double* clock, unsigned int* control, doub
     (void)dt1;{body}
 }}
 '''
-    return Kernel(text, domain=1, grid=bundles["grid"])
+    return Kernel(text, domain=1, grid=view["grid"])
 
 
 def _series_text(config):
@@ -1225,7 +1226,7 @@ extern "C" __global__ void fusw_record(
     return Kernel(text, domain=n_probes + 1)
 
 
-def _prepare_kernel(bundles, config):
+def _prepare_kernel(view, config):
     real = real_type(config)
     c = literal(real)
     n = int(config["nx"]) * int(config["ny"])
@@ -1259,10 +1260,10 @@ extern "C" __global__ void fusw_prepare({real}* h, {real}* u, {real}* v, double*
     }}
 }}
 '''
-    return Kernel(text, domain=n, grid=bundles["grid"])
+    return Kernel(text, domain=n, grid=view["grid"])
 
 
-def _codes_kernel(bundles, config):
+def _codes_kernel(view, config):
     n = int(config["nx"]) * int(config["ny"])
     outlet = BOUNDARY_CODES[config["outlet_type"]]
     text = f'''
@@ -1278,20 +1279,20 @@ extern "C" __global__ void fusw_codes(unsigned char* boundary_type) {{
     boundary_type[i] = code;
 }}
 '''
-    return Kernel(text, domain=n, grid=bundles["grid"])
+    return Kernel(text, domain=n, grid=view["grid"])
 
 
 # ----------------------------------------------------------------------------
 # sequence factories
 # ----------------------------------------------------------------------------
 
-def step_factory(be, bundles, config):
+def step_factory(be, view, config):
     """Sequence of one time step (see the module docstring)."""
     cupy_only(be)
     if tile_geometry(config) is not None:
         tile_check(config)
-    helpers = _helpers(bundles, config)
-    rb = Sequence()
+    helpers = _helpers(view, config)
+    seq = Sequence()
     edges = has_edges(config)
     viscous = config["turbulence"] != "none"
     secondary = config["secondary_flow"] != "none"
@@ -1306,67 +1307,59 @@ def step_factory(be, bundles, config):
         if key not in built:
             g = gate if gated else ""
             built[key] = (
-                secondary_kernel(bundles, config, helpers, tuple(src) + (SPIRAL[src],), g)
+                secondary_kernel(view, config, helpers, tuple(src) + (SPIRAL[src],), g)
                 if secondary else None,
-                turbulence_kernel(bundles, config, helpers, src, g) if viscous else None,
-                _flux_kernel(bundles, config, helpers, src, slot, gated))
+                turbulence_kernel(view, config, helpers, src, g) if viscous else None,
+                _flux_kernel(view, config, helpers, src, slot, gated))
         sf, nu, fk = built[key]
         if sf is not None:
-            rb.add(f"{name}_sf", sf)
+            seq.add(f"{name}_sf", sf)
         if nu is not None:
-            rb.add(f"{name}_nu", nu)
-        rb.add(name, fk)
+            seq.add(f"{name}_nu", nu)
+        seq.add(name, fk)
 
     if edges and _lines(config) > 0:
-        rb.add("edge_lines", edge_lines_kernel(config))
+        seq.add("edge_lines", edge_lines_kernel(config))
     if _lines(config) > 0:
-        rb.add("lines", _line_kernel(bundles, config, helpers))
+        seq.add("lines", _line_kernel(view, config, helpers))
     if has_rc(config):
-        rb.add("rc", _rc_kernel(bundles, config, helpers))
+        seq.add("rc", _rc_kernel(view, config, helpers))
     if int(config["order"]) == 1:
         flux("flux", STATE, K_CMAX0, False)
         if config.get("time_stepping", "global") == "local":
-            rb.add("wave", _wave_kernel(bundles, config))
-        rb.add("stage", _stage_kernel(bundles, config, helpers, "euler", False))
+            seq.add("wave", _wave_kernel(view, config))
+        seq.add("stage", _stage_kernel(view, config, helpers, "euler", False))
     else:
         flux("flux", STATE, K_CMAX0, False)
-        rb.add("first", _stage_kernel(bundles, config, helpers, "first", False))
+        seq.add("first", _stage_kernel(view, config, helpers, "first", False))
         flux("flux_stage", STAGE_STATE, K_CMAX1, False)
-        rb.add("check", _check_kernel(bundles, config, False))
+        seq.add("check", _check_kernel(view, config, False))
         if config["time_step"] == "cfl" and int(config["max_restarts"]) > 0:
-            redo_first = _stage_kernel(bundles, config, helpers, "first", True)
-            redo_check = _check_kernel(bundles, config, True)
+            redo_first = _stage_kernel(view, config, helpers, "first", True)
+            redo_check = _check_kernel(view, config, True)
             for r in range(int(config["max_restarts"])):
                 flux(f"redo{r}_flux", STATE, None, True)
-                rb.add(f"redo{r}_first", redo_first)
+                seq.add(f"redo{r}_first", redo_first)
                 flux(f"redo{r}_flux_stage", STAGE_STATE, K_CMAX1, True)
-                rb.add(f"redo{r}_check", redo_check)
-        rb.add("second", _stage_kernel(bundles, config, helpers, "second", False))
+                seq.add(f"redo{r}_check", redo_check)
+        seq.add("second", _stage_kernel(view, config, helpers, "second", False))
     if has_rp(config):
-        rb.add("rp", _rp_kernel(bundles, config))
+        seq.add("rp", _rp_kernel(view, config))
     if edges:
-        rb.add("edge_sums", edge_sums_kernel(bundles, config, real_type(config)))
-        rb.add("edge_commit", edge_commit_kernel(config))
-    rb.add("finalize", _finalize_kernel(config))
+        seq.add("edge_sums", edge_sums_kernel(view, config, real_type(config)))
+        seq.add("edge_commit", edge_commit_kernel(config))
+    seq.add("finalize", _finalize_kernel(config))
     if int(config["record_capacity"]) > 0:
-        rb.add("record", _record_kernel(config))
-    return rb
+        seq.add("record", _record_kernel(config))
+    return seq
 
 
-def step_builder(be, bundles, config):
-    """``step_factory`` as an old-core ``RoutineBuilder`` over the old-core
-    groups ``bundles``, for ProgramBuilder programs appending their own
-    steps after it."""
-    from pyfastflow.core.model.bridge import adopt_groups, export_routine
-    return export_routine(step_factory(be, adopt_groups(bundles), config))
-
-
-def prepare_factory(be, bundles, config):
+def prepare_factory(be, view, config):
     """Evaluate the time factors at the current time and clear the step flags
     and the rain / source rates, then cut h, u, v at HE_CA / VE_CA, dry the
     closed cells and sum the rain and source rates of the active cells."""
     cupy_only(be)
-    return Sequence().add("refresh", _refresh_kernel(config)).add("cells", _prepare_kernel(bundles, config))
+    return Sequence().add("refresh", _refresh_kernel(config)).add("cells", _prepare_kernel(view, config))
 
 
 def _tile_sync_kernel(config):
@@ -1393,16 +1386,16 @@ extern "C" __global__ void fusw_tile_sync(
                   block=t * t)
 
 
-def tile_sync_factory(be, bundles, config):
+def tile_sync_factory(be, view, config):
     """The stage state set to the state over the ``tile_sync`` tiles
     (``tiles``, order 2)."""
     cupy_only(be)
     if tile_geometry(config) is None or int(config["order"]) != 2:
-        raise ValueError("tile sync: needs tiles and order 2")
+        raise ArgumentError("tile sync: needs tiles and order 2")
     return _tile_sync_kernel(config)
 
 
-def _tile_change_kernel(bundles, config):
+def _tile_change_kernel(view, config):
     """``fusw_tile_change``: per tile of ``tile_near[:tile_count[3]]``, the
     largest change of depth per step of its active cells,
     |RAIN f_rain + SOURCE f_source / dx^2 + (div f1) / dx| dt_i, into
@@ -1462,39 +1455,39 @@ extern "C" __global__ void fusw_tile_change(
 }}
 '''
     return Kernel(text, domain=Extent("tile_near", per=t * t, bucket="quarter_octave", limit=ty * tx),
-                  block=t * t, grid=bundles["grid"])
+                  block=t * t, grid=view["grid"])
 
 
-def tile_change_factory(be, bundles, config):
+def tile_change_factory(be, view, config):
     """Per-tile change of depth per step over ``tile_near`` (``tiles``)."""
     cupy_only(be)
     if tile_geometry(config) is None:
-        raise ValueError("tile change: needs tiles")
+        raise ArgumentError("tile change: needs tiles")
     if int(config["order"]) == 2 and not mean_flux(config):
-        raise ValueError("tile change: order 2 needs the stage-averaged flux (mass_flux_mean)")
-    return _tile_change_kernel(bundles, config)
+        raise ArgumentError("tile change: order 2 needs the stage-averaged flux (mass_flux_mean)")
+    return _tile_change_kernel(view, config)
 
 
-def codes_factory(be, bundles, config):
+def codes_factory(be, view, config):
     """Boundary codes from the grid: outlet cells take ``outlet_type`` (sink
     when they have no boundary face), every other cell wall."""
     cupy_only(be)
-    return _codes_kernel(bundles, config)
+    return _codes_kernel(view, config)
 
 
 def shear_factory(location, method):
     """Factory of the shear stress kernel on ``location`` (cell | face) by
     ``method`` (``_shear.py``)."""
-    def factory(be, bundles, config):
+    def factory(be, view, config):
         cupy_only(be)
         kernel = cell_kernel if location == "cell" else face_kernel
-        return kernel(bundles, config, _helpers(bundles, config), real_type(config), method)
+        return kernel(view, config, _helpers(view, config), real_type(config), method)
     return factory
 
 
 def diagnostic_factory(kernel):
     """Factory of one diagnostic kernel builder of ``_diagnostics.py``."""
-    def factory(be, bundles, config):
+    def factory(be, view, config):
         cupy_only(be)
-        return kernel(bundles, config, _helpers(bundles, config), real_type(config))
+        return kernel(view, config, _helpers(view, config), real_type(config))
     return factory

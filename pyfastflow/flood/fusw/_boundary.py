@@ -73,6 +73,7 @@ face holds still water.
 Author: B.G (10/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 from pyfastflow.core.model import Helper
 
 from ._common import BOUNDARY_CODES as B
@@ -103,7 +104,7 @@ def _discharge_depth(real: str, c) -> str:
 
 def make_ghost(real: str, inflow_unit: str) -> Helper:
     if inflow_unit not in INFLOW_UNITS:
-        raise ValueError(f"inflow_unit must be one of {INFLOW_UNITS}, got {inflow_unit!r}")
+        raise ArgumentError(f"inflow_unit must be one of {INFLOW_UNITS}, got {inflow_unit!r}")
     c = literal(real)
     q_in = (f"factor * ({real})$ctx.INFLOW.get(i)$" if inflow_unit == "unit"
             else f"factor * ({real})$ctx.INFLOW.get(i)$ / (({real})faces * dx)")

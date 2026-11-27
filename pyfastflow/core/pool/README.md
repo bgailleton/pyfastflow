@@ -6,7 +6,7 @@ Backend array allocation and lifetime management.
 keeps buffers grouped by their type and shape, so a released buffer can be
 used again instead of allocating new device memory for every operation.
 
-Most workflows use a pool indirectly: `Program` obtains persistent model data
+Most workflows use a pool indirectly: `Model` obtains persistent model data
 and temporary workspace from it, while `Parameter` uses it for stored values.
 Use a pool directly when a custom component needs an array whose lifetime you
 control, such as scratch space shared by several operations.
@@ -15,8 +15,8 @@ control, such as scratch space shared by several operations.
 
 A pool returns a `DataHandle`, not a raw backend array. The handle identifies
 one typed, shaped buffer, provides NumPy transfer methods, and records whether
-the buffer is checked out. It can be bound to a kernel as `DATA`; the compiler
-unwraps the backend array only when the kernel is prepared.
+the buffer is checked out. A kernel takes it as a data argument; the compiler
+unwraps the backend array when the kernel is compiled.
 
 Return a directly acquired handle with `release_data`, or prefer the scoped
 form `with pool.data(dtype, shape) as handle:`. Releasing a handle keeps its

@@ -1,6 +1,7 @@
 """CUDA templates for depression handling."""
 
-from ..core import HelperBuilder, KernelBuilder, RoutineBuilder, new_uid
+from ..core import new_uid
+from ..core.model import Helper, Kernel, Sequence
 
 
 def build_atomic_min_ll():
@@ -12,12 +13,11 @@ def build_atomic_min_ll():
 
     Returns
     -------
-    HelperBuilder
+    Helper
 
     """
     t = f"pd{new_uid()}"
-    return HelperBuilder(
-        f"""
+    return Helper(f"""
 __device__ long long {t}_atomic_min_ll(long long* addr, long long val) {{
     long long old = *addr, assumed;
     do {{
@@ -27,8 +27,7 @@ __device__ long long {t}_atomic_min_ll(long long* addr, long long val) {{
     }} while (assumed != old);
     return old;
 }}
-"""
-    ).freeze()
+""")
 
 
 def build_copy_field(*, n_flat: int):
@@ -42,49 +41,45 @@ def build_copy_field(*, n_flat: int):
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     t = f"pd{new_uid()}"
     return (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_copy_field(const int* src, int* dst) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     dst[i] = src[i];
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
 
 
 def build_basin_id_init(*, grid, n_flat: int):
     """
-    bid[i] = 0 on a can_out node, i+1 otherwise. Data arg (bid,). Composes
-    its own `grid` occurrence.
+    bid[i] = 0 on a can_out node, i+1 otherwise. Data arg (bid,). Part
+    ``grid``.
 
     Parameters
     ----------
-    grid : FrozenGroup
+    grid : Group
     n_flat : int
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     t = f"pbi{new_uid()}"
     return (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_basin_id_init(int* bid) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     bid[i] = ($ctx.grid.nodata(i)$ || $ctx.grid.can_out(i)$) ? 0 : (i + 1);
 }}
-""", domain=n_flat)
-        .compose("grid", grid)
-        .freeze()
+""", domain=n_flat, grid=grid)
     )
 
 
@@ -97,12 +92,11 @@ def build_propagate_basin_iter(*, n_flat: int):
 
     Returns
     -------
-    KernelBuilder
+    ``Kernel``
     """
     t = f"pbi{new_uid()}"
     return (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_propagate_basin_iter(int* rec_jump) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -110,7 +104,7 @@ __global__ void {t}_propagate_basin_iter(int* rec_jump) {{
         rec_jump[i] = rec_jump[rec_jump[i]];
     }}
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
 
 
@@ -123,24 +117,23 @@ def build_propagate_basin_final(*, n_flat: int):
 
     Returns
     -------
-    KernelBuilder
+    ``Kernel``
     """
     t = f"pbf{new_uid()}"
     return (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_propagate_basin_final(int* bid, const int* rec_jump) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     bid[i] = bid[rec_jump[i]];
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
 
 
 def build_basin_labelling_vanilla(*, grid, copy_field, n_flat: int, logn: int):
     """
-    RoutineBuilder (routine) for vanilla basin labelling - see
+    ``Sequence`` for vanilla basin labelling - see
     _closure_depressions.py's own (identical step sequence and unroll
     choice). Every step here is already one launch (no cross-loop splitting
     needed for this variant - it has no per-round cross-thread ordering
@@ -148,14 +141,14 @@ def build_basin_labelling_vanilla(*, grid, copy_field, n_flat: int, logn: int):
 
     Parameters
     ----------
-    grid : FrozenGroup
-    copy_field : KernelBuilder
+    grid : Group
+    copy_field : Kernel
     n_flat : int
     logn : int
 
     Returns
     -------
-    tuple[RoutineBuilder, dict]
+    tuple[Sequence, dict]
 
     """
     basin_id_init = build_basin_id_init(grid=grid, n_flat=n_flat)
@@ -168,48 +161,45 @@ def build_basin_labelling_vanilla(*, grid, copy_field, n_flat: int, logn: int):
         "propagate_basin_final": propagate_basin_final,
     }
 
-    rb = RoutineBuilder()
-    rb.step("basin_id_init", basin_id_init)
-    rb.step("copy_rec_to_recjump", copy_field)
+    seq = Sequence()
+    seq.add("basin_id_init", basin_id_init)
+    seq.add("copy_rec_to_recjump", copy_field, src="rec", dst="rec_jump")
     for k in range(logn + 1):
-        rb.step(f"propagate_iter_{k}", propagate_basin_iter)
-    rb.step("propagate_basin_final", propagate_basin_final)
+        seq.add(f"propagate_iter_{k}", propagate_basin_iter)
+    seq.add("propagate_basin_final", propagate_basin_final)
 
-    return rb, kernels
+    return seq, kernels
 
 
 def build_label_from_route(*, grid, n_flat: int):
     """
     bid[i] = 0 if the node basin_route reaches can output, else root + 1 - the
-    carried-route basin labelling. Data args (bid, basin_route); composes
-    `grid` for can_out. See _closure_depressions.py's build_label_from_route.
+    carried-route basin labelling. Data args (bid, basin_route); part
+    ``grid`` for can_out. See _closure_depressions.py's build_label_from_route.
 
     """
     t = f"lfr{new_uid()}"
     return (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_label_from_route(int* bid, const int* basin_route) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     int root = basin_route[i];
     bid[i] = $ctx.grid.can_out(root)$ ? 0 : (root + 1);
 }}
-""", domain=n_flat)
-        .compose("grid", grid)
-        .freeze()
+""", domain=n_flat, grid=grid)
     )
 
 
 def build_basin_labelling_route(*, grid, n_flat: int, logn: int):
     """
-    RoutineBuilder for basin labelling from the carried `basin_route`: logn+1
+    ``Sequence`` for basin labelling from the carried `basin_route`: logn+1
     unrolled contractions of basin_route, then label_from_route. See
     _closure_depressions.py's build_basin_labelling_route.
 
-    Composed step names: "contract_0".."contract_{logn}", "label_from_route".
-    Data addresses: "contract_K.rec_jump" (all bound to basin_route),
-    "label_from_route.bid"/".basin_route".
+    Step names: "contract_0".."contract_{logn}", "label_from_route". The
+    contractions read `rec_jump`, which a caller renames to its basin_route
+    buffer.
 
     """
     propagate_basin_iter = build_propagate_basin_iter(n_flat=n_flat)
@@ -217,25 +207,24 @@ def build_basin_labelling_route(*, grid, n_flat: int, logn: int):
 
     kernels = {"propagate_basin_iter": propagate_basin_iter, "label_from_route": label_from_route}
 
-    rb = RoutineBuilder()
+    seq = Sequence()
     for k in range(logn + 1):
-        rb.step(f"contract_{k}", propagate_basin_iter)
-    rb.step("label_from_route", label_from_route)
+        seq.add(f"contract_{k}", propagate_basin_iter)
+    seq.add("label_from_route", label_from_route)
 
-    return rb, kernels
+    return seq, kernels
 
 
 def build_merge_basin_route(*, bitpack, n_flat: int):
     """
     basin_route[pit] = outlet node, folding every kept basin into its receiver
-    (basin id = pit + 1). Data args (outlet, basin_route); composes `bitpack`
+    (basin id = pit + 1). Data args (outlet, basin_route); part ``bitpack``
     for unpack_index. See _closure_depressions.py's build_merge_basin_route.
 
     """
     t = f"mbr{new_uid()}"
     return (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_merge_basin_route(const long long* outlet, int* basin_route) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -244,15 +233,13 @@ __global__ void {t}_merge_basin_route(const long long* outlet, int* basin_route)
     int p_rcv = $ctx.bitpack.unpack_index(outlet[i])$;
     basin_route[i - 1] = p_rcv;
 }}
-""", domain=n_flat)
-        .compose("bitpack", bitpack)
-        .freeze()
+""", domain=n_flat, bitpack=bitpack)
     )
 
 
 def build_basin_labelling_optimized(*, grid, n_flat: int):
     """
-    RoutineBuilder (routine) for optimized basin labelling - the closure
+    ``Sequence`` for optimized basin labelling - the closure
     backends' single label_basins_walk launch split into three real
     launches (copy, path-halving, bid finalize), since the path-halving
     phase needs every thread's copy to have landed first, and the finalize
@@ -260,29 +247,27 @@ def build_basin_labelling_optimized(*, grid, n_flat: int):
 
     Parameters
     ----------
-    grid : FrozenGroup
+    grid : Group
     n_flat : int
 
     Returns
     -------
-    tuple[RoutineBuilder, dict]
+    tuple[Sequence, dict]
 
     """
     t = f"pbo{new_uid()}"
 
     walk_copy = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_walk_copy(const int* rec, int* rec_jump) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     rec_jump[i] = rec[i];
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
     walk_halving = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_walk_halving(int* rec_jump) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -292,59 +277,55 @@ __global__ void {t}_walk_halving(int* rec_jump) {{
         guard++;
     }}
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
     walk_finalize = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_walk_finalize(const int* rec_jump, int* bid) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     int root = rec_jump[i];
     bid[i] = $ctx.grid.can_out(root)$ ? 0 : root + 1;
 }}
-""", domain=n_flat)
-        .compose("grid", grid)
-        .freeze()
+""", domain=n_flat, grid=grid)
     )
 
     kernels = {"walk_copy": walk_copy, "walk_halving": walk_halving, "walk_finalize": walk_finalize}
 
-    rb = RoutineBuilder()
-    rb.step("walk_copy", walk_copy)
-    rb.step("walk_halving", walk_halving)
-    rb.step("walk_finalize", walk_finalize)
+    seq = Sequence()
+    seq.add("walk_copy", walk_copy)
+    seq.add("walk_halving", walk_halving)
+    seq.add("walk_finalize", walk_finalize)
 
-    return rb, kernels
+    return seq, kernels
 
 
 def build_saddlesort(*, grid, bitpack, n_flat: int):
     """
-    RoutineBuilder (routine) for the six saddlesort passes - see
+    ``Sequence`` for the six saddlesort passes - see
     _closure_depressions.py's build_saddlesort for the step sequence.
-    `bitpack` is the FrozenGroup ops.make_bitpack_group returns
-    (`$ctx.bitpack.pack(...)$`/`.unpack_value`/`.unpack_index`); each
-    KernelBuilder composes its own occurrence, only where it actually calls
-    one of the three. `atomic_min_ll` (build_atomic_min_ll) is composed onto
-    the two sites that need it.
+    `bitpack` is the ``Group`` ops.make_bitpack_group returns
+    (`$ctx.bitpack.pack(...)$`/`.unpack_value`/`.unpack_index`), the part
+    ``bitpack`` of each ``Kernel`` that calls one of the three.
+    `atomic_min_ll` (build_atomic_min_ll) is a part of the two kernels that
+    need it.
 
     Parameters
     ----------
-    grid : FrozenGroup
-    bitpack : FrozenGroup
+    grid : Group
+    bitpack : Group
     n_flat : int
 
     Returns
     -------
-    tuple[RoutineBuilder, dict]
+    tuple[Sequence, dict]
 
     """
     atomic_min_ll = build_atomic_min_ll()
     t = f"pss{new_uid()}"
 
     border_zprime = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_border_zprime(const int* bid, const float* z, float* z_prime, unsigned char* is_border) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -372,13 +353,10 @@ __global__ void {t}_border_zprime(const int* bid, const float* z, float* z_prime
         z_prime[i] = fmaxf(z[i], zn);
     }}
 }}
-""", domain=n_flat)
-        .compose("grid", grid)
-        .freeze()
+""", domain=n_flat, grid=grid)
     )
     init_saddle_outlet = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_init_saddle_outlet(long long* basin_saddle, long long* outlet, int* basin_saddlenode, int* b_rcv) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -388,13 +366,10 @@ __global__ void {t}_init_saddle_outlet(long long* basin_saddle, long long* outle
     basin_saddlenode[i] = -1;
     b_rcv[i] = 0;
 }}
-""", domain=n_flat)
-        .compose("bitpack", bitpack)
-        .freeze()
+""", domain=n_flat, bitpack=bitpack)
     )
     atomic_min_saddle = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_atomic_min_saddle(const int* bid, const unsigned char* is_border, const float* z, long long* basin_saddle) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -416,13 +391,10 @@ __global__ void {t}_atomic_min_saddle(const int* bid, const unsigned char* is_bo
         $ctx.atomic_min_ll(&basin_saddle[tbid], res)$;
     }}
 }}
-""", domain=n_flat)
-        .compose("grid", grid).compose("bitpack", bitpack).compose("atomic_min_ll", atomic_min_ll)
-        .freeze()
+""", domain=n_flat, grid=grid, bitpack=bitpack, atomic_min_ll=atomic_min_ll)
     )
     find_saddlenode = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_find_saddlenode(const int* bid, const unsigned char* is_border, const float* z,
                                      const long long* basin_saddle, int* basin_saddlenode) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -440,16 +412,13 @@ __global__ void {t}_find_saddlenode(const int* bid, const unsigned char* is_bord
         }}
     }}
     if (is_here) {{
-        basin_saddlenode[bid[i]] = i;
+        atomicMax(&basin_saddlenode[bid[i]], i);
     }}
 }}
-""", domain=n_flat)
-        .compose("grid", grid).compose("bitpack", bitpack)
-        .freeze()
+""", domain=n_flat, grid=grid, bitpack=bitpack)
     )
     atomic_min_outlet = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_atomic_min_outlet(const int* bid, const long long* basin_saddle, const int* basin_saddlenode,
                                        const float* z, long long* outlet, int* b_rcv) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -478,13 +447,10 @@ __global__ void {t}_atomic_min_outlet(const int* bid, const long long* basin_sad
         b_rcv[i] = bid[rec_out];
     }}
 }}
-""", domain=n_flat)
-        .compose("grid", grid).compose("bitpack", bitpack)
-        .freeze()
+""", domain=n_flat, grid=grid, bitpack=bitpack)
     )
     set_keep = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_set_keep(const int* bid, const int* b_rcv, long long* outlet, long long* basin_saddle, int* basin_saddlenode) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -497,9 +463,7 @@ __global__ void {t}_set_keep(const int* bid, const int* b_rcv, long long* outlet
         basin_saddlenode[i] = -1;
     }}
 }}
-""", domain=n_flat)
-        .compose("bitpack", bitpack)
-        .freeze()
+""", domain=n_flat, bitpack=bitpack)
     )
 
     kernels = {
@@ -511,20 +475,20 @@ __global__ void {t}_set_keep(const int* bid, const int* b_rcv, long long* outlet
         "break_cycle": set_keep,
     }
 
-    rb = RoutineBuilder()
-    rb.step("border_zprime", border_zprime)
-    rb.step("init_saddle_outlet", init_saddle_outlet)
-    rb.step("atomic_min_saddle", atomic_min_saddle)
-    rb.step("find_saddlenode", find_saddlenode)
-    rb.step("atomic_min_outlet", atomic_min_outlet)
-    rb.step("break_cycle", set_keep)
+    seq = Sequence()
+    seq.add("border_zprime", border_zprime)
+    seq.add("init_saddle_outlet", init_saddle_outlet)
+    seq.add("atomic_min_saddle", atomic_min_saddle)
+    seq.add("find_saddlenode", find_saddlenode)
+    seq.add("atomic_min_outlet", atomic_min_outlet)
+    seq.add("break_cycle", set_keep)
 
-    return rb, kernels
+    return seq, kernels
 
 
 def build_reroute_carve_vanilla(*, bitpack, copy_field, n_flat: int, logn: int):
     """
-    RoutineBuilder (routine) for carve+vanilla reroute - see
+    ``Sequence`` for carve+vanilla reroute - see
     _closure_depressions.py's build_reroute_carve_vanilla for the buffer
     roles (`rec_jump` here is finalise's original, unjumped snapshot, not
     the pointer-jumped result - same note applies). init_reroute_carve,
@@ -534,31 +498,29 @@ def build_reroute_carve_vanilla(*, bitpack, copy_field, n_flat: int, logn: int):
 
     Parameters
     ----------
-    bitpack : FrozenGroup
-    copy_field : KernelBuilder
+    bitpack : Group
+    copy_field : Kernel
     n_flat : int
     logn : int
 
     Returns
     -------
-    tuple[RoutineBuilder, dict]
+    tuple[Sequence, dict]
 
     """
     t = f"prc{new_uid()}"
 
     init_reset_tag = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_init_reset_tag(unsigned char* tag) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     tag[i] = 0;
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
     init_scatter_tag = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_init_scatter_tag(unsigned char* tag, const int* saddlenode) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -566,21 +528,19 @@ __global__ void {t}_init_scatter_tag(unsigned char* tag, const int* saddlenode) 
         tag[saddlenode[i]] = 1;
     }}
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
     init_copy_tag_alt = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_init_copy_tag_alt(const unsigned char* tag, unsigned char* tag_alt) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     tag_alt[i] = tag[i];
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
     iter_build_work = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_iter_build_work(const unsigned char* tag, unsigned char* tag_alt, const int* rec,
                                      int* rec_work, const int* bid) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -591,11 +551,10 @@ __global__ void {t}_iter_build_work(const unsigned char* tag, unsigned char* tag
     }}
     rec_work[i] = rec[i];
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
     iter_jump = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_iter_jump(unsigned char* tag, const unsigned char* tag_alt, int* rec,
                                const int* rec_work, const int* bid) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -606,21 +565,19 @@ __global__ void {t}_iter_jump(unsigned char* tag, const unsigned char* tag_alt, 
     }}
     tag[i] = tag_alt[i];
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
     finalise_reset_rec = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_finalise_reset_rec(int* rec, const int* rec_orig) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     rec[i] = rec_orig[i];
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
     finalise_reverse = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_finalise_reverse(int* rec, const int* rec_orig, const unsigned char* tag, unsigned char* rerouted) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -630,11 +587,10 @@ __global__ void {t}_finalise_reverse(int* rec, const int* rec_orig, const unsign
         rerouted[ro] = 1;
     }}
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
     finalise_outlet = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_finalise_outlet(int* rec, const long long* outlet, const int* saddlenode, unsigned char* rerouted) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -645,9 +601,7 @@ __global__ void {t}_finalise_outlet(int* rec, const long long* outlet, const int
         rerouted[saddlenode[i]] = 1;
     }}
 }}
-""", domain=n_flat)
-        .compose("bitpack", bitpack)
-        .freeze()
+""", domain=n_flat, bitpack=bitpack)
     )
 
     kernels = {
@@ -661,44 +615,43 @@ __global__ void {t}_finalise_outlet(int* rec, const long long* outlet, const int
         "finalise_outlet": finalise_outlet,
     }
 
-    rb = RoutineBuilder()
-    rb.step("init_reset_tag", init_reset_tag)
-    rb.step("init_scatter_tag", init_scatter_tag)
-    rb.step("init_copy_tag_alt", init_copy_tag_alt)
-    rb.step("copy_recwork_to_rec", copy_field)
-    rb.step("copy_recwork_to_recjump", copy_field)
+    seq = Sequence()
+    seq.add("init_reset_tag", init_reset_tag)
+    seq.add("init_scatter_tag", init_scatter_tag)
+    seq.add("init_copy_tag_alt", init_copy_tag_alt)
+    seq.add("copy_recwork_to_rec", copy_field, src="rec_work", dst="rec")
+    seq.add("copy_recwork_to_recjump", copy_field, src="rec_work", dst="rec_orig")
     for k in range(logn + 1):
-        rb.step(f"iter_build_work_{k}", iter_build_work)
-        rb.step(f"iter_jump_{k}", iter_jump)
-    rb.step("finalise_reset_rec", finalise_reset_rec)
-    rb.step("finalise_reverse", finalise_reverse)
-    rb.step("finalise_outlet", finalise_outlet)
-    rb.step("copy_rec_to_recwork", copy_field)
+        seq.add(f"iter_build_work_{k}", iter_build_work)
+        seq.add(f"iter_jump_{k}", iter_jump)
+    seq.add("finalise_reset_rec", finalise_reset_rec)
+    seq.add("finalise_reverse", finalise_reverse)
+    seq.add("finalise_outlet", finalise_outlet)
+    seq.add("copy_rec_to_recwork", copy_field, src="rec", dst="rec_work")
 
-    return rb, kernels
+    return seq, kernels
 
 
 def build_reroute_carve_optimized(*, bitpack, n_flat: int):
     """
-    carve_basins_serial KernelBuilder - one launch, one serial thread per
+    carve_basins_serial ``Kernel`` - one launch, one serial thread per
     basin; see _closure_depressions.py's build_reroute_carve_optimized.
     Node-disjoint chains across basins mean no cross-thread dependency at
-    all, so this needs no splitting the way the vanilla carve routine does.
+    all, so this needs no splitting the way the vanilla carve sequence does.
 
     Parameters
     ----------
-    bitpack : FrozenGroup
+    bitpack : Group
     n_flat : int
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     t = f"pco{new_uid()}"
     return (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_carve_basins_serial(int* rec, const int* basin_saddlenode, const long long* outlet) {{
     int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= {n_flat}) return;
@@ -718,15 +671,13 @@ __global__ void {t}_carve_basins_serial(int* rec, const int* basin_saddlenode, c
         guard++;
     }}
 }}
-""", domain=n_flat)
-        .compose("bitpack", bitpack)
-        .freeze()
+""", domain=n_flat, bitpack=bitpack)
     )
 
 
 def build_reroute_jump(*, bitpack, n_flat: int):
     """
-    RoutineBuilder (routine) for reroute_jump - split into a reset launch
+    ``Sequence`` for reroute_jump - split into a reset launch
     and the jump launch itself, since the jump phase writes
     `rerouted[i - 1]` from thread `i`, a cell a *different* thread's reset
     zeroed. The closure backends keep this as one two-loop kernel.
@@ -736,29 +687,27 @@ def build_reroute_jump(*, bitpack, n_flat: int):
 
     Parameters
     ----------
-    bitpack : FrozenGroup
+    bitpack : Group
     n_flat : int
 
     Returns
     -------
-    tuple[RoutineBuilder, dict]
+    tuple[Sequence, dict]
 
     """
     t = f"prj{new_uid()}"
 
     reset_rerouted = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_reset_rerouted(unsigned char* rerouted) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
     rerouted[i] = 0;
 }}
-""", domain=n_flat).freeze()
+""", domain=n_flat)
     )
     jump = (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_jump(int* rec, const long long* outlet, unsigned char* rerouted) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -769,43 +718,40 @@ __global__ void {t}_jump(int* rec, const long long* outlet, unsigned char* rerou
         rerouted[i - 1] = 1;
     }}
 }}
-""", domain=n_flat)
-        .compose("bitpack", bitpack)
-        .freeze()
+""", domain=n_flat, bitpack=bitpack)
     )
 
     kernels = {"reset_rerouted": reset_rerouted, "jump": jump}
 
-    rb = RoutineBuilder()
-    rb.step("reset_rerouted", reset_rerouted)
-    rb.step("jump", jump)
+    seq = Sequence()
+    seq.add("reset_rerouted", reset_rerouted)
+    seq.add("jump", jump)
 
-    return rb, kernels
+    return seq, kernels
 
 
 def build_depression_counter(*, grid, n_flat: int):
     """
-    depression_counter KernelBuilder, data args (rec, ndep) - `ndep` is
-    `ndep_p.handle().array`, passed positionally same as `rec` (a Parameter
+    depression_counter ``Kernel``, data args (rec, ndep) - `ndep` is
+    the storage ``ndep.handle`` of the parameter, passed as data same as `rec` (a Parameter
     reached only through `$...$` get() spans is registered read-only in the
     constant block, so atomicAdd into it needs the raw pointer as an
-    ordinary DATA argument instead). The caller must reset `ndep_p` to 0
-    (`.set(0)`) before each launch. Composes its own `grid` occurrence.
+    ordinary data argument instead). The caller must reset `ndep` to 0
+    (`.set(0)`) before each launch. Part ``grid``.
 
     Parameters
     ----------
-    grid : FrozenGroup
+    grid : Group
     n_flat : int
 
     Returns
     -------
-    KernelBuilder
+    Kernel
 
     """
     t = f"pdc{new_uid()}"
     return (
-        KernelBuilder(
-            f"""
+        Kernel(f"""
 __global__ void {t}_depression_counter(const int* rec, int* ndep) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= {n_flat}) return;
@@ -813,7 +759,5 @@ __global__ void {t}_depression_counter(const int* rec, int* ndep) {{
         atomicAdd(ndep, 1);
     }}
 }}
-""", domain=n_flat)
-        .compose("grid", grid)
-        .freeze()
+""", domain=n_flat, grid=grid)
     )

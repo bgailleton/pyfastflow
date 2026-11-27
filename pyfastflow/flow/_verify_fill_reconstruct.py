@@ -1,5 +1,6 @@
 """Numerical verification for fill-and-reconstruct routing."""
 
+from pyfastflow.core.context.errors import ArgumentError
 import heapq
 import sys
 
@@ -95,11 +96,12 @@ def run(backend: str):
         import quadrants as qd
         qd.init(arch=qd.gpu)
     elif backend != "cupy":
-        raise ValueError(f"unknown backend {backend!r}")
+        raise ArgumentError(f"unknown backend {backend!r}")
 
     from ..core import Backend
     from ..grid import make_grid_group, make_grid_parameters
-    from . import bind_fill_reconstruct_solver, make_fill_reconstruct, make_fill_reconstruct_solver
+    from ..core.model import Namespace, compile_sequence
+    from . import make_fill_reconstruct, make_fill_reconstruct_solver
 
     _bk = Backend.from_name(backend); ParamCls, dtypes = _bk.ParameterCls, _bk.dtypes
     i32, f32 = dtypes["i32"], dtypes["f32"]
@@ -131,16 +133,11 @@ def run(backend: str):
     max_passes = 4 * max(nx, ny)
     counters = pool.get_data(i32, (max_passes + 2,))
 
-    frozen, _ = make_fill_reconstruct_solver(
-        _bk, deps, grid_params, pass_p=pass_p, active_p=active_p,
-        n_flat=n, nx=nx, ny=ny, block_size=BLOCK, max_passes=max_passes,
-    )
-    bound = bind_fill_reconstruct_solver(
-        frozen, grid_params, z=z, filled=filled, parent=parent, frontier=frontier,
-        counters=counters, queued_gen=queued_gen, pass_p=pass_p, active_p=active_p,
-    )
-    solver = bound.compile(_bk)
-    bound.close()
+    solver = compile_sequence(
+        make_fill_reconstruct_solver(_bk, deps, nx=nx, ny=ny, max_passes=max_passes), _bk,
+        Namespace(dict(z=z, filled=filled, parent=parent, frontier=frontier, counters=counters,
+                       queued_gen=queued_gen, pass_index=pass_p, active=active_p),
+                  groups={"grid": grid_params}))
 
     terrains = (
         ("smooth", make_smooth_terrain(nx, ny, SEED)),
@@ -160,7 +157,7 @@ def run(backend: str):
         ref = numpy_priority_flood(z_np.astype(np.float64), nx, ny, can_out)
 
         checks = check_all(filled_np, parent_np, z_np.astype(np.float64), ref, nx, ny, can_out)
-        checks["passes"] = list(solver.last_trip_counts)
+        checks["passes"] = list(solver.last_trip_counts["relax"])
         checks["active_final"] = int(active_p.read())
         rows.append((terrain_name, checks))
 

@@ -1,18 +1,21 @@
 """Cell-level quadtree grids for CuPy, usable by kernels written against a grid.
 
 :class:`Quadtree` is static; :class:`DynamicQuadtree` adds refinement and
-coarsening behind the same interface. Compose ``tree.group`` into a feature and
-bind ``tree.parameters``, as with :func:`pyfastflow.grid.make_grid_group`.
+coarsening behind the same interface. ``tree.group`` is a kernel's part ``grid``
+and ``tree.parameters`` the namespace group ``grid``, as with
+:func:`pyfastflow.grid.make_grid_group`.
 
 Author: B.G (11/2026)
 """
 
-from ..core import Backend, FrozenGroup, GroupBuilder, require_backend, share_leaf
+from pyfastflow.core.context.errors import ArgumentError
+from ..core import Backend, require_backend
+from ..core.model import Group
 
 _LEAVES = ("N", "CAPACITY", "DX0", "N_NEIGHBOURS", "LEVEL", "FLAGS", "PTR", "ADJ", "SLOTS", "X", "Y")
 
 
-def make_quadtree_group(be: Backend, *, topology: str = "D8", nodata: bool = False) -> FrozenGroup:
+def make_quadtree_group(be: Backend, *, topology: str = "D8", nodata: bool = False) -> Group:
     """Return reusable quadtree helpers.
 
     Parameters
@@ -26,7 +29,7 @@ def make_quadtree_group(be: Backend, *, topology: str = "D8", nodata: bool = Fal
 
     Returns
     -------
-    FrozenGroup
+    Group
         Helpers with ``N``, ``CAPACITY``, ``DX0``, ``N_NEIGHBOURS``, ``LEVEL``,
         ``FLAGS``, ``PTR``, ``ADJ``, ``SLOTS``, ``X`` and ``Y`` parameter slots.
 
@@ -54,18 +57,14 @@ def make_quadtree_group(be: Backend, *, topology: str = "D8", nodata: bool = Fal
     """
     be = require_backend(be)
     if be.family != "cupy":
-        raise ValueError(f"make_quadtree_group: cupy only, got backend family {be.family!r}")
+        raise ArgumentError(f"make_quadtree_group: cupy only, got backend family {be.family!r}")
     if topology not in ("D4", "D8"):
-        raise ValueError(f"make_quadtree_group: topology must be 'D4' or 'D8', got {topology!r}")
+        raise ArgumentError(f"make_quadtree_group: topology must be 'D4' or 'D8', got {topology!r}")
     from . import _cupy_blocks as blocks
 
-    group = GroupBuilder()
-    for leaf in _LEAVES:
-        group.param(leaf)
-    blocks.build_group(group, topology=topology, nodata=nodata)
-    for leaf in _LEAVES:
-        share_leaf(group, leaf)
-    return group.freeze()
+    parts = {}
+    blocks.build_group(parts, topology=topology, nodata=nodata)
+    return Group(params=_LEAVES, **parts)
 
 
 from . import transfer

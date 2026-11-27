@@ -16,6 +16,7 @@
 Author: B.G (10/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 from pyfastflow.core.model import Helper
 
 from ._common import literal
@@ -25,7 +26,7 @@ LIMITERS = ("minmod", "vanalbada", "vanleer")
 
 def make_limiter(name: str, real: str) -> Helper:
     if name not in LIMITERS:
-        raise ValueError(f"limiter must be one of {LIMITERS}, got {name!r}")
+        raise ArgumentError(f"limiter must be one of {LIMITERS}, got {name!r}")
     c = literal(real)
     if name == "minmod":
         body = f'''

@@ -1,168 +1,135 @@
 """
-Unit 2: build-phase sharing - share()/share_identical(), leaf and root, with
-and without as_, and the redirect/inspect surface it produces.
+Unit 2: name resolution - one name, one value. A parameter read under a part
+named like a namespace group resolves in that group (the innermost such part
+wins), otherwise ``alias`` then the name and its lower case in the values;
+a sequence step's renames apply first, nested ones innermost first;
+``X.handle`` is the storage of the parameter ``X`` resolves to.
 
-All structural (build/bind/inspect/addresses), no device compile, so no backend
-init is needed: a Node tree and its walk are pure python. The Appendix A
-diffusion routine exercises the same machinery end-to-end on every backend via
-the hand-run scratchpad acceptance script.
+The resolution checks are pure python (``Namespace.key``); the compile checks
+run on Taichi's CPU backend.
 
-Author: B.G (09/2026)
+Author: B.G (11/2026)
 """
 
+import numpy as np
 import pytest
+import taichi as ti
 
-from pyfastflow.core.context.bound import BindError
-from pyfastflow.core.context.backends import Backend
-from pyfastflow.core.context.builder import GroupBuilder, HelperBuilder, KernelBuilder, share_leaf
-from pyfastflow.core.context.routine import RoutineBuilder
-from pyfastflow.core.context.slot import BuildError
+from pyfastflow.core import Backend
+from pyfastflow.core.model import (CompileError, Group, Helper, Kernel, Namespace, Sequence, SequenceError,
+                                   compile_sequence)
 
-
-def _row(ctx, i):
-    return ctx.NX.get(i)
+A, B, C = object(), object(), object()
 
 
-def _make_grid():
-    """A group with an internal leaf share: NX read by two composed children, collapsed to the group's own NX."""
-    row = HelperBuilder(_row).freeze()
-    gb = GroupBuilder().param("NX").compose("r1", row).compose("r2", row)
-    share_leaf(gb, "NX")  # r1.NX, r2.NX -> NX
-    return gb.freeze()
+def test_group_parameter_resolves_in_its_group():
+    ns = Namespace({"NX": A}, groups={"grid": {"NX": B}})
+    assert ns.key("NX", ("grid",)) == (("grid", "NX"), B)
+    assert ns.key("NX", ("other",)) == ("NX", A)
+    assert ns.key("NX") == ("NX", A)
 
 
-def _kernel_using(grid):
-    def _k(ctx, z):
-        for i in z:
-            z[i] = ctx.g.NX.get(0)
-
-    return KernelBuilder(_k).compose("g", grid).freeze()
+def test_innermost_group_wins():
+    ns = Namespace({}, groups={"outer": {"NX": A}, "inner": {"NX": B}})
+    assert ns.key("NX", ("outer", "x", "inner"))[1] is B
+    assert ns.key("NX", ("outer", "x"))[1] is A
 
 
-def test_group_internal_leaf_share_collapses():
-    grid = _make_grid()
-    addrs = {".".join(a) for a in grid.build().addresses()}
-    assert addrs == {"NX"}  # r1.NX / r2.NX collapsed into NX
+def test_group_without_the_name_falls_back_to_values():
+    ns = Namespace({"DX": A}, groups={"grid": {"NX": B}})
+    assert ns.key("DX", ("grid",)) == ("DX", A)
 
 
-def test_identical_root_share_gives_one_set():
-    grid = _make_grid()
-    rb = RoutineBuilder().step("A", _kernel_using(grid)).step("B", _kernel_using(grid))
-    rb.share_identical("A.g", as_="grid")
-    b = rb.freeze().build()
-    addrs = {".".join(a) for a in b.addresses()}
-    assert addrs == {"grid.NX", "A.z", "B.z"}
+def test_alias_then_lower_case():
+    ns = Namespace({"drainage": A, "source": B}, alias={"q": "drainage"})
+    assert ns.key("q") == ("drainage", A)
+    assert ns.key("SOURCE") == ("source", B)
+    with pytest.raises(CompileError, match="resolves to no value"):
+        ns.key("missing")
 
 
-def test_outermost_wins_nested_internal_share():
-    # A.g.r1.NX is internally shared (grid) to A.g.NX; the routine root-share
-    # then redirects the whole A.g subtree to grid - so the deep leaf resolves,
-    # in one compressed hop, to grid.NX, never to a further-redirected address.
-    grid = _make_grid()
-    rb = RoutineBuilder().step("A", _kernel_using(grid)).step("B", _kernel_using(grid))
-    rb.share_identical("A.g", as_="grid")
-    b = rb.freeze().build()
-    assert b._redirect[("A", "g", "r1", "NX")] == ("grid", "NX")
-    assert b._redirect[("A", "g", "NX")] == ("grid", "NX")
-    assert ("grid", "NX") in b.addresses()
+def test_renames_apply_first_innermost_first():
+    ns = Namespace({"z": A, "y": B})
+    assert ns.view({"x": "y"}).key("x") == ("y", B)
+    # a nested step's view stacks on its parent's: x -> y, then y -> z
+    assert ns.view({"y": "z"}).view({"x": "y"}).key("x") == ("z", A)
+    assert ns.view({}) is ns
 
 
-def test_leaf_share_as_mints_synthetic_leaf():
-    grid = _make_grid()
-    rb = RoutineBuilder().step("A", _kernel_using(grid)).step("B", _kernel_using(grid))
-    rb.share("A.z", "B.z", as_="zbuf")
-    b = rb.freeze().build()
-    addrs = {".".join(a) for a in b.addresses()}
-    assert "zbuf" in addrs
-    assert "A.z" not in addrs and "B.z" not in addrs
-    # a DATA-handle bind at the synthetic canonical is visible through both sources
-    pool = Backend.from_name("cupy").pool()
-    handle = pool.get_data("f32", (1,))
-    b.bind("zbuf", handle)
-    assert b.value_at(("A", "z")) is handle
-    assert b.value_at(("B", "z")) is handle
-    b.close()
+@pytest.fixture
+def taichi_cpu():
+    ti.init(arch=ti.cpu)
+    from pyfastflow.core.pool.taichi_pool import TaichiPool
+
+    bk = Backend.from_name("taichi")
+    pool = TaichiPool()
+    yield bk, pool
     pool.clear_all(force=True)
 
 
-def test_leaf_share_no_as_keeps_canonical():
-    grid = _make_grid()
-    rb = RoutineBuilder().step("A", _kernel_using(grid)).step("B", _kernel_using(grid))
-    rb.share("A.z", "B.z")  # A.z survives, B.z redirects
-    b = rb.freeze().build()
-    addrs = {".".join(a) for a in b.addresses()}
-    assert "A.z" in addrs and "B.z" not in addrs
-    assert b._redirect[("B", "z")] == ("A", "z")
+def test_handle_follows_renames(taichi_cpu):
+    bk, pool = taichi_cpu
+    count = bk.ParameterCls("count", dtype="i32", mode="scalar", value=0, pool=pool)
+    ns = Namespace({"count": count})
+    key, handle = ns.view({"ndep": "count"}).key("ndep.handle")
+    assert key == "count.handle" and handle is count.handle()
+    # an alias X -> X.handle names the storage of X itself
+    assert Namespace({"ndep": count}, alias={"ndep": "ndep.handle"}).key("ndep")[1] is count.handle()
 
 
-def test_bind_redirected_address_raises_naming_canonical():
-    grid = _make_grid()
-    rb = RoutineBuilder().step("A", _kernel_using(grid)).step("B", _kernel_using(grid))
-    rb.share_identical("A.g", as_="grid")
-    b = rb.freeze().build()
-    with pytest.raises(BindError, match="grid.NX"):
-        b.bind("A.g.NX", object())
+def _read_nx(ctx, i):
+    return ctx.NX.get(0)
 
 
-def test_root_at_resolves_real_and_synthetic():
-    grid = _make_grid()
-    rb = RoutineBuilder().step("A", _kernel_using(grid)).step("B", _kernel_using(grid))
-    rb.share_identical("A.g", as_="grid")
-    b = rb.freeze().build()
-    assert b.root_at("grid") is grid  # synthetic canonical root
-    assert b.root_at("A") is not None  # a real step root
-    with pytest.raises(BindError):
-        b.root_at("grid.NX")  # a leaf, not a root
-    with pytest.raises(BindError):
-        b.root_at("nope")
+def _read_both(ctx, out: ti.template()):
+    for i in out:
+        out[i] = ctx.a.grid.read(i) + ctx.b.grid.read(i) + ctx.NX.get(0)
 
 
-def test_as_collision_raises():
-    grid = _make_grid()
-    rb = RoutineBuilder().step("grid", _kernel_using(grid)).step("B", _kernel_using(grid))
-    with pytest.raises(BuildError, match="collides"):
-        rb.share("grid.g", "B.g", as_="grid")  # 'grid' already a step name
+def _add1(ctx, buf: ti.template()):
+    for i in buf:
+        buf[i] += 1
 
 
-def test_reshare_same_path_raises():
-    grid = _make_grid()
-    rb = RoutineBuilder().step("A", _kernel_using(grid)).step("B", _kernel_using(grid))
-    rb.share("A.z", "B.z", as_="zbuf")
-    with pytest.raises(BuildError, match="already shared"):
-        rb.share("A.z", "B.z", as_="zbuf2")
+def test_one_group_entry_for_every_part(taichi_cpu):
+    bk, pool = taichi_cpu
+    grid = Group(params=("NX",), read=Helper(_read_nx))
+    kernel = Kernel(_read_both, a=Group(grid=grid), b=Group(grid=grid))
+    nx_grid = bk.ParameterCls("NX", dtype="f32", mode="scalar", value=10.0, pool=pool)
+    nx_top = bk.ParameterCls("NX", dtype="f32", mode="scalar", value=1.0, pool=pool)
+    out = pool.get_data("f32", (4,))
+    run = compile_sequence(kernel, bk, Namespace({"NX": nx_top, "out": out}, groups={"grid": {"NX": nx_grid}}))
+    run()
+    np.testing.assert_allclose(out.to_numpy(), 21.0)
+    nx_grid.set(100.0)
+    run()
+    np.testing.assert_allclose(out.to_numpy(), 201.0)
+    run.close()
 
 
-def test_share_identical_kind_must_be_root():
-    grid = _make_grid()
-    rb = RoutineBuilder().step("A", _kernel_using(grid)).step("B", _kernel_using(grid))
-    with pytest.raises(BuildError, match="not a child root"):
-        rb.share_identical("A.z", as_="q")  # a DATA leaf
+def test_renamed_steps_and_shared_subsequence(taichi_cpu):
+    bk, pool = taichi_cpu
+    inc = Kernel(_add1)
+    twice = Sequence().add("first", inc, buf="a").add("second", inc, buf="b")
+    seq = Sequence().add("one", twice).add("two", twice)
+    a, b = pool.get_data("i32", (4,)), pool.get_data("i32", (4,))
+    a.from_numpy(np.zeros(4, np.int32))
+    b.from_numpy(np.full(4, 10, np.int32))
+    run = compile_sequence(seq, bk, Namespace({"a": a, "b": b}))
+    # the same sub-sequence under the same names compiles once
+    assert len(run.kernels) == 2 and run.keys == {"a", "b"}
+    run()
+    np.testing.assert_array_equal(a.to_numpy(), 2)
+    np.testing.assert_array_equal(b.to_numpy(), 12)
+    run.close()
 
 
-def test_share_root_requires_identical_object():
-    g1, g2 = _make_grid(), _make_grid()  # structurally alike, different objects
-    rb = RoutineBuilder().step("A", _kernel_using(g1)).step("B", _kernel_using(g2))
-    with pytest.raises(BuildError, match="identical frozen object"):
-        rb.share("A.g", "B.g", as_="grid")
-
-
-def test_share_identical_no_op_when_unique():
-    grid = _make_grid()
-    other = _make_grid()
-    rb = RoutineBuilder().step("A", _kernel_using(grid)).step("B", _kernel_using(other))
-    rb.share_identical("A.g", as_="grid")  # nothing else IS grid -> no-op
-    addrs = {".".join(a) for a in rb.freeze().build().addresses()}
-    assert "A.g.NX" in addrs  # not re-rooted, since no-op
-
-
-def test_inspect_deterministic_and_reports_shares():
-    grid = _make_grid()
-    rb = RoutineBuilder().step("A", _kernel_using(grid)).step("B", _kernel_using(grid))
-    rb.share_identical("A.g", as_="grid")
-    rb.share("A.z", "B.z", as_="zbuf")
-    b = rb.freeze().build()
-    r1, r2 = b.inspect(), b.inspect()
-    assert r1 == r2
-    assert "A.g.* -> grid.*" in r1
-    assert "B.g.* -> grid.*" in r1
-    assert "A.z -> zbuf" in r1
+def test_sequence_step_errors():
+    with pytest.raises(SequenceError, match="already"):
+        Sequence().host("x", lambda ns: None).host("x", lambda ns: None)
+    with pytest.raises(SequenceError, match="empty"):
+        Sequence().add("x", Sequence())
+    with pytest.raises(SequenceError, match="expected a Kernel or Sequence"):
+        Sequence().add("x", Helper(_read_nx))
+    with pytest.raises(SequenceError, match="non-empty"):
+        compile_sequence(Sequence(), Backend.from_name("taichi"), Namespace({}))

@@ -6,7 +6,12 @@ plain elementwise kernels, and host-driven scan and reduction utilities.
 
 import numpy as np
 
+from pyfastflow.core.context.errors import ArgumentError
+
 from ..core import Backend, require_backend
+from ..core.model import Group
+from ..core.model.compile import Namespace
+from ..core.model.sequence import compile_sequence
 
 
 def _blocks_for(be: Backend):
@@ -16,16 +21,16 @@ def _blocks_for(be: Backend):
     elif be.family == "cupy":
         from . import _cupy_blocks as blocks
     else:
-        raise ValueError(f"ops: unsupported backend family {be.family!r}")
+        raise ArgumentError(f"ops: unsupported backend family {be.family!r}")
     return blocks
 
 
-def make_bitpack_group(be: Backend) -> "FrozenGroup":
+def make_bitpack_group(be: Backend) -> Group:
     """Return helpers for packing a float and index into one sortable integer."""
     return _blocks_for(require_backend(be)).build_bitpack_group()
 
 
-def make_math_group(be: Backend) -> "FrozenGroup":
+def make_math_group(be: Backend) -> Group:
     """Return device helpers for ``atan`` and ``nextafter``."""
     return _blocks_for(require_backend(be)).build_math_group()
 
@@ -39,24 +44,24 @@ CuPy needs ``n`` to define the fixed launch domain.
     blocks = _blocks_for(be)
     if be.family == "cupy":
         if n is None:
-            raise ValueError("make_elementwise: cupy requires n (the buffer length)")
+            raise ArgumentError("make_elementwise: cupy requires n (the buffer length)")
         return blocks.build_elementwise(n)
     return blocks.build_elementwise(be.name, be.module)
 
 
-def make_slope_group(be: Backend, grid: "FrozenGroup") -> "FrozenGroup":
+def make_slope_group(be: Backend, grid: Group) -> Group:
     """Return slope helpers using a supplied grid structure."""
     return _blocks_for(require_backend(be)).build_slope_group(grid)
 
 
-def make_block_reduce_group(be: Backend, *, block_size: int = 128) -> "FrozenGroup":
+def make_block_reduce_group(be: Backend, *, block_size: int = 128) -> Group:
     """Return CuPy block-reduction helpers.
 
 This helper is unavailable on Taichi and Quadrants.
 """
     be = require_backend(be)
     if be.family != "cupy":
-        raise ValueError(f"make_block_reduce_group: only supported on cupy, got {be.name!r}")
+        raise ArgumentError(f"make_block_reduce_group: only supported on cupy, got {be.name!r}")
     from . import _cupy_blocks as blocks
 
     return blocks.build_block_reduce_group(block_size=block_size)
@@ -103,7 +108,7 @@ class Scan:
         return int(self.count_param.read())
 
     def close(self) -> None:
-        """Release CuPy scratch owned by this scan, when applicable."""
+        """Close the compiled kernels and release the scratch this scan owns."""
         if self._close_fn is not None:
             close, self._close_fn = self._close_fn, None
             close()
@@ -113,10 +118,10 @@ def make_scan(be: Backend, pool, n: int) -> Scan:
     """
     Build one Scan over i32 buffers of length `n`.
 
-    Taichi/Quadrants: `.inclusive` drives an internal Blelloch FrozenRoutine
+    Taichi/Quadrants: `.inclusive` runs an internal Blelloch ``Sequence``
     over a `next_pow2(n)` work buffer, allocated once here - see
     _closure_blocks.build_scan_routine. cupy: `.inclusive` is `cp.cumsum`;
-    `.compact`'s count-read/scatter are a 2-step FrozenRoutine - see this
+    `.compact`'s count-read/scatter are a 2-step ``Sequence`` - see this
     module's own docstring and _cupy_blocks.build_count_and_scatter_routine.
 
     Parameters
@@ -143,28 +148,22 @@ def make_scan(be: Backend, pool, n: int) -> Scan:
         scan_out_h = pool.get_data(np.int32, (n,))
         count_p = ParamCls("SCAN_COUNT", dtype="i32", mode="scalar", value=0, pool=pool)
 
-        routine_frozen = blocks.build_count_and_scatter_routine(n)
-        bound = routine_frozen.build()
-        bound.bind("read_count.scan_out", scan_out_h)
-        bound.bind("read_count.COUNT", count_p)
-        bound.bind("scatter.flags", scan_out_h)  # placeholder, swapped every .compact() call
-        bound.bind("scatter.scan_out", scan_out_h)
-        bound.bind("scatter.ids", scan_out_h)  # placeholder, swapped every .compact() call
-        compiled_routine = bound.compile(be)
+        # flags and ids are placeholders, swapped every .compact() call.
+        compiled_routine = compile_sequence(blocks.build_count_and_scatter_routine(n), be, Namespace(
+            {"scan_out": scan_out_h, "COUNT": count_p, "flags": scan_out_h, "ids": scan_out_h}))
 
         def inclusive_fn(input_handle, output_handle):
             cp.cumsum(input_handle.array, out=output_handle.array)
 
         def compact_fn(flags_handle, ids_handle):
             cp.cumsum(flags_handle.array, out=scan_out_h.array)
-            compiled_routine.swap("scatter.flags", flags_handle)
-            compiled_routine.swap("scatter.ids", ids_handle)
+            compiled_routine.swap("flags", flags_handle)
+            compiled_routine.swap("ids", ids_handle)
             compiled_routine()
             return int(count_p.read())
 
         def close_fn():
             compiled_routine.close()
-            bound.close()
             count_p.destroy()
             pool.release_data(scan_out_h)
 
@@ -177,37 +176,24 @@ def make_scan(be: Backend, pool, n: int) -> Scan:
     scan_out_scratch = pool.get_data(dtypes["i32"], (n,))
     count_p = ParamCls("SCAN_COUNT", dtype="i32", mode="scalar", value=0, pool=pool)
 
-    routine_frozen = blocks.build_scan_routine(be.name, backend_mod, n, work_size)
-    bound = routine_frozen.build()
-    for name in routine_frozen.order:
-        bound.bind(f"{name}.work", work_h)
-    bound.bind("copy_in.src", work_h)  # placeholder, swapped every call
-    bound.bind("inclusive_copy.inp", work_h)  # placeholder, swapped every call
-    bound.bind("inclusive_copy.out", work_h)  # placeholder, swapped every call
-    compiled_routine = bound.compile(be)
-
-    read_count_frozen, scatter_frozen = blocks.build_count_and_scatter_kernels(be.name, backend_mod, n)
-    read_count_bound = read_count_frozen.build()
-    read_count_bound.bind("scan_out", scan_out_scratch)
-    read_count_bound.bind("COUNT", count_p)
-    read_count_compiled = read_count_bound.compile(be)
-
-    scatter_bound = scatter_frozen.build()
-    scatter_bound.bind("flags", scan_out_scratch)  # placeholder, swapped every .compact() call
-    scatter_bound.bind("scan_out", scan_out_scratch)
-    scatter_bound.bind("ids", scan_out_scratch)  # placeholder, swapped every .compact() call
-    scatter_compiled = scatter_bound.compile(be)
+    # src, inp, out, flags and ids are placeholders, swapped every call.
+    compiled_routine = compile_sequence(blocks.build_scan_routine(be.name, backend_mod, n, work_size), be,
+                                        Namespace({"work": work_h, "src": work_h, "inp": work_h, "out": work_h}))
+    read_count, scatter = blocks.build_count_and_scatter_kernels(be.name, backend_mod, n)
+    read_count_compiled = compile_sequence(read_count, be, Namespace({"scan_out": scan_out_scratch, "COUNT": count_p}))
+    scatter_compiled = compile_sequence(scatter, be, Namespace(
+        {"flags": scan_out_scratch, "scan_out": scan_out_scratch, "ids": scan_out_scratch}))
 
     def inclusive_fn(input_handle, output_handle):
-        compiled_routine.swap("copy_in.src", input_handle)
-        compiled_routine.swap("inclusive_copy.inp", input_handle)
-        compiled_routine.swap("inclusive_copy.out", output_handle)
+        compiled_routine.swap("src", input_handle)
+        compiled_routine.swap("inp", input_handle)
+        compiled_routine.swap("out", output_handle)
         compiled_routine()
 
     def compact_fn(flags_handle, ids_handle):
-        compiled_routine.swap("copy_in.src", flags_handle)
-        compiled_routine.swap("inclusive_copy.inp", flags_handle)
-        compiled_routine.swap("inclusive_copy.out", scan_out_scratch)
+        compiled_routine.swap("src", flags_handle)
+        compiled_routine.swap("inp", flags_handle)
+        compiled_routine.swap("out", scan_out_scratch)
         compiled_routine()
         read_count_compiled()
         count = int(count_p.read())
@@ -218,7 +204,14 @@ def make_scan(be: Backend, pool, n: int) -> Scan:
         scatter_compiled()
         return count
 
-    return Scan(inclusive_fn, compact_fn, count_p)
+    def close_fn():
+        for compiled in (compiled_routine, read_count_compiled, scatter_compiled):
+            compiled.close()
+        count_p.destroy()
+        pool.release_data(work_h)
+        pool.release_data(scan_out_scratch)
+
+    return Scan(inclusive_fn, compact_fn, count_p, close_fn)
 
 
 # ---------------------------------------------------------------------------
@@ -233,12 +226,11 @@ class Reduce:
     by make_reduce for one backend/size, reused for every call.
 
     The four handles this hands back (`sum_data`, ...) are bare pooled
-    storage, not Parameters: the accumulator is wired as a DATA slot on the
-    underlying kernel. A Parameter wrapping storage that is never read
-    through a PARAM slot anywhere has nothing left to add over the DataHandle
-    itself - see `sum_value`/etc. for the host read, or bind a handle
-    directly into another kernel's DATA slot to chain results device-side
-    with no host sync.
+    storage, not Parameters: the accumulator is a data argument of the
+    underlying kernel. A Parameter wrapping storage that no kernel reads as a
+    parameter has nothing to add over the DataHandle itself - see
+    `sum_value`/etc. for the host read, or pass a handle as another kernel's
+    data to chain results device-side with no host sync.
 
     Every handle holds the same thing on every backend - `argmin_data` a bare
     i64 index, not the packed (value, index) pair the Taichi/Quadrants
@@ -293,12 +285,12 @@ def make_reduce(be: Backend, pool, n: int) -> Reduce:
 
     cupy: each op is `cp.sum`/`cp.min`/`cp.max`/`cp.argmin`, written into its
     device DataHandle via an async device-to-device copy. Taichi/Quadrants:
-    one atomic-accumulate FrozenKernel per op (sum via Taichi/Quadrants'
+    one atomic-accumulate ``Kernel`` per op (sum via Taichi/Quadrants'
     automatic atomic `+=`, min/max via `ctx.bk.atomic_min`/`atomic_max`,
     argmin via atomic_min over ops.make_bitpack_group's packed (value, index)
     i64), each preceded by writing the identity element into that op's
     DataHandle from the host. See this module's own docstring for why the
-    running total is a DATA argument, not a PARAM slot - and so pooled
+    running total is a data argument, not a parameter - and so pooled
     storage handed back bare, not wrapped in a Parameter.
 
     Parameters
@@ -364,30 +356,13 @@ def make_reduce(be: Backend, pool, n: int) -> Reduce:
         be.name, backend_mod, bitpack_group, n
     )
 
-    sum_bound = sum_frozen.build()
-    sum_bound.bind("acc", sum_h)
-    sum_bound.bind("x", sum_h)  # placeholder, swapped every call
-    sum_compiled = sum_bound.compile(be)
-
-    min_bound = min_frozen.build()
-    min_bound.bind("acc", min_h)
-    min_bound.bind("x", min_h)  # placeholder, swapped every call
-    min_compiled = min_bound.compile(be)
-
-    max_bound = max_frozen.build()
-    max_bound.bind("acc", max_h)
-    max_bound.bind("x", max_h)  # placeholder, swapped every call
-    max_compiled = max_bound.compile(be)
-
-    argmin_bound = argmin_frozen.build()
-    argmin_bound.bind("acc", argmin_packed_h)
-    argmin_bound.bind("x", argmin_packed_h)  # placeholder, swapped every call
-    argmin_compiled = argmin_bound.compile(be)
-
-    argmin_unpack_bound = argmin_unpack_frozen.build()
-    argmin_unpack_bound.bind("packed_acc", argmin_packed_h)
-    argmin_unpack_bound.bind("out", argmin_h)
-    argmin_unpack_compiled = argmin_unpack_bound.compile(be)
+    # x is a placeholder, swapped every call.
+    sum_compiled = compile_sequence(sum_frozen, be, Namespace({"acc": sum_h, "x": sum_h}))
+    min_compiled = compile_sequence(min_frozen, be, Namespace({"acc": min_h, "x": min_h}))
+    max_compiled = compile_sequence(max_frozen, be, Namespace({"acc": max_h, "x": max_h}))
+    argmin_compiled = compile_sequence(argmin_frozen, be, Namespace({"acc": argmin_packed_h, "x": argmin_packed_h}))
+    argmin_unpack_compiled = compile_sequence(argmin_unpack_frozen, be,
+                                              Namespace({"packed_acc": argmin_packed_h, "out": argmin_h}))
 
     _argmin_identity = _closure_pack_identity()
 

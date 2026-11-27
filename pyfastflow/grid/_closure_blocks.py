@@ -1,6 +1,6 @@
 """Python grid-helper templates for Taichi and Quadrants."""
 
-from ..core import freeze_helper as _helper
+from ..core.model import Helper
 
 # ---------------------------------------------------------------------------
 # geometry
@@ -399,138 +399,79 @@ def _neighbour_and_distance_tmpl(ctx, i, k):
 
 
 def build_group(group, *, topology, boundary, nodata, outlet):
-    """Compose the selected closure-backend grid helpers onto ``group``."""
+    """Add the selected closure-backend grid helpers to the parts mapping ``group``."""
     periodic_x = boundary in ("periodic_EW", "periodic_EW_NS")
     periodic_y = boundary in ("periodic_NS", "periodic_EW_NS")
     d8 = topology == "D8"
 
-    row = _helper(_row_tmpl, params=["NX"])
-    col = _helper(_col_tmpl, params=["NX"])
-    index = _helper(_index_tmpl, params=["NX"])
+    row = Helper(_row_tmpl)
+    col = Helper(_col_tmpl)
+    index = Helper(_index_tmpl)
 
-    delta = _helper(_delta_d8_tmpl if d8 else _delta_d4_tmpl)
+    delta = Helper(_delta_d8_tmpl if d8 else _delta_d4_tmpl)
 
-    row_wrap = _helper(
-        _row_wrap_periodic_tmpl if periodic_y else _row_wrap_identity_tmpl,
-        params=["NY"] if periodic_y else [],
-    )
-    col_wrap = _helper(
-        _col_wrap_periodic_tmpl if periodic_x else _col_wrap_identity_tmpl,
-        params=["NX"] if periodic_x else [],
-    )
-    wrap = _helper(_wrap_tmpl, helpers={"_ROWWRAP": row_wrap, "_COLWRAP": col_wrap})
+    row_wrap = Helper(_row_wrap_periodic_tmpl if periodic_y else _row_wrap_identity_tmpl)
+    col_wrap = Helper(_col_wrap_periodic_tmpl if periodic_x else _col_wrap_identity_tmpl)
+    wrap = Helper(_wrap_tmpl, _ROWWRAP=row_wrap, _COLWRAP=col_wrap)
 
-    row_edge_ok = _helper(
-        _row_edge_ok_periodic_tmpl if periodic_y else _row_edge_ok_bounded_tmpl,
-        params=[] if periodic_y else ["NY"],
-    )
-    col_edge_ok = _helper(
-        _col_edge_ok_periodic_tmpl if periodic_x else _col_edge_ok_bounded_tmpl,
-        params=[] if periodic_x else ["NX"],
-    )
+    row_edge_ok = Helper(_row_edge_ok_periodic_tmpl if periodic_y else _row_edge_ok_bounded_tmpl)
+    col_edge_ok = Helper(_col_edge_ok_periodic_tmpl if periodic_x else _col_edge_ok_bounded_tmpl)
 
     source_ok = (
-        _helper(_source_ok_nodata_tmpl, params=["NODATA_MASK"]) if nodata else _helper(_source_ok_always_tmpl)
+        Helper(_source_ok_nodata_tmpl) if nodata else Helper(_source_ok_always_tmpl)
     )
 
-    move_allowed = _helper(
-        _move_allowed_tmpl,
-        helpers={
-            "_ROW": row,
-            "_COL": col,
-            "_DELTA": delta,
-            "_ROWEDGEOK": row_edge_ok,
-            "_COLEDGEOK": col_edge_ok,
-            "_SOURCEOK": source_ok,
-        },
-    )
+    move_allowed = Helper(_move_allowed_tmpl, _ROW=row, _COL=col, _DELTA=delta, _ROWEDGEOK=row_edge_ok, _COLEDGEOK=col_edge_ok, _SOURCEOK=source_ok)
 
     valid_params = ["NX", "NY"] + (["NODATA_MASK"] if nodata else [])
-    valid = _helper(_valid_nodata_tmpl if nodata else _valid_no_nodata_tmpl, params=valid_params)
+    valid = Helper(_valid_nodata_tmpl if nodata else _valid_no_nodata_tmpl)
 
-    neighbour_raw = _helper(
-        _neighbour_raw_tmpl,
-        helpers={"_ROW": row, "_COL": col, "_DELTA": delta, "_WRAP": wrap, "_INDEX": index},
-    )
-    neighbour = _helper(
-        _neighbour_tmpl,
-        helpers={"_MOVEALLOWED": move_allowed, "_NEIGHBOURRAW": neighbour_raw, "_VALID": valid},
-    )
+    neighbour_raw = Helper(_neighbour_raw_tmpl, _ROW=row, _COL=col, _DELTA=delta, _WRAP=wrap, _INDEX=index)
+    neighbour = Helper(_neighbour_tmpl, _MOVEALLOWED=move_allowed, _NEIGHBOURRAW=neighbour_raw, _VALID=valid)
 
-    is_active = _helper(_is_active_mask_tmpl, params=["NODATA_MASK"]) if nodata else _helper(_is_active_always_tmpl)
-    nodata_fn = _helper(_nodata_tmpl, helpers={"_ISACTIVE": is_active})
+    is_active = Helper(_is_active_mask_tmpl) if nodata else Helper(_is_active_always_tmpl)
+    nodata_fn = Helper(_nodata_tmpl, _ISACTIVE=is_active)
 
-    row_is_edge = _helper(
-        _row_is_edge_periodic_tmpl if periodic_y else _row_is_edge_active_tmpl,
-        params=[] if periodic_y else ["NY"],
-    )
-    col_is_edge = _helper(
-        _col_is_edge_periodic_tmpl if periodic_x else _col_is_edge_active_tmpl,
-        params=[] if periodic_x else ["NX"],
-    )
-    is_on_edge = _helper(
-        _is_on_edge_tmpl,
-        helpers={"_ROW": row, "_COL": col, "_ROWISEDGE": row_is_edge, "_COLISEDGE": col_is_edge},
-    )
+    row_is_edge = Helper(_row_is_edge_periodic_tmpl if periodic_y else _row_is_edge_active_tmpl)
+    col_is_edge = Helper(_col_is_edge_periodic_tmpl if periodic_x else _col_is_edge_active_tmpl)
+    is_on_edge = Helper(_is_on_edge_tmpl, _ROW=row, _COL=col, _ROWISEDGE=row_is_edge, _COLISEDGE=col_is_edge)
 
-    row_edge_code = _helper(
-        _row_edge_code_periodic_tmpl if periodic_y else _row_edge_code_active_tmpl,
-        params=[] if periodic_y else ["NY"],
-    )
-    col_edge_code = _helper(
-        _col_edge_code_periodic_tmpl if periodic_x else _col_edge_code_active_tmpl,
-        params=[] if periodic_x else ["NX"],
-    )
-    which_edge = _helper(
-        _which_edge_tmpl,
-        helpers={"_ROW": row, "_COL": col, "_ROWEDGECODE": row_edge_code, "_COLEDGECODE": col_edge_code},
-    )
+    row_edge_code = Helper(_row_edge_code_periodic_tmpl if periodic_y else _row_edge_code_active_tmpl)
+    col_edge_code = Helper(_col_edge_code_periodic_tmpl if periodic_x else _col_edge_code_active_tmpl)
+    which_edge = Helper(_which_edge_tmpl, _ROW=row, _COL=col, _ROWEDGECODE=row_edge_code, _COLEDGECODE=col_edge_code)
 
     if outlet == "mask":
-        can_out = _helper(_can_out_mask_tmpl, params=["OUTLET_MASK"])
+        can_out = Helper(_can_out_mask_tmpl)
     else:
-        can_out = _helper(_can_out_edge_tmpl, helpers={"_ISONEDGE": is_on_edge})
+        can_out = Helper(_can_out_edge_tmpl, _ISONEDGE=is_on_edge)
 
-    n_cells = _helper(_n_tmpl, params=["NX", "NY"])
-    dx = _helper(_dx_tmpl, params=["DX"])
-    area = _helper(_area_tmpl, params=["DX"])
-    reverse = _helper(_reverse_tmpl, params=["N_NEIGHBOURS"])
-    dist = _helper(_dist_d8_tmpl if d8 else _dist_d4_tmpl, params=["DX"])
-    width = _helper(_width_tmpl, helpers={"_DIST": dist})
-    flow_width = _helper(_width_tmpl, helpers={"_DIST": dist})
+    n_cells = Helper(_n_tmpl)
+    dx = Helper(_dx_tmpl)
+    area = Helper(_area_tmpl)
+    reverse = Helper(_reverse_tmpl)
+    dist = Helper(_dist_d8_tmpl if d8 else _dist_d4_tmpl)
+    width = Helper(_width_tmpl, _DIST=dist)
+    flow_width = Helper(_width_tmpl, _DIST=dist)
 
-    row_dist = _helper(
-        _row_dist_periodic_tmpl if periodic_y else _row_dist_normal_tmpl,
-        params=["NY"] if periodic_y else [],
-    )
-    col_dist = _helper(
-        _col_dist_periodic_tmpl if periodic_x else _col_dist_normal_tmpl,
-        params=["NX"] if periodic_x else [],
-    )
-    dist_between = _helper(
-        _dist_between_d8_tmpl if d8 else _dist_between_d4_tmpl,
-        params=["DX"],
-        helpers={"_ROW": row, "_COL": col, "_ROWDIST": row_dist, "_COLDIST": col_dist},
-    )
+    row_dist = Helper(_row_dist_periodic_tmpl if periodic_y else _row_dist_normal_tmpl)
+    col_dist = Helper(_col_dist_periodic_tmpl if periodic_x else _col_dist_normal_tmpl)
+    dist_between = Helper(_dist_between_d8_tmpl if d8 else _dist_between_d4_tmpl, _ROW=row, _COL=col, _ROWDIST=row_dist, _COLDIST=col_dist)
 
-    neighbour_and_distance = _helper(
-        _neighbour_and_distance_tmpl,
-        helpers={"_NEIGHBOUR": neighbour, "_DIST": dist},
-    )
+    neighbour_and_distance = Helper(_neighbour_and_distance_tmpl, _NEIGHBOUR=neighbour, _DIST=dist)
 
-    group.compose("neighbour", neighbour)
-    group.compose("neighbour_raw", neighbour_raw)
-    group.compose("nodata", nodata_fn)
-    group.compose("is_active", is_active)
-    group.compose("can_out", can_out)
-    group.compose("n", n_cells)
-    group.compose("dx", dx)
-    group.compose("area", area)
-    group.compose("dist", dist)
-    group.compose("width", width)
-    group.compose("flow_width", flow_width)
-    group.compose("reverse", reverse)
-    group.compose("dist_between_nodes", dist_between)
-    group.compose("is_on_edge", is_on_edge)
-    group.compose("which_edge", which_edge)
-    group.compose("neighbour_and_distance", neighbour_and_distance)
+    group["neighbour"] = neighbour
+    group["neighbour_raw"] = neighbour_raw
+    group["nodata"] = nodata_fn
+    group["is_active"] = is_active
+    group["can_out"] = can_out
+    group["n"] = n_cells
+    group["dx"] = dx
+    group["area"] = area
+    group["dist"] = dist
+    group["width"] = width
+    group["flow_width"] = flow_width
+    group["reverse"] = reverse
+    group["dist_between_nodes"] = dist_between
+    group["is_on_edge"] = is_on_edge
+    group["which_edge"] = which_edge
+    group["neighbour_and_distance"] = neighbour_and_distance

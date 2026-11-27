@@ -1,14 +1,17 @@
-"""Extract a template's declared dependencies from its source."""
+"""Extract a template's declared dependencies from its source.
+
+Author: B.G (11/2026)
+"""
 
 import ast
 import inspect
 import re
 import textwrap
-from typing import Callable
+from collections.abc import Callable
 
 from .bk import RESERVED_BK_NAME
 from .ctx import CTX_PARAM_NAME
-from .slot import BuildError
+from .errors import BuildError
 
 Chain = tuple[str, ...]
 
@@ -196,7 +199,7 @@ def extract_cupy_contract(source: str) -> Contract:
     """
     The Contract a cupy (CUDA source text) template requires, by scanning its
     already-materialised `$...$` spans for ones prefixed `ctx.` - see
-    compile_cupy.py for the span resolver this reads, and the module
+    ``core.model.compile`` for the span resolver this reads, and the module
     docstring for why this needs no AST and none of the python surface's
     restrictions: the template is a plain string by the time this runs,
     nothing to lose sight of.

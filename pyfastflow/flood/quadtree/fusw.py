@@ -42,12 +42,12 @@ water surface and feeds water into the domain. Prefer ``normal_depth`` or
 Author: B.G (11/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 import cupy as cp
 import numpy as np
 
-from pyfastflow.core import Extent, HelperBuilder, KernelBuilder, RoutineBuilder
-from pyfastflow.core.context.program import Dim, ProgramBuilder
-from pyfastflow.core.model.bridge import export
+from pyfastflow.core import Extent
+from pyfastflow.core.model import Dim, Helper, Kernel, Sequence
 from pyfastflow.flood.fusw._boundary import make_ghost
 from pyfastflow.flood.fusw._common import BOUNDARY_CODES, OUTLET_TYPES, PRECISIONS, literal, warp_reduce
 from pyfastflow.flood.fusw import _friction, _infiltration
@@ -56,9 +56,9 @@ from pyfastflow.flood.fusw._limiters import LIMITERS, make_limiter
 from pyfastflow.flood.fusw._riemann import FLUXES, make_flux
 from pyfastflow.flood.fusw._kernels import _infiltration_text
 from pyfastflow.flood.fusw._terms import declare_slope, make_heun, make_momentum, make_velocity
-from pyfastflow.quadtree import check_conditions, condition_flags, condition_names, footprint, transfer
+from pyfastflow.quadtree import transfer
 
-from ._shared import TREE_OPTIONS, RainBudget, build_quadtree, tree_options
+from pyfastflow.flood.mesh import MeshFlood, TreeGeometry
 
 SHAPE = (Dim("ny"), Dim("nx"))
 STATE = ("h", "u", "v")
@@ -75,7 +75,7 @@ B_OUT, B_THRESHOLD, B_IN, B_INFILTRATION = range(4)
 SOIL = ("ks", "kc", "dtheta", "psi", "zcrust", "imax")
 
 ALIAS = {"FRICTION": "friction_coefficient"}
-"""Program names of the kernel PARAM slots not named by their lower case."""
+"""Model names of the kernel parameters not named by their lower case."""
 
 
 def _real(config):
@@ -120,7 +120,7 @@ def block_geometry(config):
 def _block_check(config):
     b = int(config["block_leaves"])
     if b % 32 or b > 1024 or b < 32:
-        raise ValueError(f"blocks: block_leaves {b} must be a multiple of 32, 32 to 1024")
+        raise ArgumentError(f"blocks: block_leaves {b} must be a multiple of 32, 32 to 1024")
 
 
 def _leaf_index(config, apply, slopes=False):
@@ -223,10 +223,10 @@ __device__ int tf_mean_rel(const {real}* h, const {real}* u, const {real}* v, co
 
 
 def _ghost(config):
-    return export(make_ghost(_real(config), "discharge"))
+    return make_ghost(_real(config), "discharge")
 
 
-def _slopes_kernel(bundles, config, src, gated):
+def _slopes_kernel(view, config, src, gated):
     real, c = _real(config), literal(_real(config))
     h, u, v = src
     out = ", ".join(f"{real}* {name}" for name in SLOPES)
@@ -271,12 +271,10 @@ extern "C" __global__ void tf_slopes({list_args}const {real}* {h}, const {real}*
     {axis(0, 3, "sy_h", "sy_z", "sy_n", "sy_t")}
 }}
 '''
-    return (KernelBuilder(text, **launch).compose("grid", bundles["grid"])
-            .compose("limiter", export(make_limiter(config["limiter"], real)))
-            .compose("ghost", _ghost(config)).freeze())
+    return (Kernel(text, **launch, grid=view["grid"], limiter=make_limiter(config["limiter"], real), ghost=_ghost(config)))
 
 
-def _rhs_kernel(bundles, config, src, rate_slot, out_slot, gated):
+def _rhs_kernel(view, config, src, rate_slot, out_slot, gated):
     real, c = _real(config), literal(_real(config))
     h, u, v = src
     second = _order(config) == 2
@@ -387,12 +385,10 @@ extern "C" __global__ void tf_rhs({list_args}const {real}* {h}, const {real}* {u
     }}{reduce}
 }}
 '''
-    kb = (KernelBuilder(text, **launch).compose("grid", bundles["grid"])
-          .compose("flux", export(make_flux(config["flux"], real))).compose("ghost", _ghost(config)))
-    return kb.freeze()
+    return Kernel(text, **launch, grid=view["grid"], flux=make_flux(config["flux"], real), ghost=_ghost(config))
 
 
-def _dt_kernel(bundles, config):
+def _dt_kernel(view, config):
     real, c = _real(config), literal(_real(config))
     if config["time_step"] == "fixed":
         body = "clock[%d] = (double)$ctx.DT.get(0)$;" % C_DT
@@ -403,12 +399,12 @@ def _dt_kernel(bundles, config):
     if (top <= {c(0)}) top = cfl * ({real})$ctx.grid.DX0.get(0)$;
     {real} growth = fmax(({real})clock[{C_GROWTH}], {c(1)});
     clock[{C_DT}] = (double)(rate > {c(0)} ? fmin(top, cfl / (rate * growth)) : top);'''
-    return KernelBuilder(f'''
+    return Kernel(f'''
 extern "C" __global__ void tf_dt(double* clock, const unsigned int* control) {{
     if (blockIdx.x * blockDim.x + threadIdx.x != 0) return;
     {body}
 }}
-''', domain=1).compose("grid", bundles["grid"]).freeze()
+''', domain=1, grid=view["grid"])
 
 
 def _infiltrates(config):
@@ -424,7 +420,7 @@ def _rain_text(config, real):
     return "rain_leaf[i]" if _rain_map(config) else f"({real})$ctx.RAIN.get(0)$"
 
 
-def _bank_helper(bundles, config):
+def _bank_helper(view, config):
     """``tf_bank``: the ``bank_friction`` divisors of a leaf, the raster law
     (``pyfastflow.flood.fusw._friction.make_bank``) over the tree faces:
 
@@ -499,10 +495,10 @@ def _bank_helper(bundles, config):
     *deny = {c(1)} + (den - {c(1)}) * ({c(1)} + (wb[1] + wb[2]) / dx);
 }}
 '''
-    return HelperBuilder(signature + body).compose("grid", bundles["grid"]).freeze()
+    return Helper(signature + body, grid=view["grid"])
 
 
-def _apply_kernel(bundles, config, kind, gated):
+def _apply_kernel(view, config, kind, gated):
     real, c = _real(config), literal(_real(config))
     src, dst = {"euler": (STATE, STATE), "first": (STATE, STAGE_STATE),
                 "second": (STAGE_STATE, STATE)}[kind]
@@ -570,18 +566,16 @@ extern "C" __global__ void tf_apply({list_args}{state}, const {real}* rh, const 
     {dh}[i] = hn; {du}[i] = un; {dv}[i] = vn;
 }}
 '''
-    kb = (KernelBuilder(text, **launch).compose("grid", bundles["grid"])
-          .compose("momentum", export(make_momentum(real))).compose("bank", _bank_helper(bundles, config))
-          .compose("friction", export(make_friction(config["friction"], real)))
-          .compose("velocity", export(make_velocity(real))).compose("heun", export(make_heun(real))))
+    parts = dict(grid=view["grid"], momentum=make_momentum(real), bank=_bank_helper(view, config),
+                 friction=make_friction(config["friction"], real), velocity=make_velocity(real), heun=make_heun(real))
     if _infiltrates(config):
-        kb = kb.compose("infiltration", export(_infiltration.make_infiltration(config["infiltration"], real)))
-    return kb.freeze()
+        parts["infiltration"] = _infiltration.make_infiltration(config["infiltration"], real)
+    return Kernel(text, **launch, **parts)
 
 
 def _check_kernel(config, gated):
     real, c = _real(config), literal(_real(config))
-    return KernelBuilder(f'''
+    return Kernel(f'''
 extern "C" __global__ void tf_check(double* clock, unsigned int* control, double* step_budget) {{
     if (blockIdx.x * blockDim.x + threadIdx.x != 0) return;
     {_gate(gated)}
@@ -604,14 +598,14 @@ extern "C" __global__ void tf_check(double* clock, unsigned int* control, double
         clock[{C_GROWTH}] = c0 > {c(0)} && c1 > c0 ? (double)(c1 / c0) : 1.0;
     }}
 }}
-''', domain=1).freeze()
+''', domain=1)
 
 
 def _finalize_kernel(config):
     w0, w1 = ("1.0", "0.0") if _order(config) == 1 else ("0.5", "0.5")
     infiltration = (f"\n    budget[{B_INFILTRATION}] += step_budget[{S_INFILTRATION}];"
                     if _infiltrates(config) else "")
-    return KernelBuilder(f'''
+    return Kernel(f'''
 extern "C" __global__ void tf_finalize(double* clock, unsigned int* control, double* step_budget, double* budget) {{
     if (blockIdx.x * blockDim.x + threadIdx.x != 0) return;
     double dt = clock[{C_DT}];
@@ -626,7 +620,7 @@ extern "C" __global__ void tf_finalize(double* clock, unsigned int* control, dou
     control[{K_RESTARTS}] = 0u;
     control[{K_REDO}] = 0u;
 }}
-''', domain=1).freeze()
+''', domain=1)
 
 
 def _rh0(config):
@@ -634,7 +628,7 @@ def _rh0(config):
     return _order(config) == 2 and block_geometry(config) is not None
 
 
-def _block_change_kernel(bundles, config):
+def _block_change_kernel(view, config):
     """``tf_block_change``: per leaf block of ``blk_near[:blk_count[3]]``,
     the largest change of depth per step of its leaves,
     |rh + RAIN + source / dx^2| dt_i (0 on no-data leaves; dt_i
@@ -684,124 +678,53 @@ extern "C" __global__ void tf_block_change(const int* blk_near, const unsigned i
     if (threadIdx.x == 0) blk_rate[k] = m[0];
 }}
 '''
-    return (KernelBuilder(text, domain=Extent("blk_near", per=b, bucket="quarter_octave", limit=n_blocks),
-                          block=b).compose("grid", bundles["grid"]).freeze())
+    return (Kernel(text, domain=Extent("blk_near", per=b, bucket="quarter_octave", limit=n_blocks), block=b, grid=view["grid"]))
 
 
-def _block_change_factory(be, bundles, config):
+def _block_change_factory(be, view, config):
     if block_geometry(config) is None:
-        raise ValueError("block change: needs blocks")
-    return _block_change_kernel(bundles, config)
+        raise ArgumentError("block change: needs blocks")
+    return _block_change_kernel(view, config)
 
 
-def _step_factory(be, bundles, config):
+def _step_factory(be, view, config):
     if block_geometry(config) is not None:
         _block_check(config)
-    rb = RoutineBuilder()
+    seq = Sequence()
     if _order(config) == 1:
-        rb.step("rhs", _rhs_kernel(bundles, config, STATE, K_RATE0, S_OUT0, False))
-        rb.step("dt", _dt_kernel(bundles, config))
-        rb.step("euler", _apply_kernel(bundles, config, "euler", False))
+        seq.add("rhs", _rhs_kernel(view, config, STATE, K_RATE0, S_OUT0, False))
+        seq.add("dt", _dt_kernel(view, config))
+        seq.add("euler", _apply_kernel(view, config, "euler", False))
     else:
-        rb.step("slopes", _slopes_kernel(bundles, config, STATE, False))
-        rb.step("rhs", _rhs_kernel(bundles, config, STATE, K_RATE0, S_OUT0, False))
-        rb.step("dt", _dt_kernel(bundles, config))
-        rb.step("first", _apply_kernel(bundles, config, "first", False))
-        rb.step("slopes_stage", _slopes_kernel(bundles, config, STAGE_STATE, False))
-        rb.step("rhs_stage", _rhs_kernel(bundles, config, STAGE_STATE, K_RATE1, S_OUT1, False))
+        seq.add("slopes", _slopes_kernel(view, config, STATE, False))
+        seq.add("rhs", _rhs_kernel(view, config, STATE, K_RATE0, S_OUT0, False))
+        seq.add("dt", _dt_kernel(view, config))
+        seq.add("first", _apply_kernel(view, config, "first", False))
+        seq.add("slopes_stage", _slopes_kernel(view, config, STAGE_STATE, False))
+        seq.add("rhs_stage", _rhs_kernel(view, config, STAGE_STATE, K_RATE1, S_OUT1, False))
         # A fixed step is not cut, so there is nothing to check or redo.
         cuts = config["time_step"] == "cfl"
         if cuts:
-            rb.step("check", _check_kernel(config, False))
+            seq.add("check", _check_kernel(config, False))
         for r in range(int(config["max_restarts"]) if cuts else 0):
-            rb.step(f"redo{r}_slopes", _slopes_kernel(bundles, config, STATE, True))
-            rb.step(f"redo{r}_rhs", _rhs_kernel(bundles, config, STATE, None, S_OUT0, True))
-            rb.step(f"redo{r}_first", _apply_kernel(bundles, config, "first", True))
-            rb.step(f"redo{r}_slopes_stage", _slopes_kernel(bundles, config, STAGE_STATE, True))
-            rb.step(f"redo{r}_rhs_stage", _rhs_kernel(bundles, config, STAGE_STATE, K_RATE1, S_OUT1, True))
-            rb.step(f"redo{r}_check", _check_kernel(config, True))
-        rb.step("second", _apply_kernel(bundles, config, "second", False))
-    rb.step("finalize", _finalize_kernel(config))
-    return rb.freeze()
+            seq.add(f"redo{r}_slopes", _slopes_kernel(view, config, STATE, True))
+            seq.add(f"redo{r}_rhs", _rhs_kernel(view, config, STATE, None, S_OUT0, True))
+            seq.add(f"redo{r}_first", _apply_kernel(view, config, "first", True))
+            seq.add(f"redo{r}_slopes_stage", _slopes_kernel(view, config, STAGE_STATE, True))
+            seq.add(f"redo{r}_rhs_stage", _rhs_kernel(view, config, STAGE_STATE, K_RATE1, S_OUT1, True))
+            seq.add(f"redo{r}_check", _check_kernel(config, True))
+        seq.add("second", _apply_kernel(view, config, "second", False))
+    seq.add("finalize", _finalize_kernel(config))
+    return seq
 
 
-def _build_program():
-    b = ProgramBuilder("QuadtreeFusw")
-    b.dim("ny").dim("nx")
-    b.config("ny").config("nx")
-    b.structure("tree", build_quadtree, options=TREE_OPTIONS, dims=lambda tree: tree.dims)
-    b.config("precision", choices=tuple(PRECISIONS), default="f32")
-    b.config("order", choices=(1, 2), default=2)
-    b.config("limiter", choices=LIMITERS, default="minmod")
-    b.config("flux", choices=FLUXES, default="hll")
-    _friction.declare(b, SHAPE)
-    _infiltration.declare(b, SHAPE)
-    declare_slope(b)
-    b.config("rain_map", choices=(False, True), default=False)
-    b.config("max_restarts", default=2)
-    b.config("time_step", choices=("cfl", "fixed"), default="cfl")
-    b.config("outlet_type", choices=OUTLET_TYPES, default="normal_depth")
-    b.config("time_stepping", choices=("global", "local"), default="global")
-    b.config("blocks", choices=(False, True), default=False)
-    b.config("block_leaves", default=256)
-    b.config("bed_frame", choices=("absolute", "relative"), default="relative")
-    b.config("block_change", choices=("rate", "net"), default="rate")
-    b.param("local_dt_ratio", "auto", "f32", value=10.0)
-    # Set during a run.
-    for name, value in (("cfl", 0.5), ("dt", 1.0e-3), ("dt_max", 0.0), ("rain", 0.0)):
-        b.param(name, "scalar", "f32", value=value)
-    for name, value in (("gravity", 9.81), ("redo_tolerance", 0.0),
-                        ("he_ca", 1.0e-12), ("ve_ca", 1.0e-12), ("epsilon", 1.0e-13),
-                        ("stage", 0.0), ("inflow", 0.0), ("outlet_slope", 0.0), ("outlet_manning", 0.033),
-                        ("rating_a", 0.0), ("rating_b", 1.5), ("rating_eta0", 0.0)):
-        b.param(name, "auto", "f32", value=value)
-    b.param("newton_iterations", "auto", "i32", value=100)
-    second = lambda config: _order(config) == 2
-    b.data("z", _dtype, SHAPE, role="input", shape_source=True)
-    b.data("source", _dtype, SHAPE, role="input")
-    b.data("rain_leaf", _dtype, SHAPE, role="input", when=_rain_map)
-    for name in STATE:
-        b.data(name, _dtype, SHAPE, role="state")
-    for name in RATES:
-        b.data(name, _dtype, SHAPE, role="internal")
-    for name in STAGE_STATE + SLOPES:
-        b.data(name, _dtype, lambda c: (c["ny"], c["nx"]) if second(c) else (0, 0), role="internal")
-    b.data("clock", "f64", (3,), role="internal")
-    b.data("control", "u32", (5,), role="internal")
-    b.data("step_budget", "f64", (N_STEP_BUDGET,), role="internal")
-    b.data("budget", "f64", (4,), role="output")
-    local = _local
-    blocks = lambda config: block_geometry(config) is not None
-    n_blocks = lambda config: (block_geometry(config)[1],)
-    for name in ("rate_leaf", "dt_leaf"):
-        b.data(name, _dtype, SHAPE, role="internal", when=local)
-    for name, dtype in (("blk_list", "i32"), ("blk_near", "i32"), ("blk_rate", "f32")):
-        b.data(name, dtype, n_blocks, role="internal", when=blocks)
-    b.data("blk_count", "u32", (4,), role="internal", when=blocks)
-    b.data("rh0", _dtype, SHAPE, role="internal", when=_rh0)
-    net = lambda config: blocks(config) and config["block_change"] == "net"
-    b.data("blk_href", _dtype, SHAPE, role="internal", when=net)
-    b.data("blk_rref", "f32", SHAPE, role="internal", when=net)
-    b.data("blk_in_s", "u8", n_blocks, role="internal", when=net)
-    b.bundle("grid", lambda be, *, tree, **_: tree.group,
-             lambda be, pool, *, tree, **_: tree.parameters, dims=("nx", "ny"), config=("tree",))
-    # What a tree update moves, in this order (u, v with the depth before h moves).
-    b.transfer("tree", [("z", lambda f: f.bed), ("u", lambda f: transfer.Velocity(f.h)),
-                        ("v", lambda f: transfer.Velocity(f.h)), ("h", lambda f: transfer.Depth(f.z)),
-                        ("source", lambda f: f.source_map), ("rain_leaf", lambda f: f.rain_rule),
-                        ("infiltrated", lambda f: transfer.Mean() if _infiltrates(f._config) else None)])
-    b.add("_step", _step_factory, alias=ALIAS)
-    b.add("_block_change", _block_change_factory, alias=ALIAS)
-    return b.freeze(bases=(_QuadtreeFuswHost,))
-
-
-class _QuadtreeFuswHost(RainBudget):
+class QuadtreeFusw(MeshFlood):
     """FullSWOF solver on a tree refined from its own solution.
 
-    A Program (``ProgramBuilder.structure``): it builds its tree, ``tree``,
-    from ``dem`` and the tree options and closes it with ``close()``;
-    ``refine`` moves z, u, v, h, the sources, the rain map and the infiltrated
-    depth (``ProgramBuilder.transfer``) and the soil rasters.
+    A ``MeshFlood`` (``pyfastflow.flood.mesh``) on a ``TreeGeometry``: it
+    builds its tree, ``tree``, from ``dem`` and the tree options and closes it
+    with ``close()``; ``refine`` moves z, u, v, h, the sources, the rain map
+    and the infiltrated depth (``Declarations.transfer``) and the soil rasters.
     ``h``, ``u``, ``v``, ``z`` are per-cell device views; the parameters are
     attributes (``accessor(name)`` where a view hides one), the rain rate
     ``rain_rate`` (m/s, ``set_rain``) and the program parameter ``rain``.
@@ -896,7 +819,75 @@ class _QuadtreeFuswHost(RainBudget):
         Infiltration floor of the cumulative depth.
     """
 
+    geometry = TreeGeometry()
+    zeroed = STATE + STAGE_STATE + SLOPES + RATES + ("clock", "control", "step_budget", "budget")
     rain_param = "rain"
+    rain_rule = None
+    C_TIME, C_DT, K_STEP, B_OUT, B_CUT = C_TIME, C_DT, K_STEP, B_OUT, B_THRESHOLD
+
+    @classmethod
+    def declare(cls, d):
+        super().declare(d)
+        d.config("precision", choices=tuple(PRECISIONS), default="f32")
+        d.config("order", choices=(1, 2), default=2)
+        d.config("limiter", choices=LIMITERS, default="minmod")
+        d.config("flux", choices=FLUXES, default="hll")
+        _friction.declare(d, SHAPE)
+        _infiltration.declare(d, SHAPE)
+        declare_slope(d)
+        d.config("rain_map", choices=(False, True), default=False)
+        d.config("max_restarts", default=2)
+        d.config("time_step", choices=("cfl", "fixed"), default="cfl")
+        d.config("outlet_type", choices=OUTLET_TYPES, default="normal_depth")
+        d.config("time_stepping", choices=("global", "local"), default="global")
+        d.config("blocks", choices=(False, True), default=False)
+        d.config("block_leaves", default=256)
+        d.config("bed_frame", choices=("absolute", "relative"), default="relative")
+        d.config("block_change", choices=("rate", "net"), default="rate")
+        d.param("local_dt_ratio", "auto", "f32", value=10.0)
+        # Set during a run.
+        for name, value in (("cfl", 0.5), ("dt", 1.0e-3), ("dt_max", 0.0), ("rain", 0.0)):
+            d.param(name, "scalar", "f32", value=value)
+        for name, value in (("gravity", 9.81), ("redo_tolerance", 0.0),
+                            ("he_ca", 1.0e-12), ("ve_ca", 1.0e-12), ("epsilon", 1.0e-13),
+                            ("stage", 0.0), ("inflow", 0.0), ("outlet_slope", 0.0), ("outlet_manning", 0.033),
+                            ("rating_a", 0.0), ("rating_b", 1.5), ("rating_eta0", 0.0)):
+            d.param(name, "auto", "f32", value=value)
+        d.param("newton_iterations", "auto", "i32", value=100)
+        second = lambda config: _order(config) == 2
+        d.data("z", _dtype, SHAPE, role="input", shape_source=True)
+        d.data("source", _dtype, SHAPE, role="input")
+        d.data("rain_leaf", _dtype, SHAPE, role="input", when=_rain_map)
+        for name in STATE:
+            d.data(name, _dtype, SHAPE, role="state")
+        for name in RATES:
+            d.data(name, _dtype, SHAPE, role="internal")
+        for name in STAGE_STATE + SLOPES:
+            d.data(name, _dtype, lambda c: (c["ny"], c["nx"]) if second(c) else (0, 0), role="internal")
+        d.data("clock", "f64", (3,), role="internal")
+        d.data("control", "u32", (5,), role="internal")
+        d.data("step_budget", "f64", (N_STEP_BUDGET,), role="internal")
+        d.data("budget", "f64", (4,), role="output")
+        local = _local
+        blocks = lambda config: block_geometry(config) is not None
+        n_blocks = lambda config: (block_geometry(config)[1],)
+        for name in ("rate_leaf", "dt_leaf"):
+            d.data(name, _dtype, SHAPE, role="internal", when=local)
+        for name, dtype in (("blk_list", "i32"), ("blk_near", "i32"), ("blk_rate", "f32")):
+            d.data(name, dtype, n_blocks, role="internal", when=blocks)
+        d.data("blk_count", "u32", (4,), role="internal", when=blocks)
+        d.data("rh0", _dtype, SHAPE, role="internal", when=_rh0)
+        net = lambda config: blocks(config) and config["block_change"] == "net"
+        d.data("blk_href", _dtype, SHAPE, role="internal", when=net)
+        d.data("blk_rref", "f32", SHAPE, role="internal", when=net)
+        d.data("blk_in_s", "u8", n_blocks, role="internal", when=net)
+        # What a tree update moves, in this order (u, v with the depth before h moves).
+        d.transfer("tree", [("z", lambda f: f.bed), ("u", lambda f: transfer.Velocity(f.h)),
+                            ("v", lambda f: transfer.Velocity(f.h)), ("h", lambda f: transfer.Depth(f.z)),
+                            ("source", lambda f: f.source_map), ("rain_leaf", lambda f: f.rain_rule),
+                            ("infiltrated", lambda f: transfer.Mean() if _infiltrates(f._config) else None)])
+        d.sequence("_step", _step_factory, alias=ALIAS)
+        d.sequence("_block_change", _block_change_factory, alias=ALIAS)
 
     def __init__(self, be, dem, dx, rain, *, levels=5, max_level=None, criterion="h", threshold=0.05,
                  coarsen_below=None, refine_neighbours=False, capacity=None, manning=0.033, cfl=0.4, dt=1.0e-3, dt_max=0.0, time_step="cfl", order=2,
@@ -906,53 +897,36 @@ class _QuadtreeFuswHost(RainBudget):
                  blocks=False, block_leaves=256, bed_frame="relative", block_change="rate",
                  bank_friction="none", slope_x=0.0, slope_y=0.0, rain_map=False, infiltration="none",
                  soil=None, ie_ca=1.0e-8):
-        check_conditions(criterion, threshold, coarsen_below)
-        dem, nodata = footprint(np.asarray(dem, dtype=np.float64 if precision == "f64" else np.float32), nodata_mask)
         soil = {} if soil is None else dict(soil)
         unknown = set(soil) - set(SOIL)
         if unknown:
-            raise ValueError(f"soil: unknown names {sorted(unknown)}, expected some of {SOIL}")
+            raise ArgumentError(f"soil: unknown names {sorted(unknown)}, expected some of {SOIL}")
         if soil and infiltration == "none":
-            raise ValueError("soil needs an infiltration law")
+            raise ArgumentError("soil needs an infiltration law")
         # A raster makes its parameter a per-leaf field: a placeholder of the leaf layout here.
-        leaves = dem.size // 2 if capacity is None else int(capacity)
+        leaves = np.asarray(dem).size // 2 if capacity is None else int(capacity)
         maps = {name: np.zeros((1, leaves), np.float32) for name, value in soil.items() if np.ndim(value) > 0}
         super().__init__(
-            be, **tree_options(dem, levels, dx, max_level, capacity, outlet_mask, nodata),
-            order=order, limiter=limiter, flux=flux, friction=friction,
-            precision=precision, max_restarts=max_restarts, time_step=time_step, gravity=9.81,
-            redo_tolerance=float(redo_tolerance),
-            friction_coefficient=manning, outlet_type=outlet_type,
-            outlet_slope=outlet_slope, outlet_manning=outlet_manning, time_stepping=time_stepping,
-            local_dt_ratio=float(local_dt_ratio), blocks=bool(blocks), block_leaves=int(block_leaves),
-            bed_frame=bed_frame, block_change=block_change, bank_friction=bank_friction,
-            slope_x=float(slope_x), slope_y=float(slope_y), rain_map=bool(rain_map),
-            infiltration=infiltration, **maps)
-        self.criterion, self.threshold = criterion, threshold
-        self.refine_neighbours = bool(refine_neighbours)
-        self.coarsen_below, self.dx = coarsen_below, float(dx)
-        self.real = cp.float64 if precision == "f64" else cp.float32
+            be, dem, dx, rain, levels=levels, max_level=max_level, capacity=capacity, outlet_mask=outlet_mask,
+            nodata_mask=nodata_mask, criterion=criterion, threshold=threshold, coarsen_below=coarsen_below,
+            refine_neighbours=refine_neighbours, precision=precision, mesh={"bed_percentile": bed_percentile},
+            config=dict(order=order, limiter=limiter, flux=flux, friction=friction, max_restarts=max_restarts,
+                        time_step=time_step, gravity=9.81, redo_tolerance=float(redo_tolerance),
+                        friction_coefficient=manning, outlet_type=outlet_type, outlet_slope=outlet_slope,
+                        outlet_manning=outlet_manning, time_stepping=time_stepping,
+                        local_dt_ratio=float(local_dt_ratio), blocks=bool(blocks), block_leaves=int(block_leaves),
+                        bed_frame=bed_frame, block_change=block_change, bank_friction=bank_friction,
+                        slope_x=float(slope_x), slope_y=float(slope_y), rain_map=bool(rain_map),
+                        infiltration=infiltration, **maps),
+            params={k: float(v) for k, v in (("dt", dt), ("cfl", cfl), ("dt_max", dt_max)) if v is not None})
         self.soil_maps = {}
         if _infiltrates(self._config):
             self.accessor("ie_ca").set(float(ie_ca))
             self.set_soil(**soil)
-        self.rain_rule = None
-        self._put_rain(rain)
-        self.set_time_step(dt, cfl, dt_max)
-        self.bed = transfer.bed_raster(dem, nodata is not None, bed_percentile)
-        tree = self.tree
-        z = cp.zeros(tree.capacity, self.real)
-        z[: tree.n] = self.bed.sample(tree, tree.level, tree.x, tree.y, self.real)
-        self._handle("z").array[...] = z.reshape(self._handle("z").array.shape)
-        for name in STATE + STAGE_STATE + SLOPES + RATES + ("clock", "control", "step_budget", "budget", "source"):
-            self._handle(name).array.fill(0)
         self._fill_infiltrated()
         self._links = None
         self._fill_local()
         self._dry = 1.0e-12
-        self.stop_reason = None
-        self.left_unsplit = 0
-        self._rain_reset()
         if block_geometry(self._config) is not None:
             self.set_blocks()
 
@@ -972,20 +946,13 @@ class _QuadtreeFuswHost(RainBudget):
                 self._field("rain_leaf")[...] = self.rain_rate
             return
         if not _rain_map(self._config):
-            raise ValueError("a rain raster needs rain_map=True")
+            raise ArgumentError("a rain raster needs rain_map=True")
         tree = self.tree
         self.rain_rate = None
         self.rain_rule = transfer.FromRaster(np.asarray(rain, np.float32), "nanmean")
         field = self._field("rain_leaf")
         field[...] = 0
         field[: tree.n] = self.rain_rule.sample(tree, tree.level, tree.x, tree.y, self.real)
-
-    def set_rain(self, rain):
-        """Set the rain from now on (``_put_rain``); the rain volume counts
-        the old rain until now."""
-        self._rain_tree_changed()
-        self._put_rain(rain)
-        self._rain_flux = self.rain_total()
 
     def rain_total(self):
         """Rain entering the domain now, in m3/s."""
@@ -1002,15 +969,15 @@ class _QuadtreeFuswHost(RainBudget):
         tree = self.tree
         for name, value in values.items():
             if name not in SOIL:
-                raise ValueError(f"set_soil: unknown name {name!r}, expected one of {SOIL}")
+                raise ArgumentError(f"set_soil: unknown name {name!r}, expected one of {SOIL}")
             param = self.accessor(name)
             if np.ndim(value) == 0:
                 if name in self.soil_maps:
-                    raise ValueError(f"set_soil: {name!r} is per leaf, give a raster")
+                    raise ArgumentError(f"set_soil: {name!r} is per leaf, give a raster")
                 param.set(float(value))
                 continue
-            if name not in self.soil_maps and self._param_modes[name] != "field":
-                raise ValueError(f"set_soil: {name!r} is a scalar; a raster needs soil={{{name!r}: raster}} at construction")
+            if name not in self.soil_maps and self._modes[name] != "field":
+                raise ArgumentError(f"set_soil: {name!r} is a scalar; a raster needs soil={{{name!r}: raster}} at construction")
             rule = transfer.FromRaster(np.asarray(value, np.float32), "nanmean")
             self.soil_maps[name] = rule
             field = param.array.reshape(-1)
@@ -1027,7 +994,7 @@ class _QuadtreeFuswHost(RainBudget):
         """Leaf blocks of the current tree (``blocks``)."""
         geo = block_geometry(self._config)
         if geo is None:
-            raise ValueError("n_blocks needs blocks")
+            raise ArgumentError("n_blocks needs blocks")
         return -(-self.tree.n // geo[0])
 
     def block_links(self):
@@ -1075,7 +1042,7 @@ class _QuadtreeFuswHost(RainBudget):
         update = cp.asarray(update)
         if update.dtype == cp.bool_:
             if update.size != nb:
-                raise ValueError(f"set_blocks: a mask needs {nb} blocks, got {update.size}")
+                raise ArgumentError(f"set_blocks: a mask needs {nb} blocks, got {update.size}")
             s = update.reshape(-1).copy()
         else:
             s = cp.zeros(nb, dtype=cp.bool_)
@@ -1108,29 +1075,11 @@ class _QuadtreeFuswHost(RainBudget):
             sw.set_extent("blk_slopes", nl)
         return int(ns)
 
-    def set_time_step(self, dt=None, cfl=None, dt_max=None):
-        """Change the time step's values, within the ``time_step`` the flood was made with."""
-        for name, value in (("dt", dt), ("cfl", cfl), ("dt_max", dt_max)):
-            if value is not None:
-                self.accessor(name).set(float(value))
-
     def reset(self):
         """Back to dry at time zero on the current tree; the balance restarts."""
-        for name in STATE + STAGE_STATE + SLOPES + RATES + ("clock", "control", "step_budget", "budget"):
-            self._handle(name).array.fill(0)
+        super().reset()
         self._fill_local()
         self._fill_infiltrated()
-        self.stop_reason = None
-        self.left_unsplit = 0
-        self._rain_reset()
-
-    def _field(self, name):
-        return self._handle(name).array.reshape(-1)
-
-    @property
-    def h(self):
-        """Water depth per leaf, as a device array of ``capacity`` entries."""
-        return self._field("h")
 
     @property
     def u(self):
@@ -1142,100 +1091,27 @@ class _QuadtreeFuswHost(RainBudget):
         """Velocity along y, towards growing rows, per leaf."""
         return self._field("v")
 
-    @property
-    def z(self):
-        """Bed elevation per leaf."""
-        return self._field("z")
-
-    @property
-    def time(self):
-        """Simulated time, in s."""
-        return float(self._field("clock")[C_TIME])
-
-    @property
-    def dt(self):
-        """Last time step, in s."""
-        return float(self._field("clock")[C_DT])
-
-    @property
-    def steps(self):
-        """Time steps run."""
-        return int(self._field("control")[K_STEP])
-
-    def to_raster(self, field):
-        """Return a per-leaf field as a host array on the finest raster."""
-        return self.tree.to_raster(field)
-
-    def run(self, n=1):
-        """Advance ``n`` time steps."""
-        self._step(int(n))
-
-    def area(self):
-        """Leaf areas, ``n`` entries."""
-        return (self.dx * self.dx) * 4.0 ** self.tree.level.astype(cp.float64)
-
-    def volume(self):
-        """Water volume on the domain, in m3."""
-        return float((self.h[: self.tree.n].astype(cp.float64) * self.area()).sum())
-
-    def outflow(self):
-        """Volume gone out through the outlet faces, in m3."""
-        return float(self._field("budget")[B_OUT])
+    def velocity(self):
+        """Return device arrays ``(u, v)`` per leaf."""
+        return self.u, self.v
 
     def inflow(self):
         """Volume come in through the outlet faces, in m3."""
         return float(self._field("budget")[B_IN])
 
-    def cut(self):
-        """Volume removed by the dry cut, in m3 (negative: a negative depth was filled)."""
-        return float(self._field("budget")[B_THRESHOLD])
+    def transfer_fields(self, structure):
+        """The declared transfer fields and the per-leaf soil parameters made from rasters."""
+        soil = [(self.accessor(name).array.reshape(-1), rule) for name, rule in self.soil_maps.items()]
+        return super().transfer_fields(structure) + soil
 
-    def quantity(self, name):
-        """Return the absolute value of a refinement quantity per current leaf."""
-        n = self.tree.n
-        if name == "h":
-            return cp.abs(self.h[:n])
-        if name == "u":
-            return cp.abs(self.u[:n])
-        if name == "v":
-            return cp.abs(self.v[:n])
-        speed = cp.sqrt(self.u[:n] ** 2 + self.v[:n] ** 2)
-        return speed * cp.abs(self.h[:n]) if name == "q" else speed
-
-    def indicator(self):
-        """Return the first refinement quantity per current leaf."""
-        return self.quantity(condition_names(self.criterion)[0])
-
-    def flags(self):
-        """Return the per-leaf update flags for the current state."""
-        return self._held(condition_flags(self.tree, self.quantity, self.criterion, self.threshold,
-                                          self.coarsen_below, self.refine_neighbours))
-
-    def refine(self, flags=None):
-        """Update the tree from ``flags`` (default: the criterion); return the leaf count.
-
-        Splits go by how far a leaf is over its conditions until the leaf capacity
-        is full; ``left_unsplit`` counts those left out. When the links do not
-        fit, the tree stays as it is and ``stop_reason`` tells why.
-        """
-        flags = self._fit(self.flags() if flags is None else flags)
-        tree, h = self.tree, self.h
-        try:
-            soil = [(self.accessor(name).array.reshape(-1), rule) for name, rule in self.soil_maps.items()]
-            tree.adapt(flags, self.transfer_fields("tree") + soil)
-        except ValueError as error:
-            if "exceed" not in str(error):
-                raise
-            self.stop_reason = str(error)
-            return tree.n
-        self._rain_tree_changed()
+    def _mesh_changed(self):
         self._links = None
         if block_geometry(self._config) is not None:
             self.set_blocks()
-        dry = h[: tree.n] <= self._dry
-        self.u[: tree.n][dry] = 0
-        self.v[: tree.n][dry] = 0
-        return tree.n
+        n = self.tree.n
+        dry = self.h[:n] <= self._dry
+        self.u[:n][dry] = 0
+        self.v[:n][dry] = 0
 
     def infiltrated_volume(self):
         """Volume infiltrated, in m3."""
@@ -1245,7 +1121,3 @@ class _QuadtreeFuswHost(RainBudget):
         """Return ``volume - rain - source - inflow + outflow + cut + infiltrated``, in m3; zero for a closed balance."""
         return (self.volume() - self.rain_volume() - self.source_volume() - self.inflow() + self.outflow()
                 + self.cut() + self.infiltrated_volume())
-
-
-QuadtreeFusw = _build_program()
-QuadtreeFusw.__doc__ = _QuadtreeFuswHost.__doc__

@@ -1,7 +1,11 @@
-"""Shared field-backed DataHandle for Taichi and Quadrants."""
+"""Shared field-backed DataHandle for Taichi and Quadrants.
+
+Author: B.G (11/2026)
+"""
 
 from typing import Any, ClassVar
 
+from ..context.errors import ArgumentError
 from .base import DataHandle, new_uid
 
 
@@ -17,7 +21,7 @@ class FieldsBuilderDataHandle(DataHandle):
             try:
                 return getattr(cls._backend, dtype)
             except AttributeError as exc:
-                raise ValueError(f"unknown dtype tag {dtype!r}") from exc
+                raise ArgumentError(f"unknown dtype tag {dtype!r}") from exc
         return dtype
 
     @classmethod
@@ -27,7 +31,7 @@ class FieldsBuilderDataHandle(DataHandle):
         for tag in ("i32", "i64", "f32", "f64", "u8", "u32"):
             if dtype == getattr(cls._backend, tag):
                 return tag
-        raise ValueError(f"unsupported dtype {dtype!r}")
+        raise ArgumentError(f"unsupported dtype {dtype!r}")
 
     def __init__(self, dtype: Any, shape: tuple[int, ...]):
         """Allocate a field; ``shape=()`` creates a scalar field."""
@@ -48,7 +52,7 @@ class FieldsBuilderDataHandle(DataHandle):
         elif len(self.shape) == 2:
             self._builder.dense(backend.ij, self.shape).place(self._field)
         else:
-            raise ValueError(f"Unsupported field dimensionality: {len(self.shape)}D. Only 0D, 1D, 2D supported.")
+            raise ArgumentError(f"Unsupported field dimensionality: {len(self.shape)}D. Only 0D, 1D, 2D supported.")
 
         self._snodetree = self._builder.finalize()
 

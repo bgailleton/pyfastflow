@@ -1,10 +1,11 @@
 """Implicit, conservative bare-surface hillslope diffusion for GOLEM."""
 
-from pyfastflow.core import KernelBuilder, SequenceBuilder
-from pyfastflow.flow._program_cupy import _cupy_only, _grid_leaf_plan, _noop_factory
+from pyfastflow.core.context.errors import ArgumentError
+from pyfastflow.core.model import Kernel, Sequence
+from pyfastflow.flow._program_cupy import _cupy_only, noop, once
 
 
-def hillslope_factory(be, bundles, config):
+def hillslope_factory(be, view, config):
     """Build Jacobi iterations for ``z_t - dt div(D grad z_t) = z_0``.
 
     Face diffusivity is the arithmetic mean of the adjacent fields, making
@@ -18,19 +19,17 @@ def hillslope_factory(be, bundles, config):
     n = int(config["nx"]) * int(config["ny"])
     iterations = int(config["diffusion_iterations"])
     if iterations < 0:
-        raise ValueError("diffusion_iterations must be non-negative")
+        raise ArgumentError("diffusion_iterations must be non-negative")
     if iterations == 0:
-        return _noop_factory(be, bundles, config)
+        return noop()
 
-    initialize = KernelBuilder(
-        f'''extern "C" __global__ void golem_diffusion_initialize(
+    initialize = Kernel(f'''extern "C" __global__ void golem_diffusion_initialize(
                 const float* z, float* z0, float* guess) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= {n}) return;
             z0[i] = z[i];
             guess[i] = z[i];
-        }}''', domain=n,
-    ).freeze()
+        }}''', domain=n)
 
     tree = config["tree"]
     if tree is None:
@@ -39,8 +38,7 @@ def hillslope_factory(be, bundles, config):
         nk, weight = str(tree.n_face_slots), "$ctx.grid.width(i, k)$ / (length * $ctx.grid.area(i)$)"
 
     def relax(name, src, dst):
-        return KernelBuilder(
-            f'''extern "C" __global__ void golem_diffusion_{name}(
+        return Kernel(f'''extern "C" __global__ void golem_diffusion_{name}(
                     const float* z0, const float* src, float* dst) {{
                 int i = blockIdx.x * blockDim.x + threadIdx.x;
                 if (i >= {n}) return;
@@ -63,59 +61,32 @@ def hillslope_factory(be, bundles, config):
                     denominator += a;
                 }}
                 dst[i] = numerator / denominator;
-            }}''', domain=n,
-        ).compose("grid", bundles["grid"]).freeze()
+            }}''', domain=n, grid=view["grid"])
 
     forward = relax("forward", "a", "b")
     backward = relax("backward", "b", "a")
-    finish_from_a = KernelBuilder(
-        f'''extern "C" __global__ void golem_diffusion_finish_a(
+    finish_from_a = Kernel(f'''extern "C" __global__ void golem_diffusion_finish_a(
                 const float* a, float* z) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < {n}) z[i] = a[i];
-        }}''', domain=n,
-    ).freeze()
-    finish_from_b = KernelBuilder(
-        f'''extern "C" __global__ void golem_diffusion_finish_b(
+        }}''', domain=n)
+    finish_from_b = Kernel(f'''extern "C" __global__ void golem_diffusion_finish_b(
                 const float* b, float* z) {{
             int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < {n}) z[i] = b[i];
-        }}''', domain=n,
-    ).freeze()
+        }}''', domain=n)
 
-    sequence = SequenceBuilder()
-    sequence.add("initialize", initialize)
-    if iterations >= 1:
-        sequence.add("forward", forward)
-    if iterations >= 2:
-        sequence.add("backward", backward)
-    sequence.step("initialize")
-    for _ in range(iterations // 2):
-        sequence.step("forward").step("backward")
+    forward, backward = once("forward", forward, src="a", dst="b"), once("backward", backward, src="b", dst="a")
+    sequence = Sequence().add("initialize", initialize)
+    for k in range(iterations // 2):
+        sequence.add(f"forward_{k}", forward).add(f"backward_{k}", backward)
     if iterations % 2:
-        sequence.add("finish_b", finish_from_b)
-        sequence.step("forward").step("finish_b")
+        sequence.add("forward", forward).add("finish_b", finish_from_b)
     else:
         sequence.add("finish_a", finish_from_a)
-        sequence.step("finish_a")
-    return sequence.freeze()
+    return sequence
 
 
-def hillslope_plan(frozen, _be):
-    plan = _grid_leaf_plan(frozen, {
-        "z": "z", "z0": "diffusion_z0", "guess": "diffusion_a",
-        "src": "diffusion_a", "dst": "diffusion_b",
-        "a": "diffusion_a", "b": "diffusion_b",
-        "DIFFUSIVITY": "hillslope_diffusivity", "DT": "dt",
-    })
-    bound = frozen.build()
-    try:
-        addresses = set(bound.addresses())
-    finally:
-        bound.close()
-    if ("backward", "src") in addresses:
-        plan.update({
-            "backward.src": "diffusion_b",
-            "backward.dst": "diffusion_a",
-        })
-    return plan
+#: Names :func:`hillslope_factory` reads, by the Golem models' data and parameters.
+HILLSLOPE_NAMES = {"z0": "diffusion_z0", "guess": "diffusion_a", "a": "diffusion_a", "b": "diffusion_b",
+                   "DIFFUSIVITY": "hillslope_diffusivity", "DT": "dt"}

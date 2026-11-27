@@ -5,12 +5,23 @@ resolve in. A parameter ``X`` read by a node whose enclosing parts (from the
 kernel down) include one named like a group ``g`` with ``X`` among its
 values resolves to ``groups[g][X]`` (the innermost such part wins);
 otherwise ``alias.get(X, X)`` then its lower case are looked up in
-``values``. Data arguments resolve the same way, without groups. A
+``values``; ``X.handle`` is the storage of the parameter ``X`` resolves to
+(renames of ``X`` apply). Data arguments resolve the same way, without groups. A
 parameter must resolve to a ``Parameter``, a data argument to a
 ``DataHandle``. ``ns.view(rename)`` is the same namespace with some names
-renamed first (a sequence step's ``rename``); ``ns.<name>`` reads a value.
+renamed first (a sequence step's ``rename``); ``ns[name]`` reads a value,
+as does ``ns.<name>`` for a name that is not a member of ``Namespace``
+(``values``, ``groups``, ``alias``, ``view``, ``key``, ``param``, ``data``).
+A name a ``Group`` declares in ``params`` must be in the namespace group of
+its part name when that group exists (``CompileError`` otherwise, rather
+than resolving in ``values``).
 
-``compile_kernel(kernel, be, ns)`` returns a ``CompiledKernel``. On cupy,
+``ns.trace(name, scope)`` is the resolution of ``name`` with the rules it
+went through; ``CompiledKernel.resolved()`` lists them for every name the
+kernel reads.
+
+``compile_kernel(kernel, be, ns)`` returns a ``CompiledKernel``; every
+parameter and data argument it resolves must belong to ``be``. On cupy,
 the kernel's ``__global__`` text and the ``__device__`` text of every part
 it reaches (named ``pf_<path>``, emitted callee first) become one module,
 the scalar and field parameters a ``pf_params`` constant block of pointers
@@ -21,8 +32,9 @@ injected into the template's globals.
 A ``CompiledKernel`` holds its data handles by key (the name each argument
 resolved to): ``swap(key, handle)`` re-points every argument of that key
 without recompiling. ``set_extent(name, count)`` sets a run-time extent.
-Calling it launches once. ``close()`` releases what it holds; a Parameter
-or handle held by an open compiled kernel cannot be destroyed or released.
+Calling it launches once (a closed one raises). ``close()`` releases what
+it holds; a Parameter or handle held by an open compiled kernel cannot be
+destroyed or released.
 
 Author: B.G (11/2026)
 """
@@ -32,6 +44,7 @@ import copy
 import linecache
 import re
 import weakref
+from collections import namedtuple
 
 from ...core.pool.base import DataHandle
 from ..context.bk import make_closure_bk
@@ -74,16 +87,46 @@ class Namespace:
 
     def key(self, name, scope=()):
         """``(key, value)`` a name read under the parts ``scope`` resolves to."""
+        return self.trace(name, scope)[:2]
+
+    def trace(self, name, scope=()):
+        """``(key, value, rules)``: ``key`` and ``rules``, the resolution rules
+        applied in order (``"rename A -> B"``, ``"group g"``, ``"alias A -> B"``,
+        ``"lower-case A -> a"``, ``"handle"``; empty for a direct hit)."""
         if self._base is not None:
-            return self._base.key(self._rename.get(name, name), scope)
+            if name not in self._rename and name.endswith(".handle"):
+                stem = name[:-7]
+                new = self._rename.get(stem, stem) + ".handle"
+            else:
+                new = self._rename.get(name, name)
+            key, value, rules = self._base.trace(new, scope)
+            return key, value, ((f"rename {name} -> {new}",) if new != name else ()) + rules
+        if name.endswith(".handle"):
+            stem = name[:-7]
+            # An alias ``X -> X.handle`` names the storage of ``X`` itself.
+            if self.alias.get(stem) == name:
+                key, value, rules = self._value(stem)
+                rules = (f"alias {stem} -> {name}",) + rules
+            else:
+                key, value, rules = self.trace(stem)
+            if isinstance(value, Parameter):
+                return f"{key}.handle", value.handle(), rules + ("handle",)
         for part in reversed(scope):
             group = self.groups.get(part)
             if group is not None and name in group:
-                return (part, name), group[name]
-        name = self.alias.get(name, name)
+                return (part, name), group[name], (f"group {part}",)
+        target = self.alias.get(name, name)
+        rules = (f"alias {name} -> {target}",) if target != name else ()
+        if target != name and target.endswith(".handle"):
+            key, value, more = self.trace(target)
+            return key, value, rules + more
+        key, value, more = self._value(target, scope)
+        return key, value, rules + more
+
+    def _value(self, name, scope=()):
         for cand in (name, name.lower()):
             if cand in self.values:
-                return cand, self.values[cand]
+                return cand, self.values[cand], ((f"lower-case {name} -> {cand}",) if cand != name else ())
         raise CompileError(f"{name!r} resolves to no value"
                            + (f" (read under {'.'.join(scope)})" if scope else ""))
 
@@ -101,10 +144,24 @@ class Namespace:
             raise CompileError(f"data {name!r}: expected dtype {dtype}, got {value.dtype}")
         return key, value
 
+    def __getitem__(self, name):
+        return self.key(name)[1]
+
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
         return self.key(name)[1]
+
+    def has_group(self, name):
+        """Whether the root namespace has the group ``name``."""
+        ns = self
+        while ns._base is not None:
+            ns = ns._base
+        return name in ns.groups
+
+
+Resolution = namedtuple("Resolution", "key rules kind")
+"""How one name a kernel reads resolved (``CompiledKernel.resolved``)."""
 
 
 def _hold(obj, delta):
@@ -125,6 +182,8 @@ class CompiledKernel:
         self._extent = extent
         self._entries = None
         self._closed = False
+        self._release = None                   # frees the cupy source slot
+        self._resolved = {}
         for obj in self._held + [a[1] for a in self._args]:
             _hold(obj, +1)
 
@@ -152,7 +211,15 @@ class CompiledKernel:
         for arg in self._args:
             if arg[0] == key:
                 return arg[1]
-        raise KeyError(key)
+        raise CompileError(f"{self.name}: no data argument {key!r}")
+
+    def resolved(self):
+        """``{name: Resolution(key, rules, kind)}`` for every parameter and data
+        argument the kernel reads: ``name`` as read (a parameter under parts
+        prefixed by their path, ``"grid.DX"``), ``key`` what it resolved to,
+        ``rules`` the rules applied (``Namespace.trace``), ``kind`` "const",
+        "scalar", "field" or "data" and the dtype (``"field f32"``)."""
+        return dict(self._resolved)
 
     @property
     def extent_names(self):
@@ -174,6 +241,8 @@ class CompiledKernel:
         return [a[1].array for a in self._args]
 
     def __call__(self):
+        if self._closed:
+            raise CompileError(f"{self.name}: launched after close()")
         args = self.launch_args()
         if self._block is None:
             return self._launch(*args)
@@ -196,6 +265,8 @@ class CompiledKernel:
         self._closed = True
         for obj in self._held + [a[1] for a in self._args]:
             _hold(obj, -1)
+        if self._release is not None:
+            self._release()
 
     def __repr__(self):
         return f"CompiledKernel({self.name}, data={list(self.keys)})"
@@ -207,6 +278,56 @@ def _check_writes(node, ns, path, label):
             raise CompileError(f"{label}: 'ctx.{'.'.join(chain)}' writes a const parameter")
     for name, part in node.parts.items():
         _check_writes(part, ns, path + (name,), label)
+
+
+def _check_groups(node, ns, path, label):
+    """Raise when a name a Group declares does not resolve in the group of its part name."""
+    if isinstance(node, Group) and path and ns.has_group(path[-1]):
+        for name in sorted(node.params):
+            key, _ = ns.key(name, path)
+            if not isinstance(key, tuple):
+                raise CompileError(f"{label}: {name!r}, declared by the group part {'.'.join(path)!r}, is not in "
+                                   f"the namespace group {path[-1]!r} (it would resolve to {key!r})")
+    for name, part in node.parts.items():
+        _check_groups(part, ns, path + (name,), label)
+
+
+def _params(node, path=()):
+    """``(name, scope)`` of every parameter read in ``node`` and its parts."""
+    for chain in node.chains:
+        if chain[0] in node.params:
+            yield chain[0], path
+        elif chain[0] in node.parts:
+            part, scope = node.parts[chain[0]], path + (chain[0],)
+            for seg in chain[1:]:
+                if seg in part.parts:
+                    part, scope = part.parts[seg], scope + (seg,)
+                elif seg in part.params:
+                    yield seg, scope
+                    break
+    for name, part in node.parts.items():
+        yield from _params(part, path + (name,))
+
+
+def _check_backend(kernel, ns, be, label):
+    values = [(name, ns.param(name, scope)) for name, scope in _params(kernel)]
+    values += [(name, ns.data(name)[1]) for name in kernel.data]
+    for name, value in values:
+        if value.backend != be:
+            raise CompileError(f"{label}: {name!r} resolves to a {value.backend.name!r}-backend "
+                               f"{type(value).__name__}, compiling on {be.name!r}")
+
+
+def _resolutions(kernel, ns):
+    out = {}
+    for name, scope in _params(kernel):
+        key, value, rules = ns.trace(name, scope)
+        out[".".join(scope + (name,))] = Resolution(".".join(key) if isinstance(key, tuple) else key,
+                                                     rules, f"{value.mode} {value.dtype}")
+    for name in kernel.data:
+        key, value, rules = ns.trace(name)
+        out[name] = Resolution(key, rules, f"data {value.dtype}")
+    return out
 
 
 def _data(kernel, ns):
@@ -221,10 +342,16 @@ def _data(kernel, ns):
 def compile_kernel(kernel, be, ns):
     """Compile ``kernel`` on ``be`` against the namespace ``ns`` (module docstring)."""
     label = getattr(kernel.template, "__name__", None) or "kernel"
+    _check_groups(kernel, ns, (), label)
+    _check_backend(kernel, ns, be, label)
     _check_writes(kernel, ns, (), label)
+    resolved = _resolutions(kernel, ns)
     if be.family == "closure":
-        return _compile_closure(kernel, be.module, ns, label)
-    return _compile_cupy(kernel, ns)
+        compiled = _compile_closure(kernel, be.module, ns, label)
+    else:
+        compiled = _compile_cupy(kernel, ns)
+    compiled._resolved = resolved
+    return compiled
 
 
 # ---------------------------------------------------------------- cupy
@@ -236,9 +363,30 @@ _CONSTANT_DECL_RE = re.compile(r"__constant__\s+[\w:\*&]+\s+(\w+)\s*(?:\[[^\]]*\
 
 # cp.RawModule returns one loaded module per source text and pf_params lives in
 # it, so two live kernels of one text would read the pointers last uploaded.
-# Each live kernel takes a slot of its text; a slot above 0 appends a comment,
-# giving it a module of its own. Slots free up with their kernel.
+# Each open kernel takes a slot of its text; a slot above 0 appends a comment,
+# giving it a module of its own. A slot frees when its kernel closes (or is
+# collected unclosed); a text with no slot taken leaves the table.
 _SOURCE_SLOTS = {}
+
+
+def _take_slot(source):
+    slots = _SOURCE_SLOTS.setdefault(source, [])
+    slot = next((k for k, taken in enumerate(slots) if not taken), len(slots))
+    if slot == len(slots):
+        slots.append(True)
+    slots[slot] = True
+    return slot
+
+
+def _free_slot(source, slot):
+    slots = _SOURCE_SLOTS.get(source)
+    if slots is None:
+        return
+    slots[slot] = False
+    while slots and not slots[-1]:
+        slots.pop()
+    if not slots:
+        del _SOURCE_SLOTS[source]
 
 
 class _Unit:
@@ -268,7 +416,7 @@ class _Unit:
 
         if method == "get":
             if param.mode == "const":
-                return _cuda_literal(param.value)
+                return _cuda_literal(param.value, param.backend_dtype)
             p = self.pointer(param, False, local)
             return f"{p}[0]" if param.mode == "scalar" else f"{p}[{args[0] if args else '0'}]"
         if len(args) != 2:
@@ -330,8 +478,13 @@ class _Unit:
 def _compile_cupy(kernel, ns):
     import cupy as cp
 
-    from ..context.cupy_backend import (_KERNEL_NAME_RE, _extract_name, _insert_locals,
-                                        _param_block_source, _upload_param_block)
+    from ..context.cupy_backend import (
+        _KERNEL_NAME_RE,
+        _extract_name,
+        _insert_locals,
+        _param_block_source,
+        _upload_param_block,
+    )
 
     unit = _Unit(ns)
     entry = _extract_name(_KERNEL_NAME_RE, kernel.template, "__global__")
@@ -341,13 +494,14 @@ def _compile_cupy(kernel, ns):
         body = body.replace("__global__", 'extern "C" __global__', 1)
     source = "\n".join([_param_block_source(unit.registry, unit.index)]
                        + [unit.device[n] for n in unit.order] + [body])
-    slots = _SOURCE_SLOTS.setdefault(source, [])
-    slot = next((k for k, ref in enumerate(slots) if ref() is None), len(slots))
-    if slot == len(slots):
-        slots.append(lambda: None)
-    module = cp.RawModule(code=f"{source}\n// instance {slot}\n" if slot else source)
-    _upload_param_block(module, unit.registry, unit.index)
-    raw = module.get_function(entry)
+    slot = _take_slot(source)
+    try:
+        module = cp.RawModule(code=f"{source}\n// instance {slot}\n" if slot else source)
+        _upload_param_block(module, unit.registry, unit.index)
+        raw = module.get_function(entry)
+    except BaseException:
+        _free_slot(source, slot)
+        raise
 
     domain = kernel.domain
     size = extent = None
@@ -365,9 +519,13 @@ def _compile_cupy(kernel, ns):
     def launch(*args, grid, block):
         return raw(grid, block, tuple(args))
 
-    compiled = CompiledKernel(entry, launch, _data(kernel, ns), unit.held.values(),
-                              block=kernel.block or DEFAULT_BLOCK, size=size, extent=extent)
-    slots[slot] = weakref.ref(compiled)
+    try:
+        compiled = CompiledKernel(entry, launch, _data(kernel, ns), unit.held.values(),
+                                  block=kernel.block or DEFAULT_BLOCK, size=size, extent=extent)
+    except BaseException:
+        _free_slot(source, slot)
+        raise
+    compiled._release = weakref.finalize(compiled, _free_slot, source, slot)
     return compiled
 
 
@@ -388,6 +546,15 @@ def _rebuild(template, ctx_obj, label):
         args.args = args.args[1:]
     else:
         raise CompileError(f"template {label!r}: first parameter must be {CTX_PARAM_NAME!r}")
+    # Each argument annotation is bound to the value it evaluated to where the
+    # template was defined, whatever the expression (`z: T`, `z: ti.template()`).
+    notes = getattr(template, "__annotations__", {})
+    bound = {}
+    for arg in args.posonlyargs + args.args + args.kwonlyargs:
+        if arg.annotation is not None and arg.arg in notes:
+            name = f"_pf_annotation_{arg.arg}"
+            arg.annotation = ast.Name(id=name, ctx=ast.Load())
+            bound[name] = notes[arg.arg]
     source = ast.unparse(ast.fix_missing_locations(ast.Module(body=[fdef], type_ignores=[])))
     filename = f"<pf:{getattr(template, '__qualname__', label)}:{label}>"
     linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
@@ -395,10 +562,7 @@ def _rebuild(template, ctx_obj, label):
     code, closure = getattr(template, "__code__", None), getattr(template, "__closure__", None)
     if code is not None and closure:
         env.update(zip(code.co_freevars, (c.cell_contents for c in closure)))
-    notes = getattr(template, "__annotations__", {})
-    for arg in args.posonlyargs + args.args + args.kwonlyargs:
-        if isinstance(arg.annotation, ast.Name) and arg.arg in notes:
-            env[arg.annotation.id] = notes[arg.arg]
+    env.update(bound)
     env[CTX_PARAM_NAME] = ctx_obj
     exec(compile(source, filename, "exec"), env)
     return env[fdef.name]
@@ -436,4 +600,4 @@ def _compile_closure(kernel, module, ns, label):
     return CompiledKernel(label, raw, _data(kernel, ns), held.values())
 
 
-__all__ = ["CompileError", "CompiledKernel", "Namespace", "compile_kernel"]
+__all__ = ["CompileError", "CompiledKernel", "Namespace", "Resolution", "compile_kernel"]

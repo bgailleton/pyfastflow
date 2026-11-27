@@ -1,4 +1,7 @@
-"""CuPy Parameters and CUDA-source emission helpers."""
+"""CuPy Parameters and CUDA-source emission helpers.
+
+Author: B.G (11/2026)
+"""
 
 import re
 from typing import Any
@@ -6,6 +9,8 @@ from typing import Any
 import cupy as cp
 import numpy as np
 
+from .contract import ContractError
+from .errors import ArgumentError
 from .parameter import MODES, Parameter
 
 _KERNEL_NAME_RE = re.compile(r"__global__\s+void\s+(\w+)\s*\(")
@@ -33,17 +38,36 @@ def _ctype(dtype) -> str:
     return _CTYPE[np.dtype(dtype)]
 
 
-def _cuda_literal(value) -> str:
+_SPECIAL_BITS = {
+    "float": ("__int_as_float", "", {"inf": 0x7F800000, "-inf": -0x800000, "nan": 0x7FC00000}),
+    "double": ("__longlong_as_double", "LL", {"inf": 0x7FF0000000000000, "-inf": -0x10000000000000,
+                                               "nan": 0x7FF8000000000000}),
+}
+
+
+def _cuda_literal(value, dtype=None) -> str:
     """
-    Format a resolved const value as a CUDA literal.
+    Format a resolved const value as a CUDA literal of ``dtype`` (a numpy
+    dtype; None formats a float as ``float``): ``f64`` without a suffix,
+    ``f32`` with ``f``, ``i64`` with ``LL``, ``u32`` with ``u``; an infinite
+    or NaN float as the bit pattern through ``__int_as_float`` /
+    ``__longlong_as_double``.
 
     """
+    ctype = _CTYPE.get(np.dtype(dtype)) if dtype is not None else None
     if isinstance(value, bool):
         return "1" if value else "0"
-    if isinstance(value, (int, np.integer)):
-        return str(int(value))
-    if isinstance(value, (float, np.floating)):
-        return f"{float(value)}f"
+    if isinstance(value, (int, np.integer)) and ctype not in ("float", "double"):
+        suffix = {"long long": "LL", "unsigned int": "u"}.get(ctype, "")
+        return f"{int(value)}{suffix}"
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        kind = "double" if ctype == "double" else "float"
+        value = float(value)
+        if not np.isfinite(value):
+            fn, suffix, bits = _SPECIAL_BITS[kind]
+            key = "nan" if np.isnan(value) else ("inf" if value > 0 else "-inf")
+            return f"{fn}({bits[key]}{suffix})"
+        return repr(value) if kind == "double" else f"{value!r}f"
     return str(value)
 
 
@@ -55,7 +79,7 @@ def _extract_name(pattern: re.Pattern, template: str, kind: str) -> str:
     """
     match = pattern.search(template)
     if not match:
-        raise ValueError(f"could not find a {kind} function name in template source")
+        raise ContractError(f"could not find a {kind} function name in template source")
     return match.group(1)
 
 
@@ -80,23 +104,6 @@ def _split_args(argstr: str) -> list[str]:
     return parts
 
 
-def _param_argname(param: Parameter, local_index: dict[int, int]) -> str:
-    """
-    The struct member / local variable name a Parameter's pointer is reached
-    through - stable for the object's whole lifetime *within this compile*
-    since it is derived from `local_index[param.uid]`, a per-compilation-unit
-    index assigned in first-encounter order (see compile_cupy.py's
-    `_register_ptr`), not from `uid` itself. `uid` still identifies the Parameter for dedup (two
-    spans reaching the same Parameter under two different handles look up the
-    same local index and therefore compute the same argname/struct member),
-    but the emitted name no longer carries the process-global uid, which is
-    what keeps generated source byte-stable across runs regardless of
-    allocation order upstream.
-
-    """
-    return f"p_{local_index[param.uid]}"
-
-
 def _insert_locals(body: str, local_ptrs: dict[int, dict], local_index: dict[int, int]) -> str:
     """
     Prepend one `__restrict__` local per pointer `body` itself references,
@@ -110,7 +117,7 @@ def _insert_locals(body: str, local_ptrs: dict[int, dict], local_index: dict[int
     gets the non-aliasing benefit of a const-qualified local.
 
     Ordered by local index ascending (first-encounter order for this compile,
-    see compile_cupy.py's `_register_ptr`) rather than by uid, so this declaration
+    see ``core.model.compile``'s ``_Unit.pointer``) rather than by uid, so this declaration
     block's text does not depend on the process-global uid values a run
     happened to assign upstream.
 
@@ -123,7 +130,7 @@ def _insert_locals(body: str, local_ptrs: dict[int, dict], local_index: dict[int
     kernel = re.search(r"__global__\s+void\s+\w+\s*\([^)]*\)\s*\{", body, re.S)
     idx = body.find("{", kernel.start()) if kernel is not None else body.find("{")
     if idx == -1:
-        raise ValueError("could not find a function body to insert parameter locals into")
+        raise ContractError("could not find a function body to insert parameter locals into")
     decls = "".join(
         f"    {'' if e['write'] else 'const '}{e['ctype']}* __restrict__ {_argname_for(local_index[uid])} = pf_params.{_argname_for(local_index[uid])};\n"
         for uid, e in sorted(local_ptrs.items(), key=lambda kv: local_index[kv[0]])
@@ -134,8 +141,7 @@ def _insert_locals(body: str, local_ptrs: dict[int, dict], local_index: dict[int
 def _argname_for(local_idx: int) -> str:
     """
     The struct member / local name for a pointer already assigned local index
-    `local_idx` in this compile - see _param_argname, which this must stay in
-    lockstep with.
+    `local_idx` in this compile.
 
     """
     return f"p_{local_idx}"
@@ -149,7 +155,7 @@ def _param_block_source(registry: dict[int, dict], local_index: dict[int, int]) 
     no block at all.
 
     Member order is by local index, ascending - i.e. first-encounter order
-    during this compile's traversal (see compile_cupy.py's `_register_ptr`), not by
+    during this compile's traversal (see ``core.model.compile``'s ``_Unit.pointer``), not by
     uid. This is what keeps the struct's text (and therefore the whole
     generated source) independent of the process-global uid values, so an
     unrelated allocation upstream that shifts every uid does not change this
@@ -219,7 +225,7 @@ class CupyParameter(Parameter):
             Field storage shape. Field parameters require a non-empty shape.
         """
         if mode not in MODES:
-            raise ValueError(f"{name}: mode must be one of {sorted(MODES)}, got {mode!r}")
+            raise ArgumentError(f"{name}: mode must be one of {sorted(MODES)}, got {mode!r}")
         if not isinstance(dtype, str):
             raise TypeError(f"{name}: dtype must be a short tag string, got {type(dtype).__name__}")
         try:
@@ -229,7 +235,7 @@ class CupyParameter(Parameter):
                 "u8": np.dtype(np.uint8), "u32": np.dtype(np.uint32),
             }[dtype]
         except KeyError as exc:
-            raise ValueError(f"{name}: unknown dtype tag {dtype!r}") from exc
+            raise ArgumentError(f"{name}: unknown dtype tag {dtype!r}") from exc
         shape = tuple(shape)
 
         super().__init__()
@@ -245,7 +251,7 @@ class CupyParameter(Parameter):
             self._handle = pool.get_data(dtype, ())
         elif mode == "field":
             if not shape:
-                raise ValueError(f"{name}: field mode requires shape=(...)")
+                raise ArgumentError(f"{name}: field mode requires shape=(...)")
             self._handle = pool.get_data(dtype, shape)
 
         self._store(value)
@@ -266,8 +272,8 @@ class CupyParameter(Parameter):
         if self.mode == "const":
             from .errors import ParameterError
             raise ParameterError(
-                f"{self.name}: const parameter is immutable; build a new Parameter and "
-                f"bind a new Parameter and recompile"
+                f"{self.name}: const parameter is immutable; make a new Parameter and "
+                f"compile again against it"
             )
         self._store(value)
 

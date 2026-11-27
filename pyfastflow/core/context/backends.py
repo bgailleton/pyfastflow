@@ -1,10 +1,14 @@
-"""Backend selection and backend-specific runtime wiring."""
+"""Backend selection and backend-specific runtime wiring.
+
+Author: B.G (11/2026)
+"""
 
 from typing import Any
 
 import numpy as np
 
 from ..pool.base import DataHandle, new_uid
+from .errors import ArgumentError
 
 _NAMES = ("taichi", "quadrants", "cupy")
 _NP_DTYPES = {
@@ -58,7 +62,7 @@ class _ForeignDataHandle(DataHandle):
 
     def destroy(self):
         self._assert_unbound("destroy")
-        # Caller-owned storage must never be freed by Program.close().  Even
+        # Caller-owned storage must never be freed by Model.close().  Even
         # owned=True is only wrapper ownership until a backend supplies a real
         # foreign-allocation destructor.
         self._array = None
@@ -124,7 +128,7 @@ class Backend:
         if name in cls._cache:
             return cls._cache[name]
         if name not in _NAMES:
-            raise ValueError(f"unknown backend {name!r}, expected one of {_NAMES}")
+            raise ArgumentError(f"unknown backend {name!r}, expected one of {_NAMES}")
         be = cls._build(name)
         cls._cache[name] = be
         return be
@@ -167,21 +171,6 @@ class Backend:
             "cupy", "cupy", None, CupyParameter, CupyPool,
             dict(_NP_DTYPES), _NP_DTYPES, None, None,
         )
-
-    def compile_kernel(self, bound):
-        """
-        Compile `bound` on this backend - dispatches to compile_closure (with
-        this backend's module) or compile_cupy. Launch dimensions belong to the
-        frozen kernel's `domain`/`block` declaration.
-
-        """
-        if self.family == "closure":
-            from . import compile_closure
-
-            return compile_closure.compile_kernel(bound, self.module)
-        from . import compile_cupy
-
-        return compile_cupy.compile_kernel(bound)
 
     @property
     def graphs(self) -> bool:
@@ -244,9 +233,12 @@ class Backend:
 
 
 def require_backend(be) -> Backend:
-    """Return ``be`` when it is a Backend; feature factories reject strings.
+    """``be`` when it is a Backend, ``Backend.from_name(be)`` when it is a
+    backend name (one shared Backend per name).
 
     """
+    if isinstance(be, str):
+        return Backend.from_name(be)
     if not isinstance(be, Backend):
-        raise TypeError(f"feature factories require a Backend, got {type(be).__name__}")
+        raise TypeError(f"expected a Backend or a backend name, got {type(be).__name__}")
     return be

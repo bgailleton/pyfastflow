@@ -38,7 +38,7 @@ def _nan(real):
             else "__longlong_as_double(0x7ff8000000000000LL)")
 
 
-def froude_cell_kernel(bundles, config, helpers, real):
+def froude_cell_kernel(view, config, helpers, real):
     n = int(config["nx"]) * int(config["ny"])
     c = literal(real)
     text = f'''
@@ -49,10 +49,10 @@ extern "C" __global__ void fusw_froude_cell({ARGS.format(r=real)}, {real}* fr_c)
         : sqrt(u[i] * u[i] + v[i] * v[i]) / sqrt(g * hi);
 }}
 '''
-    return Kernel(text, domain=n, grid=bundles["grid"])
+    return Kernel(text, domain=n, grid=view["grid"])
 
 
-def froude_face_kernel(bundles, config, helpers, real):
+def froude_face_kernel(view, config, helpers, real):
     n = int(config["nx"]) * int(config["ny"])
     c = literal(real)
 
@@ -79,7 +79,7 @@ extern "C" __global__ void fusw_froude_face_kernel({ARGS.format(r=real)}, {real}
     (void)rho;{face_loop(config, c, call, ("fr_fx",), ("fr_fy",))}
 }}
 '''
-    return Kernel(text, domain=n, grid=bundles["grid"], side=helpers["side"])
+    return Kernel(text, domain=n, grid=view["grid"], side=helpers["side"])
 
 
 def _acceleration_text(real, c):
@@ -110,7 +110,7 @@ __device__ void fusw_cell_acc(const {real}* h, const {real}* u, const {real}* v,
 _ACC_ARGS = "const {r}* acc_u0, const {r}* acc_v0, const {r}* acc_dt"
 
 
-def acceleration_cell_kernel(bundles, config, helpers, real):
+def acceleration_cell_kernel(view, config, helpers, real):
     n = int(config["nx"]) * int(config["ny"])
     c = literal(real)
     text = slope_texts(real, c, config["surface_slope"] == "d8", config) + _acceleration_text(real, c) + f'''
@@ -126,10 +126,10 @@ extern "C" __global__ void fusw_acc_cell({ARGS.format(r=real)}, {_ACC_ARGS.forma
     r_c[i] = s > {c(0)} ? sqrt(ax * ax + ay * ay) / (g * s) : {_nan(real)};
 }}
 '''
-    return Kernel(text, domain=n, grid=bundles["grid"], side=helpers["side"])
+    return Kernel(text, domain=n, grid=view["grid"], side=helpers["side"])
 
 
-def acceleration_face_kernel(bundles, config, helpers, real):
+def acceleration_face_kernel(view, config, helpers, real):
     n = int(config["nx"]) * int(config["ny"])
     c = literal(real)
 
@@ -169,4 +169,4 @@ extern "C" __global__ void fusw_acc_face_kernel({ARGS.format(r=real)}, {_ACC_ARG
     (void)rho;{face_loop(config, c, call, ("r_fx",), ("r_fy",))}
 }}
 ''')
-    return Kernel(text, domain=n, grid=bundles["grid"], side=helpers["side"])
+    return Kernel(text, domain=n, grid=view["grid"], side=helpers["side"])

@@ -136,12 +136,12 @@ load evolves in real time): sediment is conserved at 1.
 Author: B.G (11/2026)
 """
 
-from pyfastflow.core import KernelBuilder
+from pyfastflow.core.model import Kernel
 from pyfastflow.flood.fusw import _edges as fe
 from pyfastflow.flood.fusw._common import (C_DT, C_INFLOW, C_RAIN, C_SOURCE, block_reduce_text, literal,
                                            mean_flux, real_type, zoff)
 from pyfastflow.flood.fusw._edges import has_rc, has_rp, rp_geometry_text
-from pyfastflow.flood.fusw._kernels import LINE_BLOCK, step_builder
+from pyfastflow.flood.fusw._kernels import LINE_BLOCK, step_factory as fusw_step_factory
 
 from ._laws import prelude
 
@@ -202,8 +202,8 @@ def mu_text(real, cell):
             f"{literal(real)(3.141592653589793 / 180.0)})")
 
 
-def _kernel(text, n, bundles):
-    return KernelBuilder(text, domain=n).compose("grid", bundles["grid"]).freeze()
+def _kernel(text, n, view):
+    return Kernel(text, domain=n, grid=view["grid"])
 
 
 def lines_kernel(config):
@@ -228,10 +228,10 @@ extern "C" __global__ void fm_lines(
     }}
 }}
 '''
-    return KernelBuilder(text, domain=1).freeze()
+    return Kernel(text, domain=1)
 
 
-def rc_kernel(bundles, config, real):
+def rc_kernel(view, config, real):
     """``fm_rc``: one block per unit; on an ``Rc`` unit (module docstring)
     the sediment concentration of each face of its line and the ghost bed
     ``rc_zg`` of its cells."""
@@ -299,11 +299,10 @@ extern "C" __global__ void fm_rc(
     }}
 }}
 '''
-    return (KernelBuilder(text, domain=units * LINE_BLOCK, block=LINE_BLOCK)
-            .compose("grid", bundles["grid"]).freeze())
+    return (Kernel(text, domain=units * LINE_BLOCK, block=LINE_BLOCK, grid=view["grid"]))
 
 
-def rp_kernel(bundles, config, real):
+def rp_kernel(view, config, real):
     """``fm_rp``: one block per unit; on an ``Rp`` unit (module docstring)
     the sediment discharge through its wrap faces and the one added to
     the cells of its edge (``rp_sed``)."""
@@ -361,8 +360,7 @@ extern "C" __global__ void fm_rp(
     }}
 }}
 '''
-    return (KernelBuilder(text, domain=units * LINE_BLOCK, block=LINE_BLOCK)
-            .compose("grid", bundles["grid"]).freeze())
+    return (Kernel(text, domain=units * LINE_BLOCK, block=LINE_BLOCK, grid=view["grid"]))
 
 
 def spirals(config):
@@ -432,7 +430,7 @@ def adapts(config):
     return bool(config["stress_adaptation"])
 
 
-def slope_kernel(bundles, config, real):
+def slope_kernel(view, config, real):
     """``fm_slope``: ``gx``, ``gy`` and, with ``stress_adaptation``,
     ``tau_s`` (module docstring)."""
     nx, _, n, _, _ = _geom(config)
@@ -474,14 +472,14 @@ extern "C" __global__ void fm_slope(const {real}* z, {real}* gx, {real}* gy{args
     gy[i] = fm_minmod({side_z(config, "i", 3)} - z[i], z[i] - {side_z(config, "i", 0)}) / dx;{text_adapt}
 }}
 '''
-    return _kernel(text, n, bundles)
+    return _kernel(text, n, view)
 
 
 def fails(config):
     return bool(config.get("bank_failure", False))
 
 
-def faces_kernel(bundles, config, real):
+def faces_kernel(view, config, real):
     """``fm_faces``: load fluxes, lateral erosion and avalanche of the
     faces (module docstring)."""
     nx, ny, n, _, _ = _geom(config)
@@ -606,10 +604,10 @@ extern "C" __global__ void fm_faces(
     }}
 }}
 '''
-    return _kernel(text, n, bundles)
+    return _kernel(text, n, view)
 
 
-def cell_kernel(bundles, config, real):
+def cell_kernel(view, config, real):
     """``fm_cell``: basal erosion and positivity limits (module
     docstring)."""
     nx, _, n, _, _ = _geom(config)
@@ -679,10 +677,10 @@ extern "C" __global__ void fm_cell(
     eb[i] = ebi;
 }}
 '''
-    return _kernel(text, n, bundles)
+    return _kernel(text, n, view)
 
 
-def scale_kernel(bundles, config, real):
+def scale_kernel(view, config, real):
     """``fm_scale``: the positivity limits on the faces and the boundary
     sums per unit (module docstring)."""
     nx, ny, n, _, _ = _geom(config)
@@ -735,10 +733,10 @@ extern "C" __global__ void fm_scale(
     }}
 }}
 '''
-    return _kernel(text, n, bundles)
+    return _kernel(text, n, view)
 
 
-def update_kernel(bundles, config, real):
+def update_kernel(view, config, real):
     """``fm_update``: load and bed of the step, and c_out (module
     docstring)."""
     nx, _, n, _, _ = _geom(config)
@@ -830,10 +828,10 @@ extern "C" __global__ void fm_update(
     cout[i] = fmin(fmax(co, {c(0)}), {c(1)} - p);
 }}
 '''
-    return _kernel(text, n, bundles)
+    return _kernel(text, n, view)
 
 
-def outlet_bed_kernel(bundles, config, real):
+def outlet_bed_kernel(view, config, real):
     _, _, n, _, _ = _geom(config)
     c = literal(real)
     rock = bool(config["bedrock"])
@@ -854,7 +852,7 @@ extern "C" __global__ void fm_outlet_bed({real}* z{f", const {real}* zb" if rock
     }}
 }}
 '''
-    return _kernel(text, n, bundles)
+    return _kernel(text, n, view)
 
 
 def commit_kernel(config):
@@ -874,29 +872,29 @@ extern "C" __global__ void fm_commit(double* sed_state, const double* clock) {{
     }}
 }}
 '''
-    return KernelBuilder(text, domain=1).freeze()
+    return Kernel(text, domain=1)
 
 
-def step_factory(be, bundles, config):
+def step_factory(be, view, config):
     """The FuswProgram step, then the sediment kernels (module docstring)."""
     real = real_type(config)
-    rb = step_builder(be, bundles, config)
-    rb.step("fm_lines", lines_kernel(config))
+    seq = fusw_step_factory(be, view, config)
+    seq.add("fm_lines", lines_kernel(config))
     if has_rc(config):
-        rb.step("fm_rc", rc_kernel(bundles, config, real))
-    rb.step("fm_slope", slope_kernel(bundles, config, real))
-    rb.step("fm_faces", faces_kernel(bundles, config, real))
-    rb.step("fm_cell", cell_kernel(bundles, config, real))
-    rb.step("fm_scale", scale_kernel(bundles, config, real))
+        seq.add("fm_rc", rc_kernel(view, config, real))
+    seq.add("fm_slope", slope_kernel(view, config, real))
+    seq.add("fm_faces", faces_kernel(view, config, real))
+    seq.add("fm_cell", cell_kernel(view, config, real))
+    seq.add("fm_scale", scale_kernel(view, config, real))
     if has_rp(config):
-        rb.step("fm_rp", rp_kernel(bundles, config, real))
-    rb.step("fm_update", update_kernel(bundles, config, real))
+        seq.add("fm_rp", rp_kernel(view, config, real))
+    seq.add("fm_update", update_kernel(view, config, real))
     if config["outlet_bed"] == "slope":
-        rb.step("fm_outlet_bed", outlet_bed_kernel(bundles, config, real))
-    rb.step("fm_commit", commit_kernel(config))
-    return rb.freeze()
+        seq.add("fm_outlet_bed", outlet_bed_kernel(view, config, real))
+    seq.add("fm_commit", commit_kernel(config))
+    return seq
 
 
-def flow_factory(be, bundles, config):
+def flow_factory(be, view, config):
     """The FuswProgram step alone (bed and load frozen)."""
-    return step_builder(be, bundles, config).freeze()
+    return fusw_step_factory(be, view, config)

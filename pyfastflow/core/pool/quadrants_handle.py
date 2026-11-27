@@ -1,4 +1,7 @@
-"""Quadrants field-backed DataHandle."""
+"""Quadrants field-backed DataHandle.
+
+Author: B.G (11/2026)
+"""
 
 import quadrants as qd
 

@@ -107,9 +107,10 @@ Usage: set ``b`` and ``h`` (or ``release``), ``initialize()``, then
 Author: B.G (11/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 import numpy as np
 
-from pyfastflow.core.context.program import Dim, ProgramBuilder
+from pyfastflow.core.model import Dim, Model
 from pyfastflow.flood.fusw._edges import EDGES, SIDE, parse_edges
 from pyfastflow.flow._program_cupy import _cupy_only
 from pyfastflow.grid import make_grid_group, make_grid_parameters
@@ -129,7 +130,7 @@ def plan_edges(edges, segments, nx, ny):
     plan = parse_edges(edges, segments, nx, ny)
     bad = sorted(set(plan.letters) - set("WOP"))
     if bad:
-        raise ValueError(f"MinVoellmyProgram edges take W, O, P only, got {bad}")
+        raise ArgumentError(f"MinVoellmyProgram edges take W, O, P only, got {bad}")
     return plan
 
 
@@ -137,7 +138,7 @@ def _edge_options(options):
     """Constructor options with ``edges`` / ``segments`` normalised and the
     grid ``boundary`` derived from them."""
     if "boundary" in options:
-        raise ValueError("MinVoellmyProgram: the boundary is set by edges")
+        raise ArgumentError("MinVoellmyProgram: the boundary is set by edges")
     out = dict(options)
     out["edges"] = str(options.get("edges", "WWWW")).upper()
     out["segments"] = tuple((str(s[0]).upper(), int(s[1]), int(s[2]), str(s[3]).upper())
@@ -158,76 +159,75 @@ def open_face_bits(plan):
     return bits
 
 
-def build_minvoellmy_program() -> type:
-    """Build the MinVoellmyProgram class (see the module docstring)."""
-    b = ProgramBuilder("MinVoellmyProgram")
-    b.dim("ny").dim("nx")
-    b.config("ny").config("nx").config("dx", default=1.0)
-    b.config("edges", default="WWWW")
-    b.config("segments", default=())
-    b.config("boundary", choices=BOUNDARIES, default="normal")
-    b.config("precision", choices=tuple(PRECISIONS), default="f32")
-    b.config("rheology", choices=RHEOLOGIES, default="min_voellmy")
-    b.config("pressure", choices=PRESSURES, default="modified")
-    b.config("centripetal", choices=(True, False), default=True)
-    b.config("time_step", choices=TIME_STEPS, default="cfl")
-    b.config("math", choices=MATHS, default="exact")
+def _grid_structure(be, *, boundary, **_):
+    _cupy_only(be)
+    return make_grid_group(be, topology="D4", boundary=boundary, outlet="edge",
+                                 nodata=False)
 
-    shape = (Dim("ny"), Dim("nx"))
-    turbulent = lambda c: c["rheology"] != "coulomb"
-    b.param("mu", "auto", "f32", value=0.25, shape=shape)
-    b.param("xi", "auto", "f32", value=500.0, shape=shape, when=turbulent)
-    b.param("vc", "auto", "f32", value=4.0, shape=shape,
-            when=lambda c: c["rheology"] == "min_voellmy")
-    b.param("hmin", "auto", "f32", value=0.0)
-    b.param("dmin", "auto", "f32", value=0.1,
-            when=lambda c: c["pressure"] == "original")
-    b.param("gravity", "auto", "f32", value=9.81)
-    b.param("cfl", "auto", "f32", value=0.5,
-            when=lambda c: c["time_step"] == "cfl")
-    b.param("dt_max", "auto", "f32", value=1.0)
 
-    real = lambda c: c["precision"]
-    b.data("b", real, shape, role="state", shape_source=True)
-    for name in STATE:
-        b.data(name, real, shape, role="state")
-    for name in ALT:
-        b.data(name, real, shape, role="internal")
-    b.data("stat", "u8", shape, role="state")
-    ntile = lambda c: (tiles(c)[0] * tiles(c)[1],)
-    b.data("flag_a", "u8", ntile, role="internal")
-    b.data("flag_b", "u8", ntile, role="internal")
-    b.data("flag_near", "u8", ntile, role="internal",
-           when=lambda c: c["time_step"] == "cfl")
-    b.data("clock", "f64", (mk.N_CLOCK,), role="internal")
-    b.data("control", "i64", (1,), role="internal")
-    b.data("open_faces", "u8", shape, role="internal", when=outflow)
-    b.data("edge_index", "i32", lambda c: (2 * (int(c["nx"]) + int(c["ny"])),),
-           role="internal", when=outflow)
-    b.data("edge_out", "f64", lambda c: (4 + len(c["segments"]),), role="internal",
-           when=outflow)
+def _grid_parameters(be, pool, *, nx, ny, dx, **_):
+    return make_grid_parameters(be, pool, nx, ny, dx, topology="D4", outlet="edge",
+                                nodata=False)
 
-    def grid_structure(be, *, boundary, **_):
-        _cupy_only(be)
-        return make_grid_group(be, topology="D4", boundary=boundary, outlet="edge",
-                               nodata=False)
 
-    def grid_params(be, pool, *, nx, ny, dx, boundary):
-        del boundary
-        return make_grid_parameters(be, pool, nx, ny, dx, topology="D4", outlet="edge",
-                                    nodata=False)
+class MinVoellmyProgram(Model):
+    """The MinVoellmy rapid-mass-movement model (module docstring)."""
 
-    b.bundle("grid", grid_structure, grid_params, dims=("nx", "ny"),
-             config=("dx", "boundary"))
-    b.add("_pair", mk.pair_factory)
-    b.add("_single", mk.single_factory)
-    b.add("_flags", mk.flags_factory)
-    program = b.freeze()
+    @classmethod
+    def declare(cls, d):
+        super().declare(d)
+        d.dim("ny").dim("nx")
+        d.config("ny").config("nx").config("dx", default=1.0)
+        d.config("edges", default="WWWW")
+        d.config("segments", default=())
+        d.config("boundary", choices=BOUNDARIES, default="normal")
+        d.config("precision", choices=tuple(PRECISIONS), default="f32")
+        d.config("rheology", choices=RHEOLOGIES, default="min_voellmy")
+        d.config("pressure", choices=PRESSURES, default="modified")
+        d.config("centripetal", choices=(True, False), default=True)
+        d.config("time_step", choices=TIME_STEPS, default="cfl")
+        d.config("math", choices=MATHS, default="exact")
 
-    base_init = program.__init__
+        shape = (Dim("ny"), Dim("nx"))
+        d.param("mu", "auto", "f32", value=0.25, shape=shape)
+        d.param("xi", "auto", "f32", value=500.0, shape=shape,
+                when=lambda c: c["rheology"] != "coulomb")
+        d.param("vc", "auto", "f32", value=4.0, shape=shape,
+                when=lambda c: c["rheology"] == "min_voellmy")
+        d.param("hmin", "auto", "f32", value=0.0)
+        d.param("dmin", "auto", "f32", value=0.1,
+                when=lambda c: c["pressure"] == "original")
+        d.param("gravity", "auto", "f32", value=9.81)
+        d.param("cfl", "auto", "f32", value=0.5,
+                when=lambda c: c["time_step"] == "cfl")
+        d.param("dt_max", "auto", "f32", value=1.0)
+
+        real = lambda c: c["precision"]
+        d.data("b", real, shape, role="state", shape_source=True)
+        for name in STATE:
+            d.data(name, real, shape, role="state")
+        for name in ALT:
+            d.data(name, real, shape, role="internal")
+        d.data("stat", "u8", shape, role="state")
+        ntile = lambda c: (tiles(c)[0] * tiles(c)[1],)
+        d.data("flag_a", "u8", ntile, role="internal")
+        d.data("flag_b", "u8", ntile, role="internal")
+        d.data("flag_near", "u8", ntile, role="internal",
+               when=lambda c: c["time_step"] == "cfl")
+        d.data("clock", "f64", (mk.N_CLOCK,), role="internal")
+        d.data("control", "i64", (1,), role="internal")
+        d.data("open_faces", "u8", shape, role="internal", when=outflow)
+        d.data("edge_index", "i32", lambda c: (2 * (int(c["nx"]) + int(c["ny"])),),
+               role="internal", when=outflow)
+        d.data("edge_out", "f64", lambda c: (4 + len(c["segments"]),), role="internal",
+               when=outflow)
+        d.group("grid", _grid_structure, _grid_parameters)
+        d.sequence("_pair", mk.pair_factory)
+        d.sequence("_single", mk.single_factory)
+        d.sequence("_flags", mk.flags_factory)
 
     def __init__(self, be, pool=None, **options):
-        base_init(self, be, pool, **_edge_options(options))
+        super().__init__(be, pool, **_edge_options(options))
         object.__setattr__(self, "_edge_plan",
                            plan_edges(self.edges, self.segments, self.nx, self.ny))
 
@@ -239,7 +239,7 @@ def build_minvoellmy_program() -> type:
             self._handle(name).array.fill(0)
         if self.time_step == "cfl":
             self._handle("flag_near").array.fill(0)
-        if outflow(self._config_values()):
+        if outflow(self._config):
             plan = self._edge_plan
             self._handle("open_faces").from_numpy(open_face_bits(plan))
             self._handle("edge_index").from_numpy(plan.index.astype(np.int32))
@@ -273,40 +273,27 @@ def build_minvoellmy_program() -> type:
         """Volume (m3) out through the open faces of every unit (edge
         letter or segment number); 0 for W / P units."""
         plan = self._edge_plan
-        vol = (self._handle("edge_out").to_numpy() if outflow(self._config_values())
+        vol = (self._handle("edge_out").to_numpy() if outflow(self._config)
                else np.zeros(plan.n_units))
         return {(EDGES[u] if u < 4 else u - 4): float(vol[u]) for u in range(plan.n_units)}
-
-    def _config_values(self):
-        return {"edges": self.edges, "segments": self.segments}
 
     def _clock(self, k):
         return float(self._handle("clock").to_numpy()[k])
 
+    time = property(lambda self: self._clock(mk.C_TIME))
+    dt = property(lambda self: self._clock(mk.C_DT))
+    steps = property(lambda self: int(self._clock(mk.C_STEPS)))
+    outflow = property(lambda self: self._clock(mk.C_OUT))
+    volume = property(lambda self: float(
+        self._handle("h").array.sum(dtype=np.float64)) * self.dx * self.dx)
+
+    @property
     def speed(self):
+        """|v| per cell, (ny, nx)."""
         h = self.h.to_numpy()
         m = np.sqrt(self.uh.to_numpy() ** 2 + self.vh.to_numpy() ** 2
                     + self.wh.to_numpy() ** 2)
         return np.where(h > 0.0, m / np.maximum(h, 1e-10), 0.0)
 
-    program.__init__ = __init__
-    program.initialize = initialize
-    program.release = release
-    program.run = run
-    program.run_until = run_until
-    program.edge_outflow = edge_outflow
-    program._config_values = _config_values
-    program.time = property(lambda self: _clock(self, mk.C_TIME))
-    program.dt = property(lambda self: _clock(self, mk.C_DT))
-    program.steps = property(lambda self: int(_clock(self, mk.C_STEPS)))
-    program.outflow = property(lambda self: _clock(self, mk.C_OUT))
-    program.volume = property(lambda self: float(
-        self._handle("h").array.sum(dtype=np.float64)) * self.dx * self.dx)
-    program.speed = property(speed)
-    return program
 
-
-MinVoellmyProgram = build_minvoellmy_program()
-
-__all__ = ["MinVoellmyProgram", "build_minvoellmy_program", "RHEOLOGIES", "PRESSURES",
-           "TIME_STEPS"]
+__all__ = ["MinVoellmyProgram", "RHEOLOGIES", "PRESSURES", "TIME_STEPS"]

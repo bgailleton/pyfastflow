@@ -36,12 +36,14 @@ the tree (``Quadtree``, ``DynamicQuadtree`` or a flood solver's
 Author: B.G (11/2026)
 """
 
+from pyfastflow.core.context.errors import ArgumentError
 from dataclasses import dataclass
 
 import cupy as cp
 import numpy as np
 
 from ._ops import footprint, footprint_outlets
+from ..core import require_backend
 
 
 def drainage_discharge(be, z, dx, *, rain=0.0, source=None, outlet_mask=None, manning=0.033,
@@ -49,6 +51,7 @@ def drainage_discharge(be, z, dx, *, rain=0.0, source=None, outlet_mask=None, ma
     """Qi (m3/s, device float64 (ny, nx)) of rain (m/s) plus ``source``
     (m3/s per cell) routed once on the bed (module docstring; ``z`` without
     NaN)."""
+    be = require_backend(be)
     from pyfastflow.graphflood import GraphFloodVanilla
 
     z = np.ascontiguousarray(z, dtype=np.float32)
@@ -78,6 +81,7 @@ def flow_distance(be, z, dx, lines, *, outlet_mask=None):
     carved (``SFDFlowProgram``, cordonnier_carve); inf when the path ends at
     an outlet (``outlet_mask``, None: the edges) without one. Pointer
     jumping on the receivers, the line cells as roots."""
+    be = require_backend(be)
     from pyfastflow.flow import SFDFlowProgram
 
     z = np.ascontiguousarray(z, dtype=np.float32)
@@ -117,14 +121,14 @@ def drainage_level_map(z, qi, *, q_line, hand_max, band, max_level, valid=None, 
     import cupyx.scipy.ndimage
 
     if near not in ("hand", "flow", "or", "and"):
-        raise ValueError(f"drainage_level_map: near must be hand | flow | or | and, got {near!r}")
+        raise ArgumentError(f"drainage_level_map: near must be hand | flow | or | and, got {near!r}")
     z = cp.asarray(z, dtype=cp.float64)
     lines = cp.asarray(qi) >= float(q_line)
     valid = None if valid is None else cp.asarray(valid, dtype=bool)
     if valid is not None:
         lines &= valid
     if not bool(lines.any()):
-        raise ValueError(f"drainage_level_map: no cell with Qi >= q_line = {q_line}")
+        raise ArgumentError(f"drainage_level_map: no cell with Qi >= q_line = {q_line}")
     _, idx = cupyx.scipy.ndimage.distance_transform_edt(~lines, return_distances=True,
                                                         return_indices=True)
     by_hand = cp.abs(z - z[idx[0], idx[1]]) <= float(hand_max)
@@ -165,6 +169,7 @@ def drainage_levels(be, z, dx, *, rain=0.0, source=None, outlet_mask=None, q_lin
     cell), ``outlet_mask`` (cells, None: the edges and the no-data
     borders), the level-map settings and the ``manning`` n of the routing.
     Returns a ``DrainageLevels``."""
+    be = require_backend(be)
     z, nodata = footprint(np.asarray(z, dtype=np.float32))
     outlets = None if outlet_mask is None else np.asarray(outlet_mask) != 0
     z_route, route_out = z, outlets

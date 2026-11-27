@@ -1,18 +1,21 @@
-"""Unit 9 Program orchestration contract."""
+"""Unit 9 Model orchestration contract."""
 
 import numpy as np
 import pytest
 import taichi as ti
 
-from pyfastflow.core import Backend, HostBlockBuilder, KernelBuilder
-from pyfastflow.core.context.program import Dim, ProgramBuilder
-from pyfastflow.core.context.slot import ProgramError
+from pyfastflow.core import Backend
+import inspect
+
+from pyfastflow.core.context.errors import DeclarationError, ProgramError
+from pyfastflow.core.pool.base import PoolError
+from pyfastflow.core.model import REQUIRED, Dim, Kernel, Model, Sequence
 from pyfastflow.flow import make_receivers
 from pyfastflow.grid import make_grid_group, make_grid_parameters
 
 
-def _increment(ctx):
-    ctx.counter.set(ctx.counter.read() + 1)
+def _increment(ns):
+    ns.counter.set(ns.counter.read() + 1)
 
 
 def _copy(ctx, src: ti.template(), dst: ti.template()):
@@ -20,91 +23,85 @@ def _copy(ctx, src: ti.template(), dst: ti.template()):
         dst[i] = src[i]
 
 
-def _counter_program():
-    return (
-        ProgramBuilder("CounterProgram")
-        .param("counter", "scalar", "i32", value=0)
-        .add("tick", lambda be, bundles, config: HostBlockBuilder(_increment).freeze(), bind={"counter": "counter"})
-        .freeze()
-    )
+class CounterModel(Model):
+    @classmethod
+    def declare(cls, d):
+        d.param("counter", "scalar", "i32", value=0)
+        d.sequence("tick", lambda be, view, config: Sequence().host("tick", _increment))
+        d.pipeline("run_n_step", ("tick", "tick"))
 
 
-def test_program_rejects_backend_strings_before_allocating():
+def test_model_accepts_a_backend_name():
+    ti.init(arch=ti.cpu)
+    model = CounterModel("taichi")
+    assert model._be is Backend.from_name("taichi")
+    model.close()
     with pytest.raises(TypeError, match="Backend"):
-        _counter_program()("taichi")
+        CounterModel(3)
 
 
-def test_program_host_orchestration_state_and_close():
-    import taichi as ti
-
+def test_model_host_orchestration_state_and_close():
     ti.init(arch=ti.cpu)
-    prog = _counter_program()(Backend.from_name("taichi"))
-    prog.tick(3)
-    assert prog.counter.read() == 3
-    snapshot = prog.state()
-    assert snapshot["schema"] == "CounterProgram" and snapshot["version"] == 1
-    prog.load_state(snapshot)
-    prog.close()
-    prog.close()
+    model = CounterModel(Backend.from_name("taichi"))
+    model.tick(3)
+    assert model.counter.read() == 3
+    snapshot = model.state()
+    assert snapshot["schema"] == "CounterModel" and snapshot["version"] == 2
+    model.counter.set(0)
+    model.load_state(snapshot)
+    assert model.counter.read() == 3
+    model.close()
+    model.close()
     with pytest.raises(ProgramError, match="closed"):
-        prog.counter.read()
+        model.counter.read()
 
 
-def test_program_pipeline_repeats_the_complete_chain():
+def test_model_pipeline_repeats_the_complete_chain():
     ti.init(arch=ti.cpu)
-    P = (
-        ProgramBuilder("PipelineProgram")
-        .param("counter", "scalar", "i32", value=0)
-        .add("tick", lambda be, bundles, config: HostBlockBuilder(_increment).freeze(),
-             bind={"counter": "counter"})
-        .pipeline("run_n_step", ("tick", "tick"))
-        .freeze()
-    )
-    prog = P(Backend.from_name("taichi"))
+    model = CounterModel(Backend.from_name("taichi"))
     try:
-        prog.run_n_step(3)
-        assert prog.counter.read() == 6
+        model.run_n_step(3)
+        assert model.counter.read() == 6
     finally:
-        prog.close()
+        model.close()
+
+
+class ConfiguredDtypeModel(Model):
+    @classmethod
+    def declare(cls, d):
+        d.config("compact", choices=(False, True), default=True)
+        d.data("values", lambda config: "u8" if config["compact"] else "f32", (4,), role="output")
 
 
 @pytest.mark.parametrize("compact, expected", [(True, np.uint8), (False, np.float32)])
-def test_program_data_dtype_can_follow_configuration(compact, expected):
+def test_model_data_dtype_can_follow_configuration(compact, expected):
     ti.init(arch=ti.cpu)
-    P = (
-        ProgramBuilder("ConfiguredDtypeProgram")
-        .config("compact", choices=(False, True), default=True)
-        .data("values", lambda config: "u8" if config["compact"] else "f32",
-              (4,), role="output")
-        .freeze()
-    )
-    prog = P(Backend.from_name("taichi"), compact=compact)
+    model = ConfiguredDtypeModel(Backend.from_name("taichi"), compact=compact)
     try:
-        assert prog.values.dtype == np.dtype(expected)
+        assert model.values.dtype == np.dtype(expected)
     finally:
-        prog.close()
+        model.close()
 
 
-def test_program_auto_parameter_specialises_from_constructor():
+class AutoParameterModel(Model):
+    @classmethod
+    def declare(cls, d):
+        d.dim("ny").dim("nx").config("ny").config("nx")
+        d.param("rate", "auto", "f32", value=0.5, shape=(Dim("ny"), Dim("nx")))
+
+
+def test_model_auto_parameter_specialises_from_constructor():
     ti.init(arch=ti.cpu)
-    P = (
-        ProgramBuilder("AutoParameterProgram")
-        .dim("ny").dim("nx")
-        .config("ny").config("nx")
-        .param("rate", "auto", "f32", value=0.5,
-               shape=(Dim("ny"), Dim("nx")))
-        .freeze()
-    )
-
-    scalar = P(Backend.from_name("taichi"), nx=3, ny=2)
-    constant = P(Backend.from_name("taichi"), nx=3, ny=2, rate=0.25)
+    be = Backend.from_name("taichi")
+    scalar = AutoParameterModel(be, nx=3, ny=2)
+    constant = AutoParameterModel(be, nx=3, ny=2, rate=0.25)
     field_values = np.arange(6, dtype=np.float32).reshape(2, 3)
-    field = P(Backend.from_name("taichi"), nx=3, ny=2, rate=field_values)
+    field = AutoParameterModel(be, nx=3, ny=2, rate=field_values)
     try:
         scalar.rate.set(0.75)
         assert scalar.rate.read() == pytest.approx(0.75)
         assert constant.rate.read() == pytest.approx(0.25)
-        with pytest.raises(ProgramError, match="constant parameter"):
+        with pytest.raises(ProgramError, match="is a const"):
             constant.rate.set(0.5)
         np.testing.assert_array_equal(field.rate.to_numpy(), field_values)
         snapshot = field.state()
@@ -115,83 +112,72 @@ def test_program_auto_parameter_specialises_from_constructor():
         scalar.close(); constant.close(); field.close()
 
 
-def _grid_structure(be, *, nx, ny):
-    return make_grid_group(be, topology="D8", boundary="normal", outlet="edge")
+class ReceiverModel(Model):
+    @classmethod
+    def declare(cls, d):
+        d.dim("ny").dim("nx").config("ny", default=3).config("nx", default=4)
+        d.data("z", "f32", (Dim("ny"), Dim("nx")), role="input")
+        d.data("rec", "i32", (Dim("ny"), Dim("nx")), role="output")
+        d.group("grid", lambda be, **_: make_grid_group(be, topology="D8", boundary="normal", outlet="edge"),
+                lambda be, pool, *, nx, ny, **_: make_grid_parameters(be, pool, nx, ny, 1.0, topology="D8",
+                                                                      outlet="edge"))
+        d.sequence("receivers", lambda be, view, config: make_receivers(
+            be, view["grid"], topology="D8", mode="steepest")["receivers"])
 
 
-def _grid_params(be, pool, *, nx, ny):
-    return make_grid_parameters(be, pool, nx, ny, 1.0, topology="D8", outlet="edge")
-
-
-def test_program_bundle_expands_shared_grid_root():
-    """A shared grid root must bind its redirected canonical leaves too."""
-    import taichi as ti
-
+def test_model_group_resolves_every_grid_leaf():
+    """Every leaf under the part ``grid`` reads the model group's parameters."""
     ti.init(arch=ti.cpu)
-    P = (
-        ProgramBuilder("ReceiverProgram")
-        .dim("ny").dim("nx")
-        .config("ny", default=3).config("nx", default=4)
-        .data("z", "f32", (Dim("ny"), Dim("nx")), role="input")
-        .data("rec", "i32", (Dim("ny"), Dim("nx")), role="output")
-        .bundle("grid", _grid_structure, _grid_params, dims=("nx", "ny"))
-        .add(
-            "receivers",
-            lambda be, bundles, config: make_receivers(be, bundles["grid"], topology="D8", mode="steepest")["receivers"],
-            bind={"grid": "grid", "z": "z", "rec": "rec"},
-        )
-        .freeze()
-    )
-    prog = P(Backend.from_name("taichi"))
-    prog.z.from_numpy(np.arange(12, dtype=np.float32).reshape(3, 4))
-    prog.receivers()
-    assert prog.rec.to_numpy().shape == (3, 4)
-    prog.close()
+    model = ReceiverModel(Backend.from_name("taichi"))
+    z = np.arange(12, dtype=np.float32).reshape(3, 4)
+    model.z.from_numpy(z)
+    model.receivers()
+    rec = model.rec.to_numpy()
+    assert rec.shape == (3, 4)
+    # z = row * 4 + col: cell 5 drains up (slope 4) rather than diagonally
+    # (5 / sqrt(2)); the edge cells are outlets
+    flat = rec.ravel()
+    assert flat[0] == 0 and flat[5] == 1
+    model.close()
 
 
-def test_program_adopt_keeps_foreign_storage_alive():
-    import taichi as ti
+class AdoptModel(Model):
+    @classmethod
+    def declare(cls, d):
+        d.dim("n").config("n", default=4)
+        d.data("z", "f32", (Dim("n"),), flat=False)
 
+
+def test_model_adopt_keeps_foreign_storage_alive():
     ti.init(arch=ti.cpu)
-    P = (
-        ProgramBuilder("AdoptProgram")
-        .dim("n").config("n", default=4)
-        .data("z", "f32", (Dim("n"),), flat=False)
-        .freeze()
-    )
     foreign = ti.field(dtype=ti.f32, shape=(4,))
     foreign.from_numpy(np.arange(4, dtype=np.float32))
-    prog = P(Backend.from_name("taichi"))
-    prog.z.adopt(foreign)
-    assert prog.z.array is foreign
-    prog.close()
+    model = AdoptModel(Backend.from_name("taichi"))
+    model.z.adopt(foreign)
+    assert model.z.array is foreign
+    model.close()
     np.testing.assert_array_equal(foreign.to_numpy(), np.arange(4, dtype=np.float32))
 
 
-def test_program_restores_temp_placeholder_after_run():
-    import taichi as ti
+class TempModel(Model):
+    @classmethod
+    def declare(cls, d):
+        d.dim("n").config("n", default=4)
+        d.data("src", "f32", (Dim("n"),), flat=False)
+        d.data("work", "f32", (Dim("n"),), lifetime="temp", flat=False)
+        d.sequence("copy", lambda be, view, config: Kernel(_copy), alias={"dst": "work"})
 
+
+def test_model_restores_temp_placeholder_after_run():
     ti.init(arch=ti.cpu)
-    P = (
-        ProgramBuilder("TempProgram")
-        .dim("n").config("n", default=4)
-        .data("src", "f32", (Dim("n"),), flat=False)
-        .data("work", "f32", (Dim("n"),), lifetime="temp", flat=False)
-        .add(
-            "copy",
-            lambda be, bundles, config: KernelBuilder(_copy, domain="src").freeze(),
-            bind={"src": "src", "dst": "work"},
-        )
-        .freeze()
-    )
-    prog = P(Backend.from_name("taichi"))
-    prog.src.from_numpy(np.arange(4, dtype=np.float32))
-    prog.copy()
-    state = prog._states["copy"]
-    assert state.compiled.data_at("dst") is state.placeholders[0]
-    assert prog._pool.stats()["in_use"] == 2  # persistent source + reserved placeholder
-    prog.close()
-    assert prog._pool.stats() == {"total": 0, "in_use": 0, "available": 0}
+    model = TempModel(Backend.from_name("taichi"))
+    model.src.from_numpy(np.arange(4, dtype=np.float32))
+    model.copy()
+    state = model._compiled["copy"]
+    assert state.seq.kernels[0].handle("work") is state.placeholders["work"]
+    assert model._pool.stats()["in_use"] == 2  # persistent source + reserved placeholder
+    model.close()
+    assert model._pool.stats() == {"total": 0, "in_use": 0, "available": 0}
 
 
 class _Mesh:
@@ -214,30 +200,190 @@ class _MeshHost:
         return "host"
 
 
-def _mesh_program():
-    from pyfastflow.core import REQUIRED
+class MeshModel(_MeshHost, Model):
+    @classmethod
+    def declare(cls, d):
+        d.dim("n").config("n")
+        d.structure("mesh", _Mesh, options={"size": REQUIRED, "tag": "x"}, dims=lambda m: m.dims)
+        d.param("scale", "auto", "f32", value=2.0)
+        d.data("a", "f32", (Dim("n"),), role="state")
+        d.data("b", "f32", (Dim("n"),), role="state", when=lambda c: c["mesh"].tag == "x")
+        d.transfer("mesh", [("b", "mean"), ("a", lambda p: ("depth", p.mesh.size))])
 
-    b = ProgramBuilder("MeshProgram").dim("n").config("n")
-    b.structure("mesh", _Mesh, options={"size": REQUIRED, "tag": "x"}, dims=lambda m: m.dims)
-    b.param("scale", "auto", "f32", value=2.0)
-    b.data("a", "f32", (Dim("n"),), role="state")
-    b.data("b", "f32", (Dim("n"),), role="state", when=lambda c: c["mesh"].tag == "x")
-    b.transfer("mesh", [("b", "mean"), ("a", lambda p: ("depth", p.mesh.size))])
-    return b.freeze(bases=(_MeshHost,))
 
-
-def test_program_owns_a_structure_and_lists_its_transfers():
+def test_model_owns_a_structure_and_lists_its_transfers():
     ti.init(arch=ti.cpu)
-    P = _mesh_program()
     with pytest.raises(ProgramError, match="required"):
-        P(Backend.from_name("taichi"))
-    prog = P(Backend.from_name("taichi"), size=5)
-    mesh = prog.mesh
-    assert isinstance(mesh, _Mesh) and prog.n == 5 and mesh.tag == "x"
-    assert prog.a == "host" and prog.accessor("a").shape == (5,)
-    assert [rule for _, rule in prog.transfer_fields("mesh")] == ["mean", ("depth", 5)]
-    prog.close()
+        MeshModel(Backend.from_name("taichi"))
+    model = MeshModel(Backend.from_name("taichi"), size=5)
+    mesh = model.mesh
+    assert isinstance(mesh, _Mesh) and model.n == 5 and mesh.tag == "x"
+    assert model.a == "host" and model.accessor("a").shape == (5,)
+    assert [rule for _, rule in model.transfer_fields("mesh")] == ["mean", ("depth", 5)]
+    model.close()
     assert mesh.closed
-    prog = P(Backend.from_name("taichi"), size=3, tag="y")
-    assert [rule for _, rule in prog.transfer_fields("mesh")] == [("depth", 3)]
-    prog.close()
+    model = MeshModel(Backend.from_name("taichi"), size=3, tag="y")
+    assert [rule for _, rule in model.transfer_fields("mesh")] == [("depth", 3)]
+    model.close()
+
+
+def test_model_generated_methods_take_n_and_run_returns_none():
+    ti.init(arch=ti.cpu)
+    model = CounterModel("taichi")
+    try:
+        assert model.tick(n=3) is None
+        assert model.counter.read() == 3
+        assert Model.run(model, "tick", 2) is None
+        assert model.counter.read() == 5
+    finally:
+        model.close()
+
+
+def _read_work(ns):
+    ns["seen"].from_numpy(ns["work"].to_numpy())
+
+
+class TempHostModel(Model):
+    @classmethod
+    def declare(cls, d):
+        d.dim("n").config("n", default=4)
+        d.data("src", "f32", (Dim("n"),), flat=False)
+        d.data("seen", "f32", (Dim("n"),), flat=False)
+        d.data("work", "f32", (Dim("n"),), lifetime="temp", flat=False)
+        d.sequence("copy", lambda be, view, config: Sequence().add("copy", Kernel(_copy), dst="work")
+                   .host("read", _read_work))
+
+
+def test_model_host_step_reads_the_temp_buffer_of_the_run():
+    ti.init(arch=ti.cpu)
+    model = TempHostModel("taichi")
+    try:
+        model.src.from_numpy(np.arange(4, dtype=np.float32) + 7)
+        model.copy()
+        np.testing.assert_array_equal(model.seen.to_numpy(), np.arange(4, dtype=np.float32) + 7)
+        # between runs the kernels hold a one-element placeholder
+        assert tuple(model._temps["work"].shape) == (1,)
+    finally:
+        model.close()
+
+
+def test_model_runnable_hiding_an_attribute_raises():
+    with pytest.raises(DeclarationError, match="would hide"):
+        class Shadow(Model):
+            @classmethod
+            def declare(cls, d):
+                d.sequence("close", lambda be, view, config: Sequence().host("x", _increment))
+
+
+class DimArgModel(Model):
+    @classmethod
+    def declare(cls, d):
+        d.dim("n")
+        d.data("a", "f32", (Dim("n"),))
+
+
+def test_model_dim_is_a_constructor_argument():
+    ti.init(arch=ti.cpu)
+    model = DimArgModel("taichi", n=3)
+    try:
+        assert model.n == 3 and model.a.shape == (3,)
+    finally:
+        model.close()
+
+
+def test_model_describe_and_signature():
+    text = AutoParameterModel.describe()
+    assert "param rate: auto f32" in text and "dims: ny, nx" in text
+    sig = inspect.signature(AutoParameterModel)
+    assert list(sig.parameters) == ["be", "pool", "graph_unroll", "ny", "nx", "rate"]
+    assert sig.parameters["nx"].default is inspect.Parameter.empty
+    assert sig.parameters["rate"].default == 0.5
+
+
+def _bump_k(ctx, a: ti.template()):
+    for i in a:
+        a[i] = a[i] + ctx.STEP.get(0)
+
+
+class LoopModel(Model):
+    @classmethod
+    def declare(cls, d):
+        d.dim("n").config("n", default=4)
+        d.param("step", "scalar", "f32", value=1.0)
+        d.data("a", "f32", (Dim("n"),), flat=False)
+        d.sequence("bump", lambda be, view, config: Sequence().loop(
+            "outer", Sequence().loop("inner", Sequence().add("k", Kernel(_bump_k)), 3), 2))
+        d.sequence("once", lambda be, view, config: Kernel(_bump_k))
+        d.pipeline("both", ("once", "bump"))
+
+
+def test_model_trip_counts_by_loop_path_and_resolutions():
+    ti.init(arch=ti.cpu)
+    model = LoopModel("taichi")
+    try:
+        model.bump()
+        assert model.last_trip_counts("bump") == {"outer.inner": (3, 3), "outer": (2,)}
+        np.testing.assert_array_equal(model.a.to_numpy(), np.full(4, 6, np.float32))
+        model.both()
+        assert model.last_trip_counts("both") == {"bump.outer.inner": (3, 3), "bump.outer": (2,)}
+        res = model.resolved("bump")["outer.inner.k"]
+        assert res["STEP"].key == "step" and res["STEP"].rules == ("lower-case STEP -> step",)
+        assert res["STEP"].kind == "scalar f32" and res["a"].kind == "data f32"
+    finally:
+        model.close()
+
+
+def test_model_close_raises_what_failed_after_closing_everything():
+    ti.init(arch=ti.cpu)
+    model = DimArgModel("taichi", n=3)
+    model._pool.release_data(model._data["a"])
+    with pytest.raises(PoolError, match="already available"):
+        model.close()
+    assert model._closed and not model._data
+
+
+class _StatefulMesh(_Mesh):
+    def __init__(self, be, pool, *, size, tag):
+        super().__init__(be, pool, size=size, tag=tag)
+        self.leaves = [1, 2]
+
+    def state(self):
+        return {"leaves": list(self.leaves)}
+
+    def load_state(self, payload):
+        self.leaves = list(payload["leaves"])
+
+
+class StatefulMeshModel(Model):
+    loaded = 0
+
+    @classmethod
+    def declare(cls, d):
+        d.dim("n").config("n")
+        d.structure("mesh", _StatefulMesh, options={"size": REQUIRED, "tag": "x"}, dims=lambda m: m.dims)
+        d.data("a", "f32", (Dim("n"),))
+
+    def _structures_loaded(self):
+        self.loaded += 1
+
+
+def test_model_state_saves_and_restores_structures():
+    ti.init(arch=ti.cpu)
+    model = StatefulMeshModel("taichi", size=3)
+    try:
+        model.a.from_numpy(np.arange(3, dtype=np.float32))
+        snapshot = model.state()
+        assert snapshot["structures"] == {"mesh": {"leaves": [1, 2]}}
+        model.mesh.leaves = [9]
+        model.a.from_numpy(np.zeros(3, dtype=np.float32))
+        model.load_state(snapshot)
+        assert model.mesh.leaves == [1, 2] and model.loaded == 1
+        np.testing.assert_array_equal(model.a.to_numpy(), np.arange(3, dtype=np.float32))
+    finally:
+        model.close()
+    plain = MeshModel("taichi", size=2)
+    try:
+        with pytest.raises(ProgramError, match="has no state"):
+            plain.state()
+    finally:
+        plain.close()

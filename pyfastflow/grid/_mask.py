@@ -1,8 +1,8 @@
-"""Public access to optional grid-owned masks in a Program."""
+"""Public access to optional grid-owned masks in a model."""
 
 import numpy as np
 
-from pyfastflow.core.context.slot import ProgramError
+from pyfastflow.core.context.errors import ProgramError
 
 
 class GridMaskAccessor:

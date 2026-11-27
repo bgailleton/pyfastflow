@@ -1,4 +1,7 @@
-"""Quadrants Parameter implementation."""
+"""Quadrants Parameter implementation.
+
+Author: B.G (11/2026)
+"""
 
 import quadrants as qd
 
