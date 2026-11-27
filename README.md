@@ -80,36 +80,12 @@ The high-level choices currently exposed by `SFDFlowProgram` are:
 `reconstruct_epsilon` constructs the acyclic receiver forest itself, so it is
 used without the preceding `flow.route()` call.
 
-For Perlin terrain and zero-copy composition between two Programs, run:
+SFD and MFD accumulation on a Perlin DEM, depressions left in place and
+resolved, in one figure (settings at the top of the script):
 
 ```bash
-python examples/flow_acc_sfd_lm_program.py
+python examples/flow/flow_accumulation.py
 ```
-
-Algorithm selection is available directly from the command line:
-
-```bash
-python examples/flow_acc_sfd_lm_program.py \
-    --local-minima cordonnier_jump \
-    --accumulation rake_compress \
-    --no-plot
-```
-
-See [`examples/flow_acc_sfd_lm_program.py`](./examples/flow_acc_sfd_lm_program.py)
-for the full example, including explicit cleanup without a context manager.
-
-The CuPy `MFDFlowProgram` packages persistent Kahn accumulation with raw,
-reconstructed-surface, or rank-gated Cordonnier topology. A complete zero-copy
-Perlin → MFD → multishade composition is runnable with:
-
-```bash
-python examples/flow_acc_mfd_lm_program.py
-```
-
-Use `--local-minima none` to retain raw-surface sinks, or
-`--local-minima reconstruct_epsilon` to use filling and flat resolution. The
-example selects `hillshade` or four-direction `multishade` through the
-standalone `HillshadeProgram`.
 
 MFD Programs use max-normalized `uint8` routing scores by default. Pass
 `quantized_weight=False` when constructing either `MFDFlowProgram` or
@@ -229,9 +205,9 @@ The normal lifecycle is:
 
 Model authors who want configuration, dispatch, and ownership handled as one
 unit can define a reusable class with `ProgramBuilder`. Complete backend-level
-examples live under [`examples/core`](./examples/core), and a fully authored
+examples live under [`examples/archive/core`](./examples/archive/core), and a fully authored
 Program is shown in
-[`examples/core/program/sfd_drainage.py`](./examples/core/program/sfd_drainage.py).
+[`examples/archive/core/program/sfd_drainage.py`](./examples/archive/core/program/sfd_drainage.py).
 
 Parameters declared with mode `"auto"` specialise per Program instance. If
 omitted they are mutable device scalars; a scalar constructor value becomes a
@@ -288,15 +264,20 @@ The v1-style core and feature factories are the active implementation. Ready-mad
 
 Useful starting points:
 
-- [`examples/flow_acc_sfd_lm_program.py`](./examples/flow_acc_sfd_lm_program.py):
-  high-level Perlin → routing → local minima → accumulation;
-- [`examples/flow_acc_sfd_lm.py`](./examples/flow_acc_sfd_lm.py): the same type
-  of pipeline assembled directly from feature factories;
-- [`examples/flow_acc_sfd_lm_raw_cupy.py`](./examples/flow_acc_sfd_lm_raw_cupy.py)
-  and
-  [`examples/flow_acc_sfd_lm_raw_quadrants.py`](./examples/flow_acc_sfd_lm_raw_quadrants.py):
-  hard-coded baselines for measuring the cost of the machinery;
-- [`examples/graphflood`](./examples/graphflood): GraphFlood program examples.
+- [`examples/flow`](./examples/flow): SFD and MFD flow accumulation, on
+  the raster and on a quadtree or Voronoi mesh;
+- [`examples/lem`](./examples/lem): GOLEM landscape evolution and Salève
+  analytical terrain;
+- [`examples/flood`](./examples/flood): GraphFlood (vanilla, relaxation,
+  particles, steady state on a quadtree or Voronoi mesh), FullSWOF and local
+  inertia on rain and on a point inflow, on the raster, an adaptive quadtree
+  and a Voronoi grid, and the FullSWOF steady state by active tiles, all on
+  the Green River DEM;
+- [`examples/noise`](./examples/noise): Perlin noise over frequency and
+  persistence;
+- [`examples/landslide`](./examples/landslide): MinVoellmy (Hergarten
+  2024) landslide runout on a synthetic half valley;
+- [`examples/archive`](./examples/archive): earlier examples and benchmarks.
 
 ## License and authors
 
