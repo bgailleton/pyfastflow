@@ -44,7 +44,8 @@ default, a parameter value). Declarations on ``d``:
     group recipe ``g``, ``view.param(n)`` / ``view.data(n)`` /
     ``view.group_params(g)`` owned values; ``config`` includes the dims.
     The model gets a method ``name(n=1)`` running it ``n`` times. A
-    sequence compiles once per model. A host step of it reading a temp
+    sequence compiles once per model; ``compile()`` compiles every active
+    one at once, their cupy modules built together. A host step of it reading a temp
     data (``ns[name]``) gets the buffer of the current run.
 ``d.pipeline(name, steps)``
     The declared sequences and pipelines ``steps`` (names) run in order, as
@@ -94,7 +95,7 @@ import numpy as np
 from ..context.backends import _ForeignDataHandle, require_backend
 from ..context.dtypes import NP_TYPES
 from ..context.errors import DeclarationError, ProgramError
-from .compile import Namespace
+from .compile import CompileError, Namespace
 from .recipe import Group, Helper, Kernel
 from .sequence import CompiledSequence, Sequence, _rebase, compile_sequence
 
@@ -916,7 +917,7 @@ class Model:
             return self._config[on] in cases and self.runnable_active(cases[self._config[on]])
         raise ProgramError(f"unknown runnable {name!r}")
 
-    def _sequence(self, name):
+    def _sequence(self, name, wait=True):
         self._allocated_or_raise()
         state = self._compiled.get(name)
         if state is not None:
@@ -928,11 +929,11 @@ class Model:
             on, cases = dispatch
             if self._config[on] not in cases:
                 raise ProgramError(f"dispatch {name!r}: no case for {on}={self._config[on]!r}")
-            state = self._compiled[name] = self._sequence(cases[self._config[on]])
+            state = self._compiled[name] = self._sequence(cases[self._config[on]], wait)
             return state
         steps = self._decl._pipelines.get(name)
         if steps is not None:
-            parts = [self._sequence(s) for s in steps]
+            parts = [self._sequence(s, wait) for s in steps]
             kernels = list({id(k): k for p in parts for k in p.seq.kernels}.values())
             entries = [e for s, p in zip(steps, parts) for e in _rebase(p.seq._entries, (s,))]
             seq = CompiledSequence(entries, kernels, self._be)
@@ -948,7 +949,7 @@ class Model:
         used, before = set(), set(self._temps)
         ns = Namespace(_Values(self, used), {g: p for g, (_, p) in self._groups.items()}, alias)
         try:
-            seq = compile_sequence(recipe, self._be, ns)
+            seq = compile_sequence(recipe, self._be, ns, wait)
         except BaseException:
             for n in set(self._temps) - before:
                 self._pool.release_data(self._temps.pop(n))
@@ -1018,10 +1019,24 @@ class Model:
             self._restore_temps(state, temps)
 
     def compile(self):
-        """Compile every runnable active in this configuration now."""
-        for name in (*self._decl._sequences, *self._decl._order):
-            if self.runnable_active(name):
-                self._sequence(name)
+        """Compile every runnable active in this configuration now, their
+        cupy modules built together; a runnable that failed to build is
+        dropped and the first failure raised."""
+        names = [n for n in (*self._decl._sequences, *self._decl._order) if self.runnable_active(n)]
+        for name in names:
+            self._sequence(name, wait=False)
+        failed = []
+        for name in names:
+            try:
+                self._compiled[name].seq.wait()
+            except CompileError as exc:
+                failed.append((name, exc))
+        for name, _ in failed:  # a pipeline or dispatch shares the kernels of its sequences
+            state = self._compiled.pop(name)
+            if name in self._decl._sequences:
+                state.seq.close()
+        if failed:
+            raise failed[0][1]
 
     def set_extent(self, name, count):
         """Set run-time extent ``name`` in every compiled sequence and those compiled later."""

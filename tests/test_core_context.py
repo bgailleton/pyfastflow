@@ -2,7 +2,7 @@
 Tier 2: the recipe -> namespace -> compile machinery, every layer on every
 backend present.
 
-Eight checks, each parametrized over taichi/quadrants/cupy:
+Checks parametrized over taichi/quadrants/cupy:
 
   test_kernel_param_modes  one Kernel reading a const, a scalar and a field
                            parameter plus two data arguments; the same recipe
@@ -25,9 +25,27 @@ Eight checks, each parametrized over taichi/quadrants/cupy:
                            group raises; trace / resolved() / requirements
                            report renames, groups, aliases, lower-case and
                            .handle.
-  test_closed_kernel_refuses_launch_and_frees_its_source
-                           close() frees the cupy source slot; launching a
-                           closed kernel raises.
+  test_closed_kernel_refuses_launch
+                           launching a closed kernel raises.
+  test_loop_check_every    `until` read after every `check_every`
+                           iterations, eager and through captured graphs.
+  test_segments_between_host_steps_match_eager
+                           launches between host steps, eager and as
+                           captured segment graphs, give the same counts.
+  test_lower_case_fallback_is_ambiguous_when_both_exist
+                           a name whose spelling and lower case are both
+                           values raises.
+
+cupy only:
+
+  test_cupy_helper_text_is_one_device_function
+                           a Helper text that is not one __device__
+                           function (plus __constant__ declarations) raises.
+  test_cupy_background_build
+                           wait=False returns before the module is built;
+                           the first launch waits; a build failure is a
+                           CompileError naming the kernel, at wait(), at
+                           launch, or at compile with wait=True.
 
 Author: B.G (11/2026)
 """
@@ -422,4 +440,104 @@ def test_closed_kernel_refuses_launch(backend):
     run.close()
     with pytest.raises(CompileError, match="after close"):
         kernel()
+    pool.clear_all(force=True)
+
+
+def _bump(backend, name="CNT"):
+    """A one-thread kernel adding 1 to the scalar ``name``."""
+    if _closure(backend):
+        def bump_tmpl(ctx):
+            ctx.CNT.set_node(0, ctx.CNT.get(0) + 1)
+        return Kernel(bump_tmpl, domain=1, block=1)
+    t = f"pf{new_uid()}"
+    return Kernel(f"""
+extern "C" __global__ void {t}_bump() {{
+    int cur = $ctx.CNT.get(0)$;
+    $ctx.CNT.set_node(0, cur + 1)$;
+}}
+""", domain=1, block=1)
+
+
+@pytest.mark.parametrize("graphs", [False, True])
+def test_loop_check_every(backend, graphs):
+    bk, pool, Param, dt, T = _env(backend)
+    cnt = Param("CNT", dtype="i32", mode="scalar", value=0, pool=pool)
+    body = Sequence().add("bump", _bump(backend))
+    seq = (Sequence()
+           .loop("early", body, 10, until=lambda ns: int(ns.CNT.read()) >= 3, check_every=4)
+           .loop("full", body, 10, until=lambda ns: False, check_every=4))
+    compiled = compile_sequence(seq, bk, Namespace({"CNT": cnt}))
+    if graphs:
+        compiled.run(1, unroll=4)  # each block of iterations one captured graph on cupy
+    else:
+        compiled()
+    # 'early' runs 4 iterations before its first check, 'full' blocks of 4, 4 and 2
+    assert compiled.last_trip_counts == {"early": (4,), "full": (10,)}
+    assert int(cnt.read()) == 14
+    with pytest.raises(Exception, match="check_every"):
+        Sequence().loop("bad", body, 10, check_every=0)
+    compiled.close()
+    pool.clear_all(force=True)
+
+
+def test_segments_between_host_steps_match_eager(backend):
+    bk, pool, Param, dt, T = _env(backend)
+    cnt = Param("CNT", dtype="i32", mode="scalar", value=0, pool=pool)
+    seen = []
+    k = _bump(backend)
+    seq = (Sequence().add("a", k).add("b", k).add("c", k)
+           .host("read", lambda ns: seen.append(int(ns.CNT.read())))
+           .add("d", k).add("e", k))
+    compiled = compile_sequence(seq, bk, Namespace({"CNT": cnt}))
+    assert not compiled.device_only
+    compiled()                     # eager
+    compiled.run(2, unroll=4)      # segments as captured graphs on cupy
+    assert seen == [3, 8, 13] and int(cnt.read()) == 15
+    compiled.close()
+    pool.clear_all(force=True)
+
+
+def test_lower_case_fallback_is_ambiguous_when_both_exist(backend):
+    bk, pool, Param, dt, T = _env(backend)
+    upper = Param("K", dtype="i32", mode="scalar", value=1, pool=pool)
+    lower = Param("k", dtype="i32", mode="scalar", value=2, pool=pool)
+    ns = Namespace({"K": upper, "k": lower})
+    with pytest.raises(CompileError, match="ambiguous"):
+        ns.param("K")
+    assert Namespace({"k": lower}).param("K") is lower
+    pool.clear_all(force=True)
+
+
+def test_cupy_helper_text_is_one_device_function():
+    for text in ("float f(float x) { return x; }",
+                 "__device__ float f(float x) { return x; }\n__device__ float g(float x) { return x; }",
+                 "__device__ float f(float x) { return x; "):
+        with pytest.raises(RecipeError, match="Helper"):
+            Helper(text)
+    Helper("__constant__ float W[2] = {1.0f, 2.0f};\n__device__ float f(int i) { return W[i]; }")
+
+
+def test_cupy_background_build():
+    if not _available("cupy"):
+        pytest.skip("cupy not available")
+    bk, pool, Param, dt, T = _env("cupy")
+    t = f"pf{new_uid()}"
+    arr = pool.get_data(dt["f32"], (4,))
+    arr.from_numpy(np.zeros(4, dtype=np.float32))
+    good = Kernel(f'extern "C" __global__ void {t}_ok(float* arr) {{ arr[threadIdx.x] = 2.0f; }}',
+                  domain=4, block=4)
+    bad = Kernel(f'extern "C" __global__ void {t}_bad(float* arr) {{ arr[0] = ; }}', domain=1, block=1)
+    run = compile_sequence(good, bk, Namespace({"arr": arr}), wait=False)
+    run()                                         # the first launch waits for the build
+    assert np.array_equal(arr.to_numpy(), np.full(4, 2.0, dtype=np.float32))
+    pending = compile_sequence(bad, bk, Namespace({"arr": arr}), wait=False)
+    with pytest.raises(CompileError, match=f"{t}_bad"):
+        pending.wait()
+    with pytest.raises(CompileError, match=f"{t}_bad"):
+        pending()
+    pending.close()
+    with pytest.raises(CompileError, match=f"{t}_bad"):
+        compile_sequence(bad, bk, Namespace({"arr": arr}))
+    assert arr._bound_by == 1                     # the failed compile released its holds
+    run.close()
     pool.clear_all(force=True)

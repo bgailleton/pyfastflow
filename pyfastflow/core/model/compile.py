@@ -20,8 +20,8 @@ than resolving in ``values``).
 went through; ``CompiledKernel.resolved()`` lists them for every name the
 kernel reads.
 
-``compile_kernel(kernel, be, ns)`` returns a ``CompiledKernel``; every
-parameter and data argument it resolves must belong to ``be``. On cupy,
+``compile_kernel(kernel, be, ns, wait=True)`` returns a ``CompiledKernel``;
+every parameter and data argument it resolves must belong to ``be``. On cupy,
 the kernel's ``__global__`` text and the ``__device__`` text of every part
 it reaches (named ``pf_<path>``, emitted callee first) become one module,
 the scalar and field parameters a ``pf_params_t`` struct of pointers
@@ -29,7 +29,12 @@ the scalar and field parameters a ``pf_params_t`` struct of pointers
 argument and passes to every ``pf_<path>`` function (and to every other
 ``__device__`` function of the text that reads it or calls one that does),
 consts literals; the
-module holds no pointer, so kernels of the same text share one module. On
+module holds no pointer, so kernels of the same text share one module. The
+module is built (NVRTC, then the driver's PTX compilation) on a thread pool
+shared by the process; ``CompiledKernel.wait()`` waits for it and raises a
+``CompileError`` naming the kernel when it failed. ``wait=False`` returns
+before that, so that several kernels build at once; the first launch waits.
+On
 Taichi / Quadrants,
 ``ctx`` becomes a tree of device views and compiled helper functions
 injected into the template's globals.
@@ -47,9 +52,11 @@ Author: B.G (11/2026)
 import ast
 import copy
 import linecache
+import os
 import re
 import weakref
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 
 from ...core.pool.base import DataHandle
 from ..context.bk import make_closure_bk
@@ -197,9 +204,10 @@ def _unhold(held, args):
 class CompiledKernel:
     """A launchable kernel (module docstring)."""
 
-    def __init__(self, name, launch, args, held, *, block=None, size=None, extent=None):
+    def __init__(self, name, launch, args, held, *, block=None, size=None, extent=None, ready=None):
         self.name = name
         self._launch = launch
+        self._ready = ready                    # waits for a module built in the background
         self._args = [list(a) for a in args]   # [key, handle, dtype]
         self._held = list(held)                # Parameters
         self._block = block
@@ -217,6 +225,11 @@ class CompiledKernel:
     def keys(self):
         """The keys of its data arguments, in order."""
         return tuple(a[0] for a in self._args)
+
+    def wait(self):
+        """Wait until the kernel's module is built; ``CompileError`` when it failed."""
+        if self._ready is not None:
+            self._ready()
 
     def swap(self, key, handle):
         """Re-point every data argument of ``key``; False when there is none."""
@@ -363,8 +376,9 @@ def _data(kernel, ns):
     return args
 
 
-def compile_kernel(kernel, be, ns):
-    """Compile ``kernel`` on ``be`` against the namespace ``ns`` (module docstring)."""
+def compile_kernel(kernel, be, ns, wait=True):
+    """Compile ``kernel`` on ``be`` against the namespace ``ns``; with
+    ``wait`` false, a cupy module may still be building (module docstring)."""
     label = getattr(kernel.template, "__name__", None) or "kernel"
     _check_groups(kernel, ns, (), label)
     _check_backend(kernel, ns, be, label)
@@ -375,6 +389,8 @@ def compile_kernel(kernel, be, ns):
     else:
         compiled = _compile_cupy(kernel, ns)
     compiled._resolved = resolved
+    if wait:
+        compiled.wait()
     return compiled
 
 
@@ -550,6 +566,16 @@ class _Unit:
         return name
 
 
+_BUILDER = []
+
+
+def _builder():
+    """The thread pool building cupy modules, one per process."""
+    if not _BUILDER:
+        _BUILDER.append(ThreadPoolExecutor(max_workers=os.cpu_count() or 1, thread_name_prefix="pf-build"))
+    return _BUILDER[0]
+
+
 def _compile_cupy(kernel, ns):
     import cupy as cp
 
@@ -580,8 +606,22 @@ def _compile_cupy(kernel, ns):
     source = "\n".join([_param_block_source(unit.registry, unit.index)]
                        + [unit.device[n] for n in unit.order] + [body])
     source = _thread_params(source, PARAMS_REF, PARAMS_NAME, set(unit.order))
-    raw = cp.RawModule(code=source).get_function(entry)
     record = _param_record(unit.registry, unit.index)
+    device = cp.cuda.Device().id
+
+    def build():
+        with cp.cuda.Device(device):
+            return cp.RawModule(code=source).get_function(entry)
+
+    future, built = _builder().submit(build), []
+
+    def ready():
+        if not built:
+            try:
+                built.append(future.result())
+            except Exception as exc:  # noqa: BLE001 - any NVRTC / driver failure
+                raise CompileError(f"{entry}: {type(exc).__name__}: {exc}") from exc
+        return built[0]
 
     domain = kernel.domain
     size = extent = None
@@ -597,10 +637,10 @@ def _compile_cupy(kernel, ns):
         raise CompileError(f"{entry}: a cupy kernel needs domain= a data argument, an int or an Extent")
 
     def launch(*args, grid, block):
-        return raw(grid, block, (*args, record))
+        return (built[0] if built else ready())(grid, block, (*args, record))
 
     return CompiledKernel(entry, launch, _data(kernel, ns), unit.held.values(),
-                          block=kernel.block or DEFAULT_BLOCK, size=size, extent=extent)
+                          block=kernel.block or DEFAULT_BLOCK, size=size, extent=extent, ready=ready)
 
 
 # ---------------------------------------------------------------- closure

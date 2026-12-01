@@ -20,7 +20,9 @@
     the one that satisfied it: meant for a body that changes nothing once
     converged.
 
-``compile_sequence(seq, be, ns)`` gives a ``CompiledSequence``. Calling it
+``compile_sequence(seq, be, ns, wait=True)`` gives a ``CompiledSequence``
+(its cupy modules built at once on a thread pool; with ``wait`` false it
+returns before they are, ``wait()`` waits, the first launch too). Calling it
 runs every step once; ``run(n, unroll)`` runs it ``n`` times. A sequence of
 kernel launches only (no host step, no loop) runs on a backend with graphs
 (cupy) through captured graphs of ``count`` consecutive runs, ``count`` the
@@ -146,7 +148,7 @@ def _flatten(seq, ns, be, out, kernels, cache):
         kind, name = step[0], step[1]
         if kind == "kernel":
             try:
-                k = compile_kernel(step[2], be, ns.view(step[3]))
+                k = compile_kernel(step[2], be, ns.view(step[3]), wait=False)
             except CompileError as exc:
                 raise CompileError(f"step {name!r}: {exc}") from None
             kernels.append(k)
@@ -342,6 +344,11 @@ class CompiledSequence:
             replay()
             n -= count
 
+    def wait(self):
+        """Wait until every kernel's module is built (``CompiledKernel.wait``)."""
+        for k in self._kernels:
+            k.wait()
+
     def close(self):
         self._graphs.clear()
 
@@ -360,8 +367,9 @@ class CompiledSequence:
         return f"CompiledSequence(kernels={[k.name for k in self._kernels]})"
 
 
-def compile_sequence(recipe, be, ns):
-    """Compile a ``Sequence`` (or one ``Kernel``) on ``be`` against ``ns``."""
+def compile_sequence(recipe, be, ns, wait=True):
+    """Compile a ``Sequence`` (or one ``Kernel``) on ``be`` against ``ns``;
+    with ``wait`` false, cupy modules may still be building (``wait()``)."""
     if isinstance(recipe, Kernel):
         recipe = Sequence().add("kernel", recipe)
     if not isinstance(recipe, Sequence) or not recipe.steps:
@@ -369,6 +377,9 @@ def compile_sequence(recipe, be, ns):
     entries, kernels = [], []
     try:
         _flatten(recipe, ns, be, entries, kernels, {})
+        if wait:
+            for k in kernels:
+                k.wait()
     except BaseException:
         for k in kernels:
             k.close()

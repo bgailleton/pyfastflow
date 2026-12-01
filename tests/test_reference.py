@@ -6,8 +6,9 @@ runs a few steps and returns its state arrays. The check compares:
   - the state arrays, bit for bit when ``RUNS`` runs of the case at write
     time agreed bit for bit, otherwise within ``10 x`` the largest
     difference seen between those runs (atomics, the GraphFlood Qi accumulation;
-    an array of ``ATOMIC_FED`` takes at least the tolerance of the array it
-    is computed from); not at
+    an array of ``ATOMIC`` within at least ``ATOMIC_REL`` times its largest
+    magnitude, an array of ``ATOMIC_FED`` within at least the tolerance of
+    the array it is computed from); not at
     all when the runs gave different shapes (a refinement following a
     nondeterministic state);
   - on cupy, the multiset of compiled CUDA sources, each normalized before
@@ -382,6 +383,11 @@ CASES = {f"cupy/{k}": ("cupy", f) for k, f in CUPY_CASES.items()}
 # atomics: written with at least that array's tolerance, since the runs at
 # write time can agree on them by chance.
 ATOMIC_FED = {"cupy/golem_sed": {"z": "sediment_thickness"}}
+# Arrays summed with float atomics (the persistent MFD accumulation), whose
+# runs at write time can agree by chance: written with a tolerance of at
+# least ATOMIC_REL times their largest magnitude.
+ATOMIC = {"cupy/mfd_carve": ("drainage",), "cupy/mfd_fill": ("drainage",)}
+ATOMIC_REL = 1.0e-5
 
 
 # ------------------------------------------------------------------ machinery
@@ -453,6 +459,9 @@ def write(keys=None):
                            for other, _ in runs[1:])
                 tol[name] = 0.0 if diff == 0.0 else 10.0 * diff
             arrays[f"{key}/{name}"] = a
+        for name in ATOMIC.get(key, ()):
+            if tol.get(name) is not None:
+                tol[name] = max(tol[name], ATOMIC_REL * float(np.nanmax(np.abs(state[name]), initial=0.0)))
         for name, source in ATOMIC_FED.get(key, {}).items():
             if tol.get(name) is not None and tol.get(source):
                 tol[name] = max(tol[name], tol[source])

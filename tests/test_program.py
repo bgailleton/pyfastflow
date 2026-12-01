@@ -387,3 +387,68 @@ def test_model_state_saves_and_restores_structures():
             plain.state()
     finally:
         plain.close()
+
+
+class ConditionalModel(Model):
+    @classmethod
+    def declare(cls, d):
+        d.config("extra", choices=(False, True), default=False)
+        d.param("counter", "scalar", "i32", value=0)
+        d.sequence("tick", lambda be, view, config: Sequence().host("tick", _increment))
+        d.sequence("bonus", lambda be, view, config: Sequence().host("bonus", _increment),
+                   when=lambda config: config["extra"])
+        d.pipeline("both", ("tick", "bonus"))
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_model_sequence_when(extra):
+    ti.init(arch=ti.cpu)
+    model = ConditionalModel("taichi", extra=extra)
+    try:
+        assert model.runnable_active("tick")
+        assert model.runnable_active("bonus") is extra and model.runnable_active("both") is extra
+        model.compile()
+        assert ("bonus" in model._compiled) is extra and ("both" in model._compiled) is extra
+        if extra:
+            model.both()
+            assert model.counter.read() == 2
+        else:
+            with pytest.raises(ProgramError, match="inactive"):
+                model.bonus()
+            with pytest.raises(ProgramError, match="inactive"):
+                model.both()
+        assert "sequence bonus() conditional" in ConditionalModel.describe()
+    finally:
+        model.close()
+
+
+_CUPY_OK = 'extern "C" __global__ void pf_test_ok(float* a) { a[threadIdx.x] += 1.0f; }'
+_CUPY_BAD = 'extern "C" __global__ void pf_test_bad(float* a) { a[0] = ; }'
+
+
+class BuildFailureModel(Model):
+    @classmethod
+    def declare(cls, d):
+        d.data("a", "f32", (4,), role="output")
+        d.sequence("good", lambda be, view, config: Kernel(_CUPY_OK, domain=4, block=4))
+        d.sequence("broken", lambda be, view, config: Kernel(_CUPY_BAD, domain=1, block=1))
+        d.pipeline("both", ("good", "broken"))
+
+
+def test_model_compile_drops_what_failed_to_build():
+    cp = pytest.importorskip("cupy")
+    if cp.cuda.runtime.getDeviceCount() == 0:
+        pytest.skip("no CUDA device")
+    from pyfastflow.core.model import CompileError
+    model = BuildFailureModel("cupy")
+    try:
+        with pytest.raises(CompileError, match="pf_test_bad"):
+            model.compile()
+        assert set(model._compiled) == {"good"}
+        model.a.from_numpy(np.zeros(4, dtype=np.float32))
+        model.good()
+        assert np.array_equal(model.a.to_numpy(), np.ones(4, dtype=np.float32))
+        with pytest.raises(CompileError, match="pf_test_bad"):
+            model.broken()
+    finally:
+        model.close()
