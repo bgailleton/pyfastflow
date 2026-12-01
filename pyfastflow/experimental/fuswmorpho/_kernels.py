@@ -129,6 +129,11 @@ One step is the FuswProgram step (``pyfastflow.flood.fusw``) followed by:
   - ``fm_commit`` (one thread): the out / in sums to the last step and,
     times dt, to the cumulative volumes.
 
+With ``sediment_model="excess_only"`` (``excess_only``): ``fm_faces``
+writes no lateral or avalanche term (0) and the drift D is 0 (V = u);
+``fm_cell`` takes eb = E(tau), tau the bed shear stress alone (no
+gravity term, no cos(beta)).
+
 Sediment amounts are solid volumes per unit area (m), except the
 avalanche (bed). ``morpho_factor`` multiplies the bed changes only (the
 load evolves in real time): sediment is conserved at 1.
@@ -368,6 +373,12 @@ def spirals(config):
     return config.get("secondary_flow", "none") != "none"
 
 
+def excess_only(config):
+    """``sediment_model="excess_only"``: basal excess-stress erosion, the
+    load at the water velocity, no lateral or slope process."""
+    return config.get("sediment_model", "generic") == "excess_only"
+
+
 def spiral_text(config, real, cell, vx, vy):
     """Text computing the secondary-flow load velocity (``fm_spiral``) of
     ``cell`` into ``vx`` / ``vy`` (0 when dry or of fixed bed)."""
@@ -381,8 +392,10 @@ def spiral_text(config, real, cell, vx, vy):
 def drift_text(config, real, cell, vx, vy):
     """Device text: ``vx``, ``vy`` = the drift D of the load of ``cell``
     against the water, f_b V_s - f_b G cos(beta) grad z (module docstring;
-    0 when dry or of fixed bed)."""
+    0 when dry or of fixed bed; 0 with ``excess_only``)."""
     c = literal(real)
+    if excess_only(config):
+        return f"{real} {vx} = {c(0)}, {vy} = {c(0)};"
     sec = ""
     if spirals(config):
         sec = f'''
@@ -513,6 +526,39 @@ def faces_kernel(view, config, real):
             {real} ex = fabs(dr) - {mu_text(real, "hh")} * dx{" - stand" if bank else ""};
             if (ex > {c(0)}) av = (dr > {c(0)} ? {c(0.5)} : {c(-0.5)}) * wav * ex * dx;''' \
         if bool(config["avalanche"]) else ""
+    between = "" if excess_only(config) else f'''        if (!{fixed(config, "a")} && !{fixed(config, "i")}) {{
+            {real} za = z[a] + {zoff(config, real, "i", "a")};
+            {real} zaf = za + {c(0.5)} * (xf ? gx[a] : gy[a]) * dx;
+            {real} zif = z[i] - {c(0.5)} * (xf ? gx[i] : gy[i]) * dx;
+            {real} jump = zaf - zif, aj = fabs(jump);
+            bool ah = jump > {c(0)};
+            int H = ah ? a : i, L = ah ? i : a;
+            if (aj > {c(0)} && h[L] > he) {{
+                {real} eta = (ah ? z[i] : za) + h[L];
+                if (h[H] > he) eta = fmax(eta, (ah ? za : z[i]) + h[H]);
+                {real} jw = fmin(fmax(eta - (ah ? zif : zaf), {c(0)}), aj);
+                if (jw > {c(0)}) {{
+                    {real} sp2 = u[L] * u[L] + v[L] * v[L];
+                    {real} sp = sqrt(sp2);
+                    {real} tl = sp > {c(0)}
+                        ? fm_tau(h[L], sp2, ({real})$ctx.FRICTION.get(L)$, rho, g)
+                          * fabs(xf ? v[L] : u[L]) / sp
+                        : {c(0)};
+                    {real} s = aj / dx;
+                    {real} cb = {c(1)} / sqrt({c(1)} + s * s);
+                    {real} tc = ({real})$ctx.TAU_C.get(H)$;
+                    {real} gr = tc / {mu_text(real, "H")} * s * cb;
+                    {real} r = ({real})$ctx.LATERAL_FACTOR.get(H)$
+                        * fm_entrain(sqrt(tl * tl + gr * gr) / cb, h[L], sp, tc,
+                                     ({real})$ctx.ENTRAINMENT_RATE.get(H)$,
+                                     ({real})$ctx.ENTRAINMENT_EXPONENT.get(H)$);
+                    lat = ah ? r * jw : -r * jw;
+                }}
+            }}
+            {real} dr = za - z[i];
+{failure}{avalanche}{slope}
+        }}
+'''
     text = prelude(config, real) + f'''
 extern "C" __global__ void fm_faces(
         const {real}* h, const {real}* u, const {real}* v, const {real}* z,
@@ -554,39 +600,7 @@ extern "C" __global__ void fm_faces(
         {real} q = (xf ? {fx}[f] : {fy}[f]) + qd;
         {real} fs = q * cout[q > {c(0)} ? a : i];
         {real} lat = {c(0)}, av = {c(0)};
-        if (!{fixed(config, "a")} && !{fixed(config, "i")}) {{
-            {real} za = z[a] + {zoff(config, real, "i", "a")};
-            {real} zaf = za + {c(0.5)} * (xf ? gx[a] : gy[a]) * dx;
-            {real} zif = z[i] - {c(0.5)} * (xf ? gx[i] : gy[i]) * dx;
-            {real} jump = zaf - zif, aj = fabs(jump);
-            bool ah = jump > {c(0)};
-            int H = ah ? a : i, L = ah ? i : a;
-            if (aj > {c(0)} && h[L] > he) {{
-                {real} eta = (ah ? z[i] : za) + h[L];
-                if (h[H] > he) eta = fmax(eta, (ah ? za : z[i]) + h[H]);
-                {real} jw = fmin(fmax(eta - (ah ? zif : zaf), {c(0)}), aj);
-                if (jw > {c(0)}) {{
-                    {real} sp2 = u[L] * u[L] + v[L] * v[L];
-                    {real} sp = sqrt(sp2);
-                    {real} tl = sp > {c(0)}
-                        ? fm_tau(h[L], sp2, ({real})$ctx.FRICTION.get(L)$, rho, g)
-                          * fabs(xf ? v[L] : u[L]) / sp
-                        : {c(0)};
-                    {real} s = aj / dx;
-                    {real} cb = {c(1)} / sqrt({c(1)} + s * s);
-                    {real} tc = ({real})$ctx.TAU_C.get(H)$;
-                    {real} gr = tc / {mu_text(real, "H")} * s * cb;
-                    {real} r = ({real})$ctx.LATERAL_FACTOR.get(H)$
-                        * fm_entrain(sqrt(tl * tl + gr * gr) / cb, h[L], sp, tc,
-                                     ({real})$ctx.ENTRAINMENT_RATE.get(H)$,
-                                     ({real})$ctx.ENTRAINMENT_EXPONENT.get(H)$);
-                    lat = ah ? r * jw : -r * jw;
-                }}
-            }}
-            {real} dr = za - z[i];
-{failure}{avalanche}{slope}
-        }}
-        if (xf) {{ fsx[f] = fs; dsx[f] = qd; lx[f] = lat; avx[f] = av; }}
+{between}        if (xf) {{ fsx[f] = fs; dsx[f] = qd; lx[f] = lat; avx[f] = av; }}
         else {{ fsy[f] = fs; dsy[f] = qd; ly[f] = lat; avy[f] = av; }}
     }}
     for (int k = 0; k < 4; ++k) {{
@@ -628,6 +642,22 @@ def cell_kernel(view, config, real):
         rb[i] = r;
         ebi *= r;
     }}''' if rock else ""
+    basal = f'''        ebi = fm_entrain(tau, h[i], sqrt(sp2), ({real})$ctx.TAU_C.get(i)$,
+                         ({real})$ctx.ENTRAINMENT_RATE.get(i)$,
+                         ({real})$ctx.ENTRAINMENT_EXPONENT.get(i)$);
+''' if excess_only(config) else f'''        {spiral_text(config, real, "i", "svx", "svy") if spirals(config) else f"{real} svx = {c(0)}, svy = {c(0)};"}
+        {real} bx = u[i] + svx, by = v[i] + svy;
+        {real} bs = sqrt(bx * bx + by * by);
+        {real} gxi = gx[i], gyi = gy[i];
+        {real} cb = {c(1)} / sqrt({c(1)} + gxi * gxi + gyi * gyi);
+        {real} tc = ({real})$ctx.TAU_C.get(i)$;
+        {real} gw = -tc / {mu_text(real, "i")} * cb;
+        {real} fx_ = (bs > {c(0)} ? tau * bx / bs : {c(0)}) + gw * gxi;
+        {real} fy_ = (bs > {c(0)} ? tau * by / bs : {c(0)}) + gw * gyi;
+        ebi = fm_entrain(sqrt(fx_ * fx_ + fy_ * fy_) / cb, h[i], sqrt(sp2), tc,
+                         ({real})$ctx.ENTRAINMENT_RATE.get(i)$,
+                         ({real})$ctx.ENTRAINMENT_EXPONENT.get(i)$) / cb;
+'''
     text = prelude(config, real) + f'''
 extern "C" __global__ void fm_cell(
         const {real}* h, const {real}* u, const {real}* v, const {real}* hc,
@@ -656,19 +686,7 @@ extern "C" __global__ void fm_cell(
         {real} rho = ({real})$ctx.RHO.get(0)$, g = ({real})$ctx.GRAVITY.get(0)$;
         {real} sp2 = u[i] * u[i] + v[i] * v[i];
         {real} tau = {"tau_s[i]; (void)rho; (void)g" if adapts(config) else f"fm_tau(h[i], sp2, ({real})$ctx.FRICTION.get(i)$, rho, g)"};
-        {spiral_text(config, real, "i", "svx", "svy") if spirals(config) else f"{real} svx = {c(0)}, svy = {c(0)};"}
-        {real} bx = u[i] + svx, by = v[i] + svy;
-        {real} bs = sqrt(bx * bx + by * by);
-        {real} gxi = gx[i], gyi = gy[i];
-        {real} cb = {c(1)} / sqrt({c(1)} + gxi * gxi + gyi * gyi);
-        {real} tc = ({real})$ctx.TAU_C.get(i)$;
-        {real} gw = -tc / {mu_text(real, "i")} * cb;
-        {real} fx_ = (bs > {c(0)} ? tau * bx / bs : {c(0)}) + gw * gxi;
-        {real} fy_ = (bs > {c(0)} ? tau * by / bs : {c(0)}) + gw * gyi;
-        ebi = fm_entrain(sqrt(fx_ * fx_ + fy_ * fy_) / cb, h[i], sqrt(sp2), tc,
-                         ({real})$ctx.ENTRAINMENT_RATE.get(i)$,
-                         ({real})$ctx.ENTRAINMENT_EXPONENT.get(i)$) / cb;
-    }}
+{basal}    }}
     {real} out = (fmax(-fsx[fxw], {c(0)}) + fmax(fsx[e], {c(0)}) + fmax(-fsy[fyn], {c(0)})
                   + fmax(fsy[so], {c(0)})) / dx;
     {real} kx = wet && fr_

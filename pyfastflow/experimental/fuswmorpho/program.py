@@ -93,7 +93,16 @@ on, or exchange with their bed like any cell), ``entrainment_law``
 (excess), ``deposition_law`` (settling), ``stress_adaptation``,
 ``slope_flux`` (False | True, above), ``avalanche`` (True | False: beds
 steeper than mu across a face collapse, wet or dry), ``bank_failure``
-(False | True, above).
+(False | True, above), ``sediment_model`` (generic | excess_only, below).
+
+``sediment_model="excess_only"`` keeps the basal exchange alone: erosion
+E(tau) of the bed shear stress tau alone (no gravity on the grains, no
+cos(beta) of the plane), the load at the water velocity (V = u, no drift),
+deposition as above, no lateral erosion; it needs ``avalanche``,
+``bank_failure``, ``slope_flux``, ``stress_adaptation`` off and
+``secondary_flow="none"`` (``ArgumentError`` otherwise).
+``friction_angle``, ``lateral_factor`` and ``spiral_weight`` are then
+unused. The concentration leaving a cell keeps its steady path profile.
 
 Parameters (f32): ``tau_c`` (Pa), ``entrainment_rate`` (m/s, E at twice
 tau_c), ``entrainment_exponent``, ``settling_velocity`` (m/s),
@@ -182,6 +191,7 @@ class FuswMorphoProgram(FuswHost, Model):
         d.config("slope_flux", choices=(False, True), default=False)
         d.config("avalanche", choices=(False, True), default=True)
         d.config("bank_failure", choices=(False, True), default=False)
+        d.config("sediment_model", choices=("generic", "excess_only"), default="generic")
         for name, value in PARAMS.items():
             if name in PER_CELL:
                 d.param(name, "auto", "f32", value=value, shape=SHAPE)
@@ -218,6 +228,13 @@ class FuswMorphoProgram(FuswHost, Model):
             raise ArgumentError("FuswMorphoProgram: tiles not available (the sediment kernels run on every cell)")
         if options.get("time_stepping", "global") != "global":
             raise ArgumentError("FuswMorphoProgram: time_stepping must be global (the bed evolves in real time)")
+        if options.get("sediment_model", "generic") == "excess_only":
+            on = [k for k, default in (("avalanche", True), ("bank_failure", False), ("slope_flux", False),
+                                       ("stress_adaptation", False)) if options.get(k, default)]
+            if options.get("secondary_flow", "none") != "none":
+                on.append("secondary_flow")
+            if on:
+                raise ArgumentError(f"FuswMorphoProgram: sediment_model='excess_only' needs {', '.join(on)} off")
         super().__init__(be, pool, **options)
         opts = []
         for lt in self._edge_plan.letters:

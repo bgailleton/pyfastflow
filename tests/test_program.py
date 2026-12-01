@@ -394,6 +394,7 @@ class ConditionalModel(Model):
     def declare(cls, d):
         d.config("extra", choices=(False, True), default=False)
         d.param("counter", "scalar", "i32", value=0)
+        d.param("gain", "scalar", "f32", value=1.0, when=lambda config: config["extra"])
         d.sequence("tick", lambda be, view, config: Sequence().host("tick", _increment))
         d.sequence("bonus", lambda be, view, config: Sequence().host("bonus", _increment),
                    when=lambda config: config["extra"])
@@ -406,6 +407,7 @@ def test_model_sequence_when(extra):
     model = ConditionalModel("taichi", extra=extra)
     try:
         assert model.runnable_active("tick")
+        assert model.parameter_names() == (("counter", "gain") if extra else ("counter",))
         assert model.runnable_active("bonus") is extra and model.runnable_active("both") is extra
         model.compile()
         assert ("bonus" in model._compiled) is extra and ("both" in model._compiled) is extra

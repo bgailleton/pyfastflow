@@ -71,7 +71,8 @@ parameters. ``model.config`` is the read-only mapping of the configs (dims
 included), ``model.handle(name)`` the DataHandle of a persistent data,
 ``model.read_array(name)`` a numpy copy of a field parameter or data in its
 host shape (also for ``role="internal"`` data). Parameters and public persistent data are attributes (unless
-the class defines that name; ``accessor(name)`` then) with ``set`` /
+the class defines that name; ``accessor(name)`` then; ``parameter_names()``
+the active ones, in declaration order) with ``set`` /
 ``read`` (const, scalar) and ``from_numpy`` / ``to_numpy`` / ``array`` /
 ``shape`` / ``dtype`` / ``adopt`` (arrays); dims and configs read as
 attributes. Storage is allocated once every dim is known.
@@ -1055,6 +1056,11 @@ class Model:
         if s is not None and s.role != "internal":
             return _Accessor(self, name, "data")
         raise ProgramError(f"no active parameter or public data {name!r}")
+
+    def parameter_names(self):
+        """Names of the parameters active in this configuration (their
+        ``when`` true), in declaration order."""
+        return tuple(self._pspecs)
 
     def get(self, name):
         """The public member ``name`` (accessor, dim, config or runnable)."""
