@@ -10,24 +10,16 @@ import cupy as cp
 import numpy as np
 
 from .contract import ContractError
-from .errors import ArgumentError
-from .parameter import MODES, Parameter
+from .dtypes import CTYPES, np_dtype
+from .parameter import Parameter
 
-_KERNEL_NAME_RE = re.compile(r"__global__\s+void\s+(\w+)\s*\(")
+_KERNEL_NAME_RE = re.compile(r"__global__\s+void\s+(?:__launch_bounds__\s*\([^()]*\)\s*)?(\w+)\s*\(")
 # the return type is one-or-more tokens, matched non-greedily so the LAST one
 # before the parameter list is the function name - `__device__ unsigned int f(`
 # names f, not int.
 _DEVICE_NAME_RE = re.compile(r"__device__\s+(?:[\w:\*&]+\s+)+?(\w+)\s*\(")
-_KERNEL_SIG_RE = re.compile(r"(__global__\s+void\s+\w+\s*\()(.*?)(\))", re.S)
 
-_CTYPE = {
-    np.dtype(np.float32): "float",
-    np.dtype(np.float64): "double",
-    np.dtype(np.int32): "int",
-    np.dtype(np.int64): "long long",
-    np.dtype(np.uint8): "unsigned char",
-    np.dtype(np.uint32): "unsigned int",
-}
+_CTYPE = CTYPES
 
 
 def _ctype(dtype) -> str:
@@ -83,6 +75,70 @@ def _extract_name(pattern: re.Pattern, template: str, kind: str) -> str:
     return match.group(1)
 
 
+def _closing(text: str, open_: int, pair: str = "()") -> int:
+    """
+    The index of the bracket closing ``text[open_]`` (``pair`` the opening
+    and closing characters), -1 when it is not closed.
+
+    """
+    depth = 0
+    for k in range(open_, len(text)):
+        depth += text[k] == pair[0]
+        depth -= text[k] == pair[1]
+        if depth == 0:
+            return k
+    return -1
+
+
+def _kernel_signature(text: str):
+    """
+    ``(name, open, close)`` of the first ``__global__`` function of ``text``
+    (an optional ``__launch_bounds__(...)`` before its name): its name and
+    the indices of the parentheses around its parameter list; None without
+    one.
+
+    """
+    m = _KERNEL_NAME_RE.search(text)
+    if m is None:
+        return None
+    close = _closing(text, m.end() - 1)
+    if close == -1:
+        raise ContractError(f"__global__ {m.group(1)}: unbalanced parameter list")
+    return m.group(1), m.end() - 1, close
+
+
+_HELPER_TOP_LEVEL = re.compile(r"(#\s*\w+|\b(?:struct|class|union|enum|typedef|using|namespace|template)\b)")
+
+
+def _helper_text_problem(text: str):
+    """
+    Why a cupy helper template is not one ``__device__`` function plus
+    ``__constant__`` declarations (the symbols the compile renames per part
+    path), or None. A second function, a type, a macro or any other
+    top-level declaration would be emitted again for each path the helper
+    is reached under.
+
+    """
+    names = _DEVICE_NAME_RE.findall(text)
+    if len(names) != 1:
+        return f"defines {len(names)} __device__ functions {names}, expected one"
+    m = _DEVICE_NAME_RE.search(text)
+    close = _closing(text, text.index("(", m.end(1)))
+    brace = text.find("{", close)
+    end = _closing(text, brace, "{}") if brace != -1 else -1
+    if end == -1:
+        return f"{names[0]}: no balanced function body"
+    rest = text[:m.start()] + text[end + 1:]
+    rest = re.sub(r"__constant__[^;]*;", "", rest)
+    rest = re.sub(r"//[^\n]*|/\*.*?\*/", "", rest, flags=re.S)
+    extra = _HELPER_TOP_LEVEL.search(rest)
+    if extra is not None:
+        return f"{names[0]}: top-level {extra.group(1)!r} besides the function and __constant__ declarations"
+    if rest.strip():
+        return f"{names[0]}: top-level text besides the function and __constant__ declarations: {rest.strip()[:60]!r}"
+    return None
+
+
 def _split_args(argstr: str) -> list[str]:
     """
     Split a call-argument string on top-level commas (respecting nesting).
@@ -107,7 +163,7 @@ def _split_args(argstr: str) -> list[str]:
 def _insert_locals(body: str, local_ptrs: dict[int, dict], local_index: dict[int, int]) -> str:
     """
     Prepend one `__restrict__` local per pointer `body` itself references,
-    reading through the module's `pf_params` constant block, right after the
+    read from the function's `pf_params` argument, right after the
     function's opening brace.
 
     Declared `const` unless this body writes that parameter anywhere - kept
@@ -127,8 +183,8 @@ def _insert_locals(body: str, local_ptrs: dict[int, dict], local_index: dict[int
     # A CUDA source template may place reusable ``__device__`` helpers before
     # its entry kernel.  Parameters referenced by the entry kernel must be
     # declared in that kernel's scope, not in the first helper body.
-    kernel = re.search(r"__global__\s+void\s+\w+\s*\([^)]*\)\s*\{", body, re.S)
-    idx = body.find("{", kernel.start()) if kernel is not None else body.find("{")
+    kernel = _kernel_signature(body)
+    idx = body.find("{", kernel[2]) if kernel is not None else body.find("{")
     if idx == -1:
         raise ContractError("could not find a function body to insert parameter locals into")
     decls = "".join(
@@ -147,188 +203,70 @@ def _argname_for(local_idx: int) -> str:
     return f"p_{local_idx}"
 
 
+PARAMS_TYPE = "pf_params_t"
+PARAMS_NAME = "pf_params"
+PARAMS_ARG = f"const __grid_constant__ {PARAMS_TYPE} {PARAMS_NAME}"
+"""The kernel parameter carrying the unit's parameter pointers."""
+PARAMS_REF = f"const {PARAMS_TYPE}& {PARAMS_NAME}"
+"""The first parameter of every ``pf_<path>`` device function."""
+
+
+def _sorted_entries(registry: dict[int, dict], local_index: dict[int, int]) -> list:
+    """``(member name, entry)`` of the registry by local index, ascending."""
+    return [(_argname_for(local_index[uid]), e) for uid, e in sorted(registry.items(), key=lambda kv: local_index[kv[0]])]
+
+
 def _param_block_source(registry: dict[int, dict], local_index: dict[int, int]) -> str:
     """
-    The `pf_params_t` struct and its `__constant__` instance for one
-    compilation unit's pointer registry - empty when the unit reaches no
-    scalar/field Parameter, so a unit with only consts and bare helpers emits
-    no block at all.
+    The `pf_params_t` struct of one compilation unit: one pointer member
+    `p_<k>` per scalar/field Parameter the unit reaches, or the single member
+    `pf_unused` when it reaches none. The entry kernel takes it by value as
+    its last parameter (`PARAMS_ARG`) and passes it by reference to every
+    `pf_<path>` device function (`PARAMS_REF`), so a compiled module holds no
+    pointer and one module serves every kernel compiled from the same text.
 
-    Member order is by local index, ascending - i.e. first-encounter order
-    during this compile's traversal (see ``core.model.compile``'s ``_Unit.pointer``), not by
-    uid. This is what keeps the struct's text (and therefore the whole
-    generated source) independent of the process-global uid values, so an
-    unrelated allocation upstream that shifts every uid does not change this
-    text. _upload_param_block writes pointers in the same order.
+    Member order is by local index, ascending - first-encounter order during
+    this compile's traversal (``core.model.compile``'s ``_Unit.pointer``),
+    not by uid, so the struct's text (and the whole generated source) does
+    not depend on the process-global uid values. `_param_record` packs the
+    pointers in the same order.
 
     """
-    if not registry:
-        return ""
+    entries = _sorted_entries(registry, local_index)
     members = "".join(
-        f"    {'' if e['write'] else 'const '}{e['ctype']}* {_argname_for(local_index[uid])};\n"
-        for uid, e in sorted(registry.items(), key=lambda kv: local_index[kv[0]])
-    )
-    return f"struct pf_params_t {{\n{members}}};\n__constant__ pf_params_t pf_params;\n"
+        f"    {'' if e['write'] else 'const '}{e['ctype']}* {name};\n" for name, e in entries
+    ) or "    unsigned long long pf_unused;\n"
+    return f"struct {PARAMS_TYPE} {{\n{members}}};\n"
 
 
-def _upload_param_block(module: "cp.RawModule", registry: dict[int, dict], local_index: dict[int, int]) -> None:
+def _param_record(registry: dict[int, dict], local_index: dict[int, int]) -> np.void:
     """
-    Copy the current pointer for every registered Parameter into the module's
-    `pf_params` constant block, in the same local-index order the struct was
-    emitted in (see _param_block_source).
-
-    Runs once per compile(), synchronously - safe as an ordinary host->device
-    copy anywhere a kernel launch would be.
+    The `pf_params_t` value of one compiled kernel: the device address of
+    every registered Parameter's storage, in the member order of
+    `_param_block_source`, as a numpy record passed as the kernel's last
+    argument.
 
     """
-    if not registry:
-        return
-    global_ptr = module.get_global("pf_params")
-    ptrs = np.array(
-        [e["array"].data.ptr for _, e in sorted(registry.items(), key=lambda kv: local_index[kv[0]])],
-        dtype=np.uint64,
-    )
-    view = cp.ndarray(ptrs.shape, dtype=np.uint64, memptr=global_ptr)
-    view.set(ptrs)
+    entries = _sorted_entries(registry, local_index)
+    if not entries:
+        return np.zeros((), dtype=[("pf_unused", np.uint64)])[()]
+    dtype = [(name, np.uint64) for name, _ in entries]
+    return np.array(tuple(e["array"].data.ptr for _, e in entries), dtype=dtype)[()]
 
 
 class CupyParameter(Parameter):
     """
     Parameter backed by a const python value or a pooled CupyDataHandle.
 
-    dtypes are numpy dtypes throughout, so they need no translation. There is
-    no device_view() either: a parameter reaches device code when the span
-    parser substitutes it into the source.
+    Its backend dtype is the numpy dtype of its tag. There is no
+    device_view(): a parameter reaches device code when the span parser
+    substitutes it into the source.
 
     """
 
     _BACKEND_NAME = "cupy"
+    _SCALAR_INDEX = Ellipsis
 
-    def __init__(self, name: str, *, dtype: str, mode: str, value, pool, shape: tuple = ()):
-        """
-        Declare and initialize one parameter. "scalar"/"field" modes allocate
-        pooled storage immediately via `pool`; "const" stays a plain python
-        value, expanded to its CUDA literal wherever a `$...$` span reads it.
-
-        Parameters
-        ----------
-        name : str
-        dtype : str
-            Short dtype tag (``"f32"``, ``"i32"``, ...).
-        mode : str
-            "const", "scalar" or "field".
-        value : Any
-            Initial value.
-        pool : DataPool
-            Backing store for "scalar"/"field" modes.
-        shape : tuple, optional
-            Field storage shape. Field parameters require a non-empty shape.
-        """
-        if mode not in MODES:
-            raise ArgumentError(f"{name}: mode must be one of {sorted(MODES)}, got {mode!r}")
-        if not isinstance(dtype, str):
-            raise TypeError(f"{name}: dtype must be a short tag string, got {type(dtype).__name__}")
-        try:
-            backend_dtype = {
-                "i32": np.dtype(np.int32), "i64": np.dtype(np.int64),
-                "f32": np.dtype(np.float32), "f64": np.dtype(np.float64),
-                "u8": np.dtype(np.uint8), "u32": np.dtype(np.uint32),
-            }[dtype]
-        except KeyError as exc:
-            raise ArgumentError(f"{name}: unknown dtype tag {dtype!r}") from exc
-        shape = tuple(shape)
-
-        super().__init__()
-        self.name = name
-        self.dtype = dtype
-        self.backend_dtype = backend_dtype
-        self.mode = mode
-        self._pool = pool
-        self._const_value: Any = None
-        self._handle = None
-
-        if mode == "scalar":
-            self._handle = pool.get_data(dtype, ())
-        elif mode == "field":
-            if not shape:
-                raise ArgumentError(f"{name}: field mode requires shape=(...)")
-            self._handle = pool.get_data(dtype, shape)
-
-        self._store(value)
-
-    def _host_value(self):
-        """
-        The python value for const mode, the backing CupyDataHandle otherwise.
-
-        """
-        return self._const_value if self.mode == "const" else self._handle
-
-    def set(self, value) -> None:
-        """
-        Overwrite the whole value: a device write for scalar, a full
-        host->device copy for field. const is immutable - see Parameter.set.
-
-        """
-        if self.mode == "const":
-            from .errors import ParameterError
-            raise ParameterError(
-                f"{self.name}: const parameter is immutable; make a new Parameter and "
-                f"compile again against it"
-            )
-        self._store(value)
-
-    def _store(self, value) -> None:
-        """
-        Write `value` according to the mode, with no immutability check - the
-        one path that may set a const, used by __init__ to place its initial
-        value.
-
-        """
-        if self.mode == "const":
-            self._const_value = self.backend_dtype.type(value).item()
-        elif self.mode == "scalar":
-            self._handle.array[...] = value
-        else:  # field
-            arr = np.asarray(value, dtype=self.backend_dtype).reshape(-1)
-            self._handle.from_numpy(arr)
-
-    def set_node(self, node, value) -> None:
-        """
-        Host-side single-cell write. scalar ignores node; const is read-only.
-
-        """
-        if self.mode == "const":
-            from .errors import ParameterError
-            raise ParameterError(f"{self.name}: const parameter is read-only")
-        if self.mode == "scalar":
-            self._handle.array[...] = value
-        else:  # field
-            self._handle.array[node] = value
-
-    def read(self):
-        """
-        Host-side scalar read - see Parameter.read for the contract. dtypes
-        are numpy dtypes already here, so no translation is needed.
-
-        """
-        if self.mode == "const":
-            return self._const_value
-        if self.mode == "field":
-            from .errors import ParameterError
-            raise ParameterError(
-                f"{self.name}: read() is for scalar/const only; a field is not meant to be "
-                f"read back to the host as a whole"
-            )
-        return self.backend_dtype.type(self._handle.array.get()).item()
-
-    def destroy(self) -> None:
-        """
-        Return any pooled storage to the pool. const mode owns none, so this
-        is a no-op there. Raises ParameterError while a bound object still holds
-        this Parameter (see Parameter._assert_unbound).
-
-        """
-        self._assert_unbound("destroy")
-        if self._handle is not None:
-            self._pool.release_data(self._handle)
-            self._handle = None
+    @classmethod
+    def _backend_dtype(cls, tag: str):
+        return np_dtype(tag)

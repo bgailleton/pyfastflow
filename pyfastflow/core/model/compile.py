@@ -5,7 +5,7 @@ resolve in. A parameter ``X`` read by a node whose enclosing parts (from the
 kernel down) include one named like a group ``g`` with ``X`` among its
 values resolves to ``groups[g][X]`` (the innermost such part wins);
 otherwise ``alias.get(X, X)`` then its lower case are looked up in
-``values``; ``X.handle`` is the storage of the parameter ``X`` resolves to
+``values`` (a ``CompileError`` when both are values); ``X.handle`` is the storage of the parameter ``X`` resolves to
 (renames of ``X`` apply). Data arguments resolve the same way, without groups. A
 parameter must resolve to a ``Parameter``, a data argument to a
 ``DataHandle``. ``ns.view(rename)`` is the same namespace with some names
@@ -24,8 +24,13 @@ kernel reads.
 parameter and data argument it resolves must belong to ``be``. On cupy,
 the kernel's ``__global__`` text and the ``__device__`` text of every part
 it reaches (named ``pf_<path>``, emitted callee first) become one module,
-the scalar and field parameters a ``pf_params`` constant block of pointers
-(``p_<k>`` in order of first use), consts literals. On Taichi / Quadrants,
+the scalar and field parameters a ``pf_params_t`` struct of pointers
+(``p_<k>`` in order of first use) that the kernel takes by value as its last
+argument and passes to every ``pf_<path>`` function (and to every other
+``__device__`` function of the text that reads it or calls one that does),
+consts literals; the
+module holds no pointer, so kernels of the same text share one module. On
+Taichi / Quadrants,
 ``ctx`` becomes a tree of device views and compiled helper functions
 injected into the template's globals.
 
@@ -33,8 +38,8 @@ A ``CompiledKernel`` holds its data handles by key (the name each argument
 resolved to): ``swap(key, handle)`` re-points every argument of that key
 without recompiling. ``set_extent(name, count)`` sets a run-time extent.
 Calling it launches once (a closed one raises). ``close()`` releases what
-it holds; a Parameter or handle held by an open compiled kernel cannot be
-destroyed or released.
+it holds, as does the collection of a kernel never closed; a Parameter or
+handle held by an open compiled kernel cannot be destroyed or released.
 
 Author: B.G (11/2026)
 """
@@ -124,6 +129,9 @@ class Namespace:
         return key, value, rules + more
 
     def _value(self, name, scope=()):
+        if name != name.lower() and name in self.values and name.lower() in self.values:
+            raise CompileError(f"{name!r} is ambiguous: both {name!r} and {name.lower()!r} are values"
+                               + (f" (read under {'.'.join(scope)})" if scope else ""))
         for cand in (name, name.lower()):
             if cand in self.values:
                 return cand, self.values[cand], ((f"lower-case {name} -> {cand}",) if cand != name else ())
@@ -164,9 +172,26 @@ Resolution = namedtuple("Resolution", "key rules kind")
 """How one name a kernel reads resolved (``CompiledKernel.resolved``)."""
 
 
+_SWAPS = [0]
+"""Count of data-argument changes by ``CompiledKernel.swap`` in this process:
+a sequence's buffer key stays valid while it is unchanged."""
+
+
+def swap_count():
+    """The number of data-argument changes made by ``CompiledKernel.swap``."""
+    return _SWAPS[0]
+
+
 def _hold(obj, delta):
     if obj is not None and hasattr(obj, "_bound_by"):
         obj._bound_by += delta
+
+
+def _unhold(held, args):
+    """Release the holds of a kernel: its Parameters ``held`` and the
+    handles of its data arguments ``args`` as they stand."""
+    for obj in held + [a[1] for a in args]:
+        _hold(obj, -1)
 
 
 class CompiledKernel:
@@ -182,10 +207,11 @@ class CompiledKernel:
         self._extent = extent
         self._entries = None
         self._closed = False
-        self._release = None                   # frees the cupy source slot
         self._resolved = {}
         for obj in self._held + [a[1] for a in self._args]:
             _hold(obj, +1)
+        # Releases the holds once: at close(), or when the kernel is collected unclosed.
+        self._finalizer = weakref.finalize(self, _unhold, self._held, self._args)
 
     @property
     def keys(self):
@@ -199,9 +225,10 @@ class CompiledKernel:
             if arg[0] == key:
                 if arg[2] is not None and _short(handle.dtype) != _short(arg[2]):
                     raise CompileError(f"swap({key!r}): expected dtype {arg[2]}, got {handle.dtype}")
-                if arg[1] is not handle:
+                if arg[1] is not handle and not self._closed:
                     _hold(arg[1], -1)
                     _hold(handle, +1)
+                    _SWAPS[0] += 1
                 arg[1] = handle
                 hit = True
         return hit
@@ -263,10 +290,7 @@ class CompiledKernel:
         if self._closed:
             return
         self._closed = True
-        for obj in self._held + [a[1] for a in self._args]:
-            _hold(obj, -1)
-        if self._release is not None:
-            self._release()
+        self._finalizer()
 
     def __repr__(self):
         return f"CompiledKernel({self.name}, data={list(self.keys)})"
@@ -357,36 +381,84 @@ def compile_kernel(kernel, be, ns):
 # ---------------------------------------------------------------- cupy
 
 
-_SPAN_RE = re.compile(r"\$(.*?)\$", re.S)
+_SPAN_RE = re.compile(r"\$(\s*ctx\.[^$]*?)\$")
+"""A ``$ctx....$`` span; anchored on ``ctx.`` so that a ``$`` elsewhere (a
+comment) does not open one."""
 _CALL_RE = re.compile(r"([\w.]+)\s*(?:\((.*)\))?\s*$", re.S)
 _CONSTANT_DECL_RE = re.compile(r"__constant__\s+[\w:\*&]+\s+(\w+)\s*(?:\[[^\]]*\])?\s*=")
 
-# cp.RawModule returns one loaded module per source text and pf_params lives in
-# it, so two live kernels of one text would read the pointers last uploaded.
-# Each open kernel takes a slot of its text; a slot above 0 appends a comment,
-# giving it a module of its own. A slot frees when its kernel closes (or is
-# collected unclosed); a text with no slot taken leaves the table.
-_SOURCE_SLOTS = {}
+def _with_params(text, decl):
+    """``text``, which starts at a ``__device__`` function's name end, with
+    ``decl`` the first entry of that function's parameter list."""
+    open_ = text.find("(")
+    k = _closing(text, open_)
+    inner = text[open_ + 1:k]
+    inner = decl if inner.strip() in ("", "void") else f"{decl}, {inner}"
+    return f"{text[:open_]}({inner}){text[k + 1:]}"
 
 
-def _take_slot(source):
-    slots = _SOURCE_SLOTS.setdefault(source, [])
-    slot = next((k for k, taken in enumerate(slots) if not taken), len(slots))
-    if slot == len(slots):
-        slots.append(True)
-    slots[slot] = True
-    return slot
+def _closing(text, open_, pair="()"):
+    """The index of the bracket closing ``text[open_]`` (``pair`` its two characters)."""
+    from ..context.cupy_backend import _closing as closing
+
+    k = closing(text, open_, pair)
+    if k == -1:
+        raise CompileError(f"unbalanced {pair!r} in generated source")
+    return k
 
 
-def _free_slot(source, slot):
-    slots = _SOURCE_SLOTS.get(source)
-    if slots is None:
-        return
-    slots[slot] = False
-    while slots and not slots[-1]:
-        slots.pop()
-    if not slots:
-        del _SOURCE_SLOTS[source]
+def _thread_params(source, ref, name, emitted):
+    """``source`` with ``ref`` the first parameter of every ``__device__``
+    function outside ``emitted`` (the ``pf_<path>`` functions, which have
+    it) that reads ``name`` or calls such a function, and ``name`` the first
+    argument of every call to one."""
+    from ..context.cupy_backend import _DEVICE_NAME_RE
+
+    uses = re.compile(rf"\b{name}\b")
+    funcs = {}  # function name -> [(name start, '(' index, ')' index, body or None)]
+    for m in _DEVICE_NAME_RE.finditer(source):
+        fn = m.group(1)
+        if fn in emitted:
+            continue
+        open_ = source.index("(", m.end(1))
+        close = _closing(source, open_, "()")
+        rest = source[close + 1:].lstrip()
+        body = None
+        if rest.startswith("{"):
+            brace = source.index("{", close)
+            body = source[brace:_closing(source, brace, "{}") + 1]
+        funcs.setdefault(fn, []).append((m.start(1), open_, close, body))
+    need, grown = set(), True
+    while grown:
+        grown = False
+        for fn, defs in funcs.items():
+            if fn in need:
+                continue
+            for *_, body in defs:
+                if body is not None and (uses.search(body) or any(
+                        re.search(rf"\b{other}\s*\(", body) for other in need)):
+                    need.add(fn)
+                    grown = True
+                    break
+    if not need:
+        return source
+    edits = []  # (start, end, text)
+    heads = {start for fn in need for start, *_ in funcs[fn]}
+    for fn in need:
+        for _, open_, close, _ in funcs[fn]:
+            inner = source[open_ + 1:close]
+            if inner.strip() in ("", "void"):
+                edits.append((open_ + 1, close, ref))
+            else:
+                edits.append((open_ + 1, open_ + 1, f"{ref}, "))
+        for m in re.finditer(rf"\b{fn}\s*\(", source):
+            if m.start() in heads:
+                continue
+            after = source[m.end():].lstrip()
+            edits.append((m.end(), m.end(), name if after.startswith(")") else f"{name}, "))
+    for start, end, text in sorted(edits, reverse=True):
+        source = source[:start] + text + source[end:]
+    return source
 
 
 class _Unit:
@@ -435,7 +507,10 @@ class _Unit:
             if len(segs) == 1:
                 if isinstance(part, Group):
                     raise CompileError(f"{'.'.join(path + (root,))!r}: a Group is not callable")
-                return f"{self.emit(path + (root,), part)}({argstr or ''})"
+                from ..context.cupy_backend import PARAMS_NAME
+
+                args = f", {argstr}" if argstr and argstr.strip() else ""
+                return f"{self.emit(path + (root,), part)}({PARAMS_NAME}{args})"
             return self.resolve(segs[1:], args, argstr, path + (root,), part, local)
         raise CompileError(f"'ctx.{'.'.join(segs)}': no parameter or part {root!r}")
 
@@ -456,7 +531,7 @@ class _Unit:
         return _SPAN_RE.sub(repl, text)
 
     def emit(self, path, helper):
-        from ..context.cupy_backend import _DEVICE_NAME_RE, _insert_locals
+        from ..context.cupy_backend import _DEVICE_NAME_RE, PARAMS_REF, _insert_locals
 
         name = "pf_" + "_".join(path)
         if name in self.device:
@@ -465,7 +540,7 @@ class _Unit:
         m = _DEVICE_NAME_RE.search(helper.template)
         if m is None:
             raise CompileError(f"{'.'.join(path)!r}: template has no __device__ function name")
-        text = helper.template[:m.start(1)] + name + helper.template[m.end(1):]
+        text = helper.template[:m.start(1)] + name + _with_params(helper.template[m.end(1):], PARAMS_REF)
         for orig in dict.fromkeys(_CONSTANT_DECL_RE.findall(text)):
             text = re.sub(rf"\b{re.escape(orig)}\b", f"{name}_{orig}", text)
         local = {}
@@ -480,28 +555,33 @@ def _compile_cupy(kernel, ns):
 
     from ..context.cupy_backend import (
         _KERNEL_NAME_RE,
+        _kernel_signature,
+        PARAMS_ARG,
+        PARAMS_NAME,
+        PARAMS_REF,
         _extract_name,
         _insert_locals,
         _param_block_source,
-        _upload_param_block,
+        _param_record,
     )
 
     unit = _Unit(ns)
     entry = _extract_name(_KERNEL_NAME_RE, kernel.template, "__global__")
     local = {}
     body = _insert_locals(unit.substitute(kernel.template, (), kernel, local), local, unit.index)
+    sig = _kernel_signature(body)
+    if sig is None:
+        raise CompileError(f"{entry}: no __global__ signature to append {PARAMS_ARG!r} to")
+    _, open_, close = sig
+    args = body[open_ + 1:close]
+    body = body[:open_ + 1] + (f"{args}, {PARAMS_ARG}" if args.strip() else PARAMS_ARG) + body[close:]
     if 'extern "C"' not in body:
         body = body.replace("__global__", 'extern "C" __global__', 1)
     source = "\n".join([_param_block_source(unit.registry, unit.index)]
                        + [unit.device[n] for n in unit.order] + [body])
-    slot = _take_slot(source)
-    try:
-        module = cp.RawModule(code=f"{source}\n// instance {slot}\n" if slot else source)
-        _upload_param_block(module, unit.registry, unit.index)
-        raw = module.get_function(entry)
-    except BaseException:
-        _free_slot(source, slot)
-        raise
+    source = _thread_params(source, PARAMS_REF, PARAMS_NAME, set(unit.order))
+    raw = cp.RawModule(code=source).get_function(entry)
+    record = _param_record(unit.registry, unit.index)
 
     domain = kernel.domain
     size = extent = None
@@ -517,16 +597,10 @@ def _compile_cupy(kernel, ns):
         raise CompileError(f"{entry}: a cupy kernel needs domain= a data argument, an int or an Extent")
 
     def launch(*args, grid, block):
-        return raw(grid, block, tuple(args))
+        return raw(grid, block, (*args, record))
 
-    try:
-        compiled = CompiledKernel(entry, launch, _data(kernel, ns), unit.held.values(),
-                                  block=kernel.block or DEFAULT_BLOCK, size=size, extent=extent)
-    except BaseException:
-        _free_slot(source, slot)
-        raise
-    compiled._release = weakref.finalize(compiled, _free_slot, source, slot)
-    return compiled
+    return CompiledKernel(entry, launch, _data(kernel, ns), unit.held.values(),
+                          block=kernel.block or DEFAULT_BLOCK, size=size, extent=extent)
 
 
 # ---------------------------------------------------------------- closure

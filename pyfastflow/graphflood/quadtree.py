@@ -155,8 +155,8 @@ class MeshGraphFlood(MeshHost):
     def speed(self):
         """Return ``Qo / (h * width)`` per cell, zero where dry."""
         h = self.h
-        width = self._handle("flow_width").array.reshape(-1)
-        q = self._handle("Qo").array.reshape(-1)
+        width = self.handle("flow_width").array.reshape(-1)
+        q = self.handle("Qo").array.reshape(-1)
         wet = h > 1.0e-6
         return cp.where(wet, q / cp.where(wet, h * width, 1.0), 0.0)
 
@@ -280,7 +280,7 @@ class QuadtreeFlood(MeshGraphFlood, RelaxHost, Model):
     def velocity(self):
         """Return ``(u, v)`` per leaf: the speed along the MFD weights of the D4 faces."""
         speed = self.speed()
-        w = self._handle("weights").array.reshape(self.tree.capacity, -1)
+        w = self.handle("weights").array.reshape(self.tree.capacity, -1)
         return (speed * (w[:, 4] + w[:, 5] - w[:, 2] - w[:, 3]),
                 speed * (w[:, 6] + w[:, 7] - w[:, 0] - w[:, 1]))
 

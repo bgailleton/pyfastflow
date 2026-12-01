@@ -72,3 +72,29 @@ def make_infiltration(law: str, real: str) -> Helper:
     return fmin(h, capacity * dt);'''
     return Helper(
         f"__device__ {real} fusw_infiltration({real} h, {real} infiltrated, {real} dt, int i) {{\n    {body}\n}}\n")
+
+
+def infiltration_text(config, kind, real, weight):
+    """Stage arguments and text of the ``infiltration`` slot: the depth
+    infiltrated over dt taken from hn, its volume into ``vol_inf``, the
+    cumulative depth advanced (Heun average on ``second``)."""
+    if config["infiltration"] == "none":
+        return "", ""
+    c = literal(real)
+    args = {
+        "euler": f", {real}* infiltrated",
+        "first": f", const {real}* infiltrated, {real}* infiltrated_stage",
+        "second": f", {real}* infiltrated, const {real}* infiltrated_stage",
+    }[kind]
+    base = "infiltrated_stage[i]" if kind == "second" else "infiltrated[i]"
+    store = {
+        "euler": "infiltrated[i] = base + inf;",
+        "first": "infiltrated_stage[i] = base + inf;",
+        "second": f"infiltrated[i] = {c(0.5)} * (infiltrated[i] + base + inf);",
+    }[kind]
+    return args, f'''
+        {real} base = {base};
+        {real} inf = $ctx.infiltration(hn, base, dt, i)$;
+        hn -= inf;
+        vol_inf += {weight} * (double)inf * (double)area;
+        {store}'''

@@ -51,10 +51,10 @@ from pyfastflow.core.model import Dim, Helper, Kernel, Sequence
 from pyfastflow.flood.fusw._boundary import make_ghost
 from pyfastflow.flood.fusw._common import BOUNDARY_CODES, OUTLET_TYPES, PRECISIONS, literal, warp_reduce
 from pyfastflow.flood.fusw import _friction, _infiltration
+from pyfastflow.flood.fusw._infiltration import infiltration_text
 from pyfastflow.flood.fusw._friction import make_friction
 from pyfastflow.flood.fusw._limiters import LIMITERS, make_limiter
 from pyfastflow.flood.fusw._riemann import FLUXES, make_flux
-from pyfastflow.flood.fusw._kernels import _infiltration_text
 from pyfastflow.flood.fusw._terms import declare_slope, make_heun, make_momentum, make_velocity
 from pyfastflow.quadtree import transfer
 
@@ -517,7 +517,7 @@ def _apply_kernel(view, config, kind, gated):
         hn = {c(0)}; un = {c(0)}; vn = {c(0)};
     }}'''
     list_args, index, launch = _leaf_index(config, True)
-    infiltration_args, infiltration_text = _infiltration_text(config, kind, real, weight)
+    infiltration_args, infiltration_body = infiltration_text(config, kind, real, weight)
     rain_args = f", const {real}* rain_leaf" if _rain_map(config) else ""
     local_args, local_text = "", ""
     if _local(config):
@@ -548,7 +548,7 @@ extern "C" __global__ void tf_apply({list_args}{state}, const {real}* rh, const 
     {real} gd = {c(0.5)} * ({real})$ctx.GRAVITY.get(0)$;
     {real} hi = {sh}[i], ui = {su}[i], vi = {sv}[i];
     {real} hn = hi + dt * (rh[i] + {_rain_text(config, real)} + source[i] / (dx * dx));
-    double vol_inf = 0.0;{infiltration_text}
+    double vol_inf = 0.0;{infiltration_body}
     {real} qx = hi * ui + dt * rx[i];
     {real} qy = hi * vi + dt * ry[i];
     $ctx.momentum(hi, ui, vi, dt, gd, i, &qx, &qy)$;
@@ -885,9 +885,10 @@ class QuadtreeFusw(MeshFlood):
         d.transfer("tree", [("z", lambda f: f.bed), ("u", lambda f: transfer.Velocity(f.h)),
                             ("v", lambda f: transfer.Velocity(f.h)), ("h", lambda f: transfer.Depth(f.z)),
                             ("source", lambda f: f.source_map), ("rain_leaf", lambda f: f.rain_rule),
-                            ("infiltrated", lambda f: transfer.Mean() if _infiltrates(f._config) else None)])
+                            ("infiltrated", lambda f: transfer.Mean() if _infiltrates(f.config) else None)])
         d.sequence("_step", _step_factory, alias=ALIAS)
-        d.sequence("_block_change", _block_change_factory, alias=ALIAS)
+        d.sequence("_block_change", _block_change_factory, alias=ALIAS,
+                   when=lambda config: block_geometry(config) is not None)
 
     def __init__(self, be, dem, dx, rain, *, levels=5, max_level=None, criterion="h", threshold=0.05,
                  coarsen_below=None, refine_neighbours=False, capacity=None, manning=0.033, cfl=0.4, dt=1.0e-3, dt_max=0.0, time_step="cfl", order=2,
@@ -920,20 +921,20 @@ class QuadtreeFusw(MeshFlood):
                         infiltration=infiltration, **maps),
             params={k: float(v) for k, v in (("dt", dt), ("cfl", cfl), ("dt_max", dt_max)) if v is not None})
         self.soil_maps = {}
-        if _infiltrates(self._config):
+        if _infiltrates(self.config):
             self.accessor("ie_ca").set(float(ie_ca))
             self.set_soil(**soil)
         self._fill_infiltrated()
         self._links = None
         self._fill_local()
         self._dry = 1.0e-12
-        if block_geometry(self._config) is not None:
+        if block_geometry(self.config) is not None:
             self.set_blocks()
 
     def _fill_infiltrated(self):
-        if _infiltrates(self._config):
+        if _infiltrates(self.config):
             for name in ("infiltrated", "infiltrated_stage"):
-                self._handle(name).array.fill(0)
+                self.handle(name).array.fill(0)
 
     def _put_rain(self, rain):
         """Rain from now on, no budget: a rate (m/s) or, with ``rain_map``,
@@ -941,11 +942,11 @@ class QuadtreeFusw(MeshFlood):
         if np.ndim(rain) == 0:
             self.rain_rate = float(rain)
             self.rain.set(self.rain_rate)
-            if _rain_map(self._config):
+            if _rain_map(self.config):
                 self.rain_rule = transfer.Mean()
                 self._field("rain_leaf")[...] = self.rain_rate
             return
-        if not _rain_map(self._config):
+        if not _rain_map(self.config):
             raise ArgumentError("a rain raster needs rain_map=True")
         tree = self.tree
         self.rain_rate = None
@@ -956,7 +957,7 @@ class QuadtreeFusw(MeshFlood):
 
     def rain_total(self):
         """Rain entering the domain now, in m3/s."""
-        if not _rain_map(self._config):
+        if not _rain_map(self.config):
             return super().rain_total()
         active = self.tree.active
         rate = self._field("rain_leaf")[: self.tree.n][active].astype(cp.float64)
@@ -985,14 +986,14 @@ class QuadtreeFusw(MeshFlood):
             field[: tree.n] = rule.sample(tree, tree.level, tree.x, tree.y, field.dtype)
 
     def _fill_local(self):
-        if _local(self._config):
+        if _local(self.config):
             for name in ("rate_leaf", "dt_leaf"):
-                self._handle(name).array.fill(0)
+                self.handle(name).array.fill(0)
 
     @property
     def n_blocks(self):
         """Leaf blocks of the current tree (``blocks``)."""
-        geo = block_geometry(self._config)
+        geo = block_geometry(self.config)
         if geo is None:
             raise ArgumentError("n_blocks needs blocks")
         return -(-self.tree.n // geo[0])
@@ -1002,7 +1003,7 @@ class QuadtreeFusw(MeshFlood):
         first block has a face with a leaf of the second (both directions,
         a block with itself included)."""
         if self._links is None:
-            b = block_geometry(self._config)[0]
+            b = block_geometry(self.config)[0]
             tree, n = self.tree, self.tree.n
             nb = self.n_blocks
             ptr = tree._array("PTR")[: n + 1]
@@ -1029,9 +1030,9 @@ class QuadtreeFusw(MeshFlood):
         number of blocks in S."""
         sw = self
         nb = self.n_blocks
-        two = _order(sw._config) == 2
-        lists = sw._handle("blk_list").array
-        count = sw._handle("blk_count").array
+        two = _order(sw.config) == 2
+        lists = sw.handle("blk_list").array
+        count = sw.handle("blk_count").array
         if update is None:
             lists[:nb] = cp.arange(nb, dtype=cp.int32)
             count[:3] = cp.asarray((nb, nb, nb), dtype=cp.uint32)
@@ -1064,7 +1065,7 @@ class QuadtreeFusw(MeshFlood):
             ids_l = cp.flatnonzero(self.dilate_blocks(r) & ~r).astype(cp.int32)
             nl = nr + ids_l.size
             lists[nr:nl] = ids_l
-            b, n = block_geometry(sw._config)[0], self.tree.n
+            b, n = block_geometry(sw.config)[0], self.tree.n
             frozen = cp.repeat(~s, b)[:n]
             for src, dst in zip(STATE, STAGE_STATE):
                 a, d = self._field(src)[:n], self._field(dst)[:n]
@@ -1106,7 +1107,7 @@ class QuadtreeFusw(MeshFlood):
 
     def _mesh_changed(self):
         self._links = None
-        if block_geometry(self._config) is not None:
+        if block_geometry(self.config) is not None:
             self.set_blocks()
         n = self.tree.n
         dry = self.h[:n] <= self._dry

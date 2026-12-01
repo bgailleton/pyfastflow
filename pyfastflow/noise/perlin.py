@@ -74,31 +74,26 @@ def _slope(be, view, config):
         }}''', domain=n)
 
 
-def build_perlin_noise_program() -> type:
-    """The Perlin-noise model class (module docstring)."""
+class PerlinNoiseProgram(Model):
+    """The Perlin-noise model (module docstring)."""
 
-    class PerlinNoiseProgram(Model):
-        @classmethod
-        def declare(cls, d):
-            super().declare(d)
-            d.dim("ny").dim("nx")
-            d.config("ny").config("nx")
-            d.config("dx", default=1.0)
-            d.config("amplitude", default=300.0)
-            d.config("frequency", default=5.0)
-            d.config("octaves", default=6)
-            d.config("persistence", default=0.5)
-            d.config("seed", default=42)
-            d.config("boundary", choices=BOUNDARIES, default="normal")
-            d.param("slope", "scalar", "f32", value=0.0)
-            d.data("noise", "f32", (Dim("ny"), Dim("nx")), role="output")
-            d.group("perlin", _noise_group, _noise_parameters)
-            d.sequence("generate", _generate)
-            d.sequence("add_southward_slope", _slope)
-
-    return PerlinNoiseProgram
+    @classmethod
+    def declare(cls, d):
+        super().declare(d)
+        d.dim("ny").dim("nx")
+        d.config("ny").config("nx")
+        d.config("dx", default=1.0)
+        d.config("amplitude", default=300.0)
+        d.config("frequency", default=5.0)
+        d.config("octaves", default=6)
+        d.config("persistence", default=0.5)
+        d.config("seed", default=42)
+        d.config("boundary", choices=BOUNDARIES, default="normal")
+        d.param("slope", "scalar", "f32", value=0.0)
+        d.data("noise", "f32", (Dim("ny"), Dim("nx")), role="output")
+        d.group("perlin", _noise_group, _noise_parameters)
+        d.sequence("generate", _generate)
+        d.sequence("add_southward_slope", _slope)
 
 
-PerlinNoiseProgram = build_perlin_noise_program()
-
-__all__ = ["PerlinNoiseProgram", "build_perlin_noise_program"]
+__all__ = ["PerlinNoiseProgram"]

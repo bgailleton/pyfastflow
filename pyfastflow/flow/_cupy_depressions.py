@@ -1,6 +1,5 @@
 """CUDA templates for depression handling."""
 
-from ..core import new_uid
 from ..core.model import Helper, Kernel, Sequence
 
 
@@ -16,7 +15,7 @@ def build_atomic_min_ll():
     Helper
 
     """
-    t = f"pd{new_uid()}"
+    t = "pd_flow_atomic_min_ll"
     return Helper(f"""
 __device__ long long {t}_atomic_min_ll(long long* addr, long long val) {{
     long long old = *addr, assumed;
@@ -44,7 +43,7 @@ def build_copy_field(*, n_flat: int):
     Kernel
 
     """
-    t = f"pd{new_uid()}"
+    t = "pd_flow_copy_field"
     return (
         Kernel(f"""
 __global__ void {t}_copy_field(const int* src, int* dst) {{
@@ -71,7 +70,7 @@ def build_basin_id_init(*, grid, n_flat: int):
     Kernel
 
     """
-    t = f"pbi{new_uid()}"
+    t = "pbi_flow_basin_id_init"
     return (
         Kernel(f"""
 __global__ void {t}_basin_id_init(int* bid) {{
@@ -94,7 +93,7 @@ def build_propagate_basin_iter(*, n_flat: int):
     -------
     ``Kernel``
     """
-    t = f"pbi{new_uid()}"
+    t = "pbi_flow_propagate_basin_iter"
     return (
         Kernel(f"""
 __global__ void {t}_propagate_basin_iter(int* rec_jump) {{
@@ -119,7 +118,7 @@ def build_propagate_basin_final(*, n_flat: int):
     -------
     ``Kernel``
     """
-    t = f"pbf{new_uid()}"
+    t = "pbf_flow_propagate_basin_final"
     return (
         Kernel(f"""
 __global__ void {t}_propagate_basin_final(int* bid, const int* rec_jump) {{
@@ -178,7 +177,7 @@ def build_label_from_route(*, grid, n_flat: int):
     ``grid`` for can_out. See _closure_depressions.py's build_label_from_route.
 
     """
-    t = f"lfr{new_uid()}"
+    t = "lfr_flow_label_from_route"
     return (
         Kernel(f"""
 __global__ void {t}_label_from_route(int* bid, const int* basin_route) {{
@@ -222,7 +221,7 @@ def build_merge_basin_route(*, bitpack, n_flat: int):
     for unpack_index. See _closure_depressions.py's build_merge_basin_route.
 
     """
-    t = f"mbr{new_uid()}"
+    t = "mbr_flow_merge_basin_route"
     return (
         Kernel(f"""
 __global__ void {t}_merge_basin_route(const long long* outlet, int* basin_route) {{
@@ -255,7 +254,7 @@ def build_basin_labelling_optimized(*, grid, n_flat: int):
     tuple[Sequence, dict]
 
     """
-    t = f"pbo{new_uid()}"
+    t = "pbo_flow_basin_labelling_optimized"
 
     walk_copy = (
         Kernel(f"""
@@ -322,7 +321,7 @@ def build_saddlesort(*, grid, bitpack, n_flat: int):
 
     """
     atomic_min_ll = build_atomic_min_ll()
-    t = f"pss{new_uid()}"
+    t = "pss_flow_saddlesort"
 
     border_zprime = (
         Kernel(f"""
@@ -508,7 +507,7 @@ def build_reroute_carve_vanilla(*, bitpack, copy_field, n_flat: int, logn: int):
     tuple[Sequence, dict]
 
     """
-    t = f"prc{new_uid()}"
+    t = "prc_flow_reroute_carve_vanilla"
 
     init_reset_tag = (
         Kernel(f"""
@@ -649,7 +648,7 @@ def build_reroute_carve_optimized(*, bitpack, n_flat: int):
     Kernel
 
     """
-    t = f"pco{new_uid()}"
+    t = "pco_flow_reroute_carve_optimized"
     return (
         Kernel(f"""
 __global__ void {t}_carve_basins_serial(int* rec, const int* basin_saddlenode, const long long* outlet) {{
@@ -695,7 +694,7 @@ def build_reroute_jump(*, bitpack, n_flat: int):
     tuple[Sequence, dict]
 
     """
-    t = f"prj{new_uid()}"
+    t = "prj_flow_reroute_jump"
 
     reset_rerouted = (
         Kernel(f"""
@@ -749,7 +748,7 @@ def build_depression_counter(*, grid, n_flat: int):
     Kernel
 
     """
-    t = f"pdc{new_uid()}"
+    t = "pdc_flow_depression_counter"
     return (
         Kernel(f"""
 __global__ void {t}_depression_counter(const int* rec, int* ndep) {{

@@ -8,7 +8,6 @@ pushed[j * nk + nk - 1 - k] is what neighbour j = neighbour(i, k) sends to i.
 Author: B.G (10/2026)
 """
 
-from pyfastflow.core import new_uid
 from pyfastflow.core.model import Helper, Kernel, Sequence
 from pyfastflow.flow._cupy_mfd_accum import persistent_grid_block
 from pyfastflow.flow._program_cupy import _cupy_only
@@ -461,8 +460,8 @@ extern "C" __global__ void gfp_walk(
 
 def newton_depth_helper():
     """Frozen helper ``(h, q, width, drop_base, length, manning, alpha,
-    relaxation) -> h`` of ``_HUPDATE_NEWTON`` under a unique name."""
-    text = _HUPDATE_NEWTON.replace("HUPDATE", f"gfp_hupdate{new_uid()}")
+    relaxation) -> h`` of ``_HUPDATE_NEWTON`` (``gfp_hupdate``)."""
+    text = _HUPDATE_NEWTON.replace("HUPDATE", "gfp_hupdate")
     return Helper(text.replace("MIN_SLOPE", f"{_MIN_SLOPE}f"))
 
 

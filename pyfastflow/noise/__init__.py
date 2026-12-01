@@ -139,4 +139,4 @@ def make_noise_parameters(
     }
 
 
-from .perlin import PerlinNoiseProgram, build_perlin_noise_program
+from .perlin import PerlinNoiseProgram

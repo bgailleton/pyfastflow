@@ -1,6 +1,6 @@
 """Point-wise physics terms of the FUSW stage update, as helper slots.
 
-The stage kernel (``_kernels._stage_kernel``) calls one helper per slot,
+The stage kernel (``_stage.stage_kernel``) calls one helper per slot,
 each with a fixed signature, at a fixed place of the update:
 
   - ``infiltration`` (``_infiltration.make_infiltration``, config

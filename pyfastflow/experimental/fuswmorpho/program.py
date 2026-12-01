@@ -234,7 +234,7 @@ class FuswMorphoProgram(FuswHost, Model):
                 table[u, fk.Q_QS] = float(o["qs"])
                 table[u, fk.Q_FACTOR] = float(o.get("factor", 0.0))
                 table[u, fk.Q_MODE] = 1.0 if o.get("mode") == "factor" else 0.0
-        self._handle("sed_param").from_numpy(table.ravel())
+        self.handle("sed_param").from_numpy(table.ravel())
 
     def initialize(self):
         """FuswProgram ``initialize``, then zero the load, its fluxes and
@@ -242,26 +242,26 @@ class FuswMorphoProgram(FuswHost, Model):
         step); the bed volume of the budget is taken now."""
         super().initialize()
         for name in ("hc", "sed_state") + fk.CELLS + fk.X_FACES + fk.Y_FACES:
-            self._handle(name).array.fill(0)
-        if fe.has_rc(self._config):
+            self.handle(name).array.fill(0)
+        if fe.has_rc(self.config):
             plan = self._edge_plan
             mask = np.zeros(self.nx * self.ny, dtype=np.uint8)
             for u, lt in enumerate(plan.letters):
                 if lt == "Rc":
                     np.bitwise_or.at(mask, plan.cells[u], np.uint8(1 << fe.SIDE[plan.sides[u][0]]))
-            self._handle("rc_cell").from_numpy(mask.reshape(self._handle("rc_cell").array.shape))
-            self._handle("rc_zg").from_numpy(self._handle("z").to_numpy())
+            self.handle("rc_cell").from_numpy(mask.reshape(self.handle("rc_cell").array.shape))
+            self.handle("rc_zg").from_numpy(self.handle("z").to_numpy())
             for name in ("sed_out_pos", "sed_pattern"):
-                self._handle(name).array.fill(0)
-            self._handle("sed_conc_pos").array.fill(-1)
-        if fe.has_rp(self._config):
-            self._handle("rp_sed").array.fill(0)
-        if fk.adapts(self._config):
-            self._handle("tau_e").array.fill(-1)
-            self._handle("tau_s").array.fill(0)
-        if fk.fails(self._config):
-            self._handle("bfx").array.fill(0)
-            self._handle("bfy").array.fill(0)
+                self.handle(name).array.fill(0)
+            self.handle("sed_conc_pos").array.fill(-1)
+        if fe.has_rp(self.config):
+            self.handle("rp_sed").array.fill(0)
+        if fk.adapts(self.config):
+            self.handle("tau_e").array.fill(-1)
+            self.handle("tau_s").array.fill(0)
+        if fk.fails(self.config):
+            self.handle("bfx").array.fill(0)
+            self.handle("bfy").array.fill(0)
         self._push_sediment()
         object.__setattr__(self, "_bed0", self._bed_volume())
 
@@ -288,7 +288,7 @@ class FuswMorphoProgram(FuswHost, Model):
         """Per unit: ``out`` / ``in`` solid discharge of the last step
         (m3/s), ``volume_out`` / ``volume_in`` (m3, cumulative)."""
         plan = self._edge_plan
-        st = self._handle("sed_state").to_numpy().reshape(plan.n_units, fk.N_SED_STATE)
+        st = self.handle("sed_state").to_numpy().reshape(plan.n_units, fk.N_SED_STATE)
         return {plan.name(u): {"letter": lt, "out": float(st[u, fk.T_OUT]),
                                "in": float(st[u, fk.T_IN]),
                                "volume_out": float(st[u, fk.T_VOL_OUT]),
@@ -296,7 +296,7 @@ class FuswMorphoProgram(FuswHost, Model):
                 for u, lt in enumerate(plan.letters)}
 
     def _bed_volume(self):
-        z = self._handle("z").array.astype("float64")
+        z = self.handle("z").array.astype("float64")
         return float(z.sum()) * (1.0 - float(self.porosity.read())) * self.dx * self.dx
 
     def sediment_budget(self):
@@ -306,7 +306,7 @@ class FuswMorphoProgram(FuswHost, Model):
         rounding with ``morpho_factor`` 1 and ``outlet_bed="fixed"``)."""
         flux = self.sediment_flux()
         bed = self._bed_volume() - self._bed0
-        load = float(self._handle("hc").array.sum(dtype="float64")) * self.dx * self.dx
+        load = float(self.handle("hc").array.sum(dtype="float64")) * self.dx * self.dx
         vin = sum(f["volume_in"] for f in flux.values())
         vout = sum(f["volume_out"] for f in flux.values())
         return {"bed": bed, "load": load, "in": vin, "out": vout,
@@ -318,9 +318,5 @@ class FuswMorphoProgram(FuswHost, Model):
         self._flow(int(n))
 
 
-def build_fusw_morpho_program() -> type:
-    """The FuswMorphoProgram class."""
-    return FuswMorphoProgram
 
-
-__all__ = ["FuswMorphoProgram", "build_fusw_morpho_program"]
+__all__ = ["FuswMorphoProgram"]

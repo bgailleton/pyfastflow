@@ -1,6 +1,5 @@
 """CUDA templates for flow accumulation."""
 
-from ..core import new_uid
 from ..core.model import Helper, Kernel, Sequence
 
 
@@ -53,7 +52,7 @@ def build_atomic(*, n_flat: int):
         {"q_init": Kernel, "accum": Kernel}.
 
     """
-    t = f"pa{new_uid()}"
+    t = "pa_flow_atomic"
     q_init = (
         Kernel(f"""
 extern "C" __global__ void {t}_q_init(float* q) {{
@@ -130,7 +129,7 @@ def build_rake_compress(*, n_neighbours: int, logn: int, n_flat: int):
 
     """
     NN = n_neighbours
-    t = f"pr{new_uid()}"
+    t = "pr_flow_rake_compress"
 
     get_src, update_src = build_ping_pong_helpers()
 
@@ -310,7 +309,7 @@ def build_pointer_jump_push(*, rounds: int, n_flat: int):
     tuple[Sequence, dict]
 
     """
-    t = f"pj{new_uid()}"
+    t = "pj_flow_pointer_jump_push"
     q_init = Kernel(f"""
 extern "C" __global__ void {t}_q_init(float* q) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;

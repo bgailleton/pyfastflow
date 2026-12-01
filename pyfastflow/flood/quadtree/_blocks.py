@@ -44,7 +44,7 @@ class BlockSchedule:
     """Active leaf-block schedule of a QuadtreeFusw (module docstring)."""
 
     def __init__(self, flood, tau=1.0e-6, check=50, window=1000):
-        config = flood._config
+        config = flood.config
         if block_geometry(config) is None:
             raise ArgumentError("BlockSchedule needs a QuadtreeFusw with blocks=True")
         if int(check) < 1:
@@ -65,15 +65,15 @@ class BlockSchedule:
         self.primed, self.since = False, 0
         self._snap = self._ref = self._update = None
         if self.net:
-            self.flood._handle("blk_rref").array.fill(0)
+            self.flood.handle("blk_rref").array.fill(0)
 
     def _snapshots(self):
         """Net test: keep blk_href ``window`` to 2 ``window`` steps old."""
-        h = self.flood._handle("h").array
+        h = self.flood.handle("h").array
         if self._snap is None:
             self._snap = (h.copy(), self._steps)
         elif self._steps - self._snap[1] >= self.window:
-            self.flood._handle("blk_href").array[...] = self._snap[0]
+            self.flood.handle("blk_href").array[...] = self._snap[0]
             self._ref = self._snap[1]
             self._snap[0][...] = h
             self._snap = (self._snap[0], self._steps)
@@ -85,19 +85,19 @@ class BlockSchedule:
         nb = f.n_blocks
         if self.tau < 0.0:
             return cp.ones(nb, dtype=cp.bool_)
-        rate = sw._handle("blk_rate").array
+        rate = sw.handle("blk_rate").array
         rate.fill(0)
         near = cp.arange(nb, dtype=cp.int32) if self._near is None else self._near
         in_s = None
         if self.net:
-            flag = sw._handle("blk_in_s").array
+            flag = sw.handle("blk_in_s").array
             flag.fill(0)
             if self._ref is not None and self._update is not None and self._update.size == nb:
                 in_s = self._update
                 flag[:nb] = in_s
         if near.size:
-            sw._handle("blk_near").array[: near.size] = near
-            sw._handle("blk_count").array[3] = near.size
+            sw.handle("blk_near").array[: near.size] = near
+            sw.handle("blk_count").array[3] = near.size
             sw.set_extent("blk_near", near.size)
             sw._block_change()
         if in_s is None:

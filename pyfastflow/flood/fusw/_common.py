@@ -38,7 +38,7 @@ Author: B.G (10/2026)
 """
 
 from pyfastflow.core.context.errors import ArgumentError
-from pyfastflow.core import Backend
+from pyfastflow.core import Backend, Extent
 from pyfastflow.core.model import Kernel
 
 PRECISIONS = {"f32": "float", "f64": "double"}
@@ -70,6 +70,60 @@ FACE_TERMS = ("volume", "normal_momentum", "tangential_momentum", "pressure")
 SERIES = ("rain", "inflow", "source")
 
 
+STATE = ("h", "u", "v")
+STAGE_STATE = ("hs", "us", "vs")
+SPIRAL = {STATE: "spiral", STAGE_STATE: "spiral_s"}
+"""Cell state, order-2 stage state and the spiral intensity of each."""
+
+D_NORTH, D_WEST, D_EAST, D_SOUTH = 0, 1, 2, 3
+"""D4 directions k of the faces of a cell (``_reconstruction.py``): bit k
+of ``boundary_faces``, ``grid.neighbour(i, k)``; axis 0 (x) holds the west
+/ east faces, axis 1 (y) the north / south ones."""
+
+
+def n_lines(config):
+    """Number of inflow lines (``inflow_lines``)."""
+    return int(config["inflow_lines"])
+
+
+def local(config):
+    """Per-cell time steps (``time_stepping`` local)."""
+    return config["time_stepping"] == "local"
+
+
+_INDEX = "int i = blockIdx.x * blockDim.x + threadIdx.x;"
+
+
+def cell_index(config, stage):
+    """Kernel arguments, cell index text and launch keywords of the flux
+    (``stage`` False) or stage kernel: one thread per cell, or with
+    ``tiles`` one block per tile of the flux list ``tile_list[:tile_count[0]]``,
+    launched over the run-time extent "tiles" (``core`` ``Extent``, bucketed)
+    (cells past the grid get i = n; block 0 always runs, without cells when
+    the list is empty, so that the stage kernel stores dt); in the stage
+    kernel ``in_s`` marks the blocks of the stage list, its first
+    ``tile_count[1]`` entries."""
+    n = int(config["nx"]) * int(config["ny"])
+    geo = tile_geometry(config)
+    if geo is None:
+        return "", _INDEX, {"domain": n}
+    t, ty, tx = geo
+    nx, ny = int(config["nx"]), int(config["ny"])
+    index = f'''if (blockIdx.x > 0 && blockIdx.x >= tile_count[0]) return;
+    int i = {n};
+    if (blockIdx.x < tile_count[0]) {{
+        int t_ = tile_list[blockIdx.x];
+        int r_ = (t_ / {tx}) * {t} + (int)threadIdx.x / {t};
+        int c_ = (t_ % {tx}) * {t} + (int)threadIdx.x % {t};
+        i = (r_ < {ny} && c_ < {nx}) ? r_ * {nx} + c_ : {n};
+    }}'''
+    if stage:
+        index += "\n    bool in_s = blockIdx.x < tile_count[1];"
+    return ("const int* tile_list, const unsigned int* tile_count,\n        ", index,
+            {"domain": Extent("tiles", per=t * t, bucket="quarter_octave", limit=ty * tx),
+             "block": t * t})
+
+
 def cupy_only(be: Backend) -> None:
     if be.name != "cupy":
         raise ArgumentError(f"FuswProgram is cupy-only, got {be.name!r}")
@@ -95,27 +149,27 @@ def geometry(config):
 def mean_flux(config):
     """Order 2 with the stage-averaged face mass flux kept in ``fx1m`` /
     ``fy1m`` (``mass_flux_mean``, or ``edges``)."""
-    return int(config["order"]) == 2 and (bool(config.get("mass_flux_mean", False))
-                                          or config.get("edges") is not None)
+    return int(config["order"]) == 2 and (bool(config["mass_flux_mean"])
+                                          or config["edges"] is not None)
 
 
 def stored_face_bed(config):
     """The flux kernel stores the face bed z_f (``zx`` / ``zy``) for the
     stage kernel: order 2, and order 1 with ``face_bed`` central (whose z_f
     depends on the depths, which the in-place order-1 stage overwrites)."""
-    return int(config["order"]) == 2 or config.get("face_bed", "max") == "central"
+    return int(config["order"]) == 2 or config["face_bed"] == "central"
 
 
 def relative(config):
     """Order 2 with ``bed_frame`` relative (``_kernels.py``)."""
-    return int(config["order"]) == 2 and config.get("bed_frame", "relative") == "relative"
+    return int(config["order"]) == 2 and config["bed_frame"] == "relative"
 
 
 def tile_geometry(config):
     """(T, ty, tx) of the tile lists with ``tiles``: T x T cells per tile,
     ty x tx tiles (the last row / column of tiles may hang over the grid);
     None without."""
-    if not config.get("tiles", False):
+    if not config["tiles"]:
         return None
     t = int(config["tile_size"])
     return t, -(-int(config["ny"]) // t), -(-int(config["nx"]) // t)
@@ -211,8 +265,8 @@ def zoff(config, real: str, i: str, j: str) -> str:
     device expressions of the two flat indices."""
     nx = int(config["nx"])
     c = literal(real)
-    ns = float(config.get("rp_drop_ns", 0.0))
-    ew = float(config.get("rp_drop_ew", 0.0))
+    ns = float(config["rp_drop_ns"])
+    ew = float(config["rp_drop_ew"])
     terms = []
     if ns != 0.0:
         terms.append(f"(({j}) / {nx} - ({i}) / {nx} > 1 ? {c(ns)} : "

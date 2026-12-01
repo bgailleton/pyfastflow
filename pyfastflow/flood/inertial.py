@@ -771,7 +771,7 @@ class InertialFloodProgram(Model):
         if not getattr(self, "_tiles_ready", False):
             # every tile counts as active once, so the first refresh zeroes
             # the links of the tiles it leaves inactive
-            self._handle("tile_active").array.fill(1)
+            self.handle("tile_active").array.fill(1)
             self._tiles_ready = True
         self._flag_tiles()
         self._dilate_tiles()
@@ -791,12 +791,8 @@ class InertialFloodProgram(Model):
         """Fraction of active tiles after the last refresh (sparse only)."""
         if not self.sparse:
             raise ArgumentError("active_tiles() requires sparse=True")
-        return float(self._handle("tile_active").array.mean())
+        return float(self.handle("tile_active").array.mean())
 
 
-def build_inertial_flood_program() -> type:
-    """The InertialFloodProgram class."""
-    return InertialFloodProgram
 
-
-__all__ = ["InertialFloodProgram", "build_inertial_flood_program"]
+__all__ = ["InertialFloodProgram"]

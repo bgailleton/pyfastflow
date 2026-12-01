@@ -61,27 +61,22 @@ extern "C" __global__ void terrain_shade(const float* z, float* image) {{
     return Kernel(source, domain=n)
 
 
-def build_hillshade_program() -> type:
-    """The shading model class (module docstring)."""
+class HillshadeProgram(Model):
+    """The shading model (module docstring)."""
 
-    class HillshadeProgram(Model):
-        @classmethod
-        def declare(cls, d):
-            super().declare(d)
-            d.dim("ny").dim("nx")
-            d.config("ny").config("nx")
-            d.config("method", choices=("hillshade", "multishade"), default="multishade")
-            d.config("dx", default=1.0)
-            d.config("azimuth", default=315.0)
-            d.config("altitude", default=45.0)
-            d.config("z_factor", default=1.0)
-            d.data("z", "f32", (Dim("ny"), Dim("nx")), role="input", shape_source=True)
-            d.data("image", "f32", (Dim("ny"), Dim("nx")), role="output")
-            d.sequence("render", _render)
-
-    return HillshadeProgram
+    @classmethod
+    def declare(cls, d):
+        super().declare(d)
+        d.dim("ny").dim("nx")
+        d.config("ny").config("nx")
+        d.config("method", choices=("hillshade", "multishade"), default="multishade")
+        d.config("dx", default=1.0)
+        d.config("azimuth", default=315.0)
+        d.config("altitude", default=45.0)
+        d.config("z_factor", default=1.0)
+        d.data("z", "f32", (Dim("ny"), Dim("nx")), role="input", shape_source=True)
+        d.data("image", "f32", (Dim("ny"), Dim("nx")), role="output")
+        d.sequence("render", _render)
 
 
-HillshadeProgram = build_hillshade_program()
-
-__all__ = ["HillshadeProgram", "build_hillshade_program"]
+__all__ = ["HillshadeProgram"]

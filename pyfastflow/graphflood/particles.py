@@ -138,20 +138,20 @@ class GraphFloodParticles(GraphFloodHost, Model):
         if n > 0:
             self._warmup_pass(n)
         self._topology()
-        qi = self._handle("Qi").array.ravel()
+        qi = self.handle("Qi").array.ravel()
         positive = qi[qi > 0.0]
         if positive.size == 0:
             raise ProgramError("no discharge: set precipitation")
         self.source_q.set(float(cp.percentile(
             positive, float(self.source_percentile.read()))))
         self.init_field()
-        self._handle("locks").array.fill(0)
-        self._handle("visits").array.fill(0)
-        self._handle("reach_count").array.fill(0)
-        self._handle("reach_barrier").array.fill(0)
+        self.handle("locks").array.fill(0)
+        self.handle("visits").array.fill(0)
+        self.handle("reach_count").array.fill(0)
+        self.handle("reach_barrier").array.fill(0)
         self.sweep_active_area()
-        cdf = self._handle("spawn_cdf").array
-        cp.cumsum(self._handle("reach").array != 0, dtype=cp.float64, out=cdf)
+        cdf = self.handle("spawn_cdf").array
+        cp.cumsum(self.handle("reach").array != 0, dtype=cp.float64, out=cdf)
         object.__setattr__(self, "_clock", 0)
         self.reset_convergence()
         return int(cdf[-1].item())
@@ -171,13 +171,13 @@ class GraphFloodParticles(GraphFloodHost, Model):
         particles = int(self.n_particles.read())
         if particles < 1:
             raise ProgramError("n_particles must be >= 1")
-        self._handle("stats").array.fill(0)
+        self.handle("stats").array.fill(0)
         for _ in range(int(n)):
-            self._handle("claim").array.fill(0)
+            self.handle("claim").array.fill(0)
             self.clock_base.set(self._clock)
             self.walk()
             object.__setattr__(self, "_clock", self._clock + particles)
-        raw = self._handle("stats").to_numpy()
+        raw = self.handle("stats").to_numpy()
         launched = float(raw[0])
         visits = float(raw[4] + raw[5])
         return {
@@ -196,9 +196,9 @@ class GraphFloodParticles(GraphFloodHost, Model):
         ``residual`` is sum|Qo - Qi| / sum Qi over valid non-outlet cells,
         ``cells`` their count.
         """
-        self._handle("final_stats").array.fill(0)
+        self.handle("final_stats").array.fill(0)
         self.compute_outflow()
-        stats = self._handle("final_stats").to_numpy()
+        stats = self.handle("final_stats").to_numpy()
         return {
             "residual": float(stats[0] / stats[1]) if stats[1] > 0 else 0.0,
             "cells": int(stats[2]),

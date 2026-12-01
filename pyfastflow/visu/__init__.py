@@ -141,5 +141,5 @@ def make_hillshade_kernel(be: Backend, hillshade_group: Group) -> Kernel:
     return blocks.build_kernel(hillshade_group, backend=be.name)
 
 
-from .hillshade import HillshadeProgram, build_hillshade_program
+from .hillshade import HillshadeProgram
 from .mesh import CellMesh, cell_edges, cell_mesh, mesh_weights, raster_mesh

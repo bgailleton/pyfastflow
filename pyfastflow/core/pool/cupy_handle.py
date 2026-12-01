@@ -8,7 +8,7 @@ from typing import Any
 import cupy as cp
 import numpy as np
 
-from ..context.errors import ArgumentError
+from ..context.dtypes import np_dtype, tag_of
 from .base import DataHandle, new_uid
 
 
@@ -20,30 +20,12 @@ class CupyDataHandle(DataHandle):
     @classmethod
     def normalize_dtype(cls, dtype):
         """Return a numpy dtype for a short tag or numpy-compatible dtype."""
-        tags = {
-            "i32": np.int32, "i64": np.int64,
-            "f32": np.float32, "f64": np.float64,
-            "u8": np.uint8, "u32": np.uint32,
-        }
-        if isinstance(dtype, str):
-            try:
-                return np.dtype(tags[dtype])
-            except KeyError as exc:
-                raise ArgumentError(f"unknown dtype tag {dtype!r}") from exc
-        return np.dtype(dtype)
+        return np_dtype(dtype) if isinstance(dtype, str) else np.dtype(dtype)
 
     @classmethod
     def short_dtype(cls, dtype) -> str:
         """Return a numpy-compatible dtype's stable public short tag."""
-        names = {
-            "int32": "i32", "int64": "i64",
-            "float32": "f32", "float64": "f64",
-            "uint8": "u8", "uint32": "u32",
-        }
-        try:
-            return names[np.dtype(dtype).name]
-        except KeyError as exc:
-            raise ArgumentError(f"unsupported dtype {dtype!r}") from exc
+        return tag_of(dtype)
 
     def __init__(self, dtype: Any, shape: tuple[int, ...]):
         """Allocate a CuPy array of the requested dtype and shape."""

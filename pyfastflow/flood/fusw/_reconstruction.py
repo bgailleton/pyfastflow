@@ -21,7 +21,8 @@ ghost state of the boundary code of cell i when bit k of its face mask ``fmask``
 (``_boundary.py``; ``factor``: inflow time factor; the face count passed to
 the ghost counts the boundary faces selected by the mask).
 
-``make_axis(order, grid, side, limiter, real, relative=False)`` returns a helper
+``make_axis(order, grid, side, limiter, real, relative=False, surface=None)``
+returns a helper
 
     void fusw_axis(const real* h, const real* u, const real* v,
                    const real* z, const unsigned char* code,
@@ -45,6 +46,18 @@ giving the reconstructed depth, velocities and bed of cell i on its left
     (dhz - dh) / 2 from the bed of cell i, not the beds (no rounding to the
     float spacing of z, 1.2e-4 m at 1000 m in f32), and the surface
     differences are (h1 - h0) + (z1 - z0).
+  - ``surface`` (order 2): a limiter helper of the same signature
+    taking the place of L in dhz only (None: L). With L bounded by
+    min(|d1|, |d2|) (minmod) the surface of a cell on a face lies between
+    its own and the mid-face surface, so the face bed (the higher of the
+    two side beds) cannot rise above the surface of the wetter side. A
+    limiter reaching past min(|d1|, |d2|) (vanalbada, vanleer: up to 2 min)
+    breaks this on steep beds next to dry cells: the face depth of the
+    wet cell is 0 towards its lower dry neighbour while the bed step
+    inside the cell, (dhz - dh), still drives the flow, and the cell holds
+    a fixed point of water moving at a speed set by friction without
+    leaving (greenriver, 1 m: h 0.17 m, v 13.7 m/s). ``surface`` minmod
+    bounds dhz and keeps L for dh, u_n and u_t.
 
 Author: B.G (10/2026)
 """
@@ -82,7 +95,8 @@ __device__ void fusw_side(const {real}* h, const {real}* u, const {real}* v,
 ''', grid=grid, ghost=ghost)
 
 
-def make_axis(order: int, grid, side, limiter, real: str, relative: bool = False) -> Helper:
+def make_axis(order: int, grid, side, limiter, real: str, relative: bool = False,
+              surface=None) -> Helper:
     c = literal(real)
     signature = f'''
 __device__ void fusw_axis(const {real}* h, const {real}* u, const {real}* v,
@@ -100,6 +114,7 @@ __device__ void fusw_axis(const {real}* h, const {real}* u, const {real}* v,
     *zl = *zr = z[i];
 }}
 ''')
+    lz = "limiter" if surface is None else "surface"
     return Helper(signature + f'''
     {real} h0, n0, t0, z0, h2, n2, t2, z2;
     $ctx.side(h, u, v, z, code, fmask, i, axis == 0 ? 1 : 0, dx, factor, &h0, &n0, &t0, &z0)$;
@@ -109,8 +124,8 @@ __device__ void fusw_axis(const {real}* h, const {real}* u, const {real}* v,
     {real} t1 = axis == 0 ? v[i] : u[i];
     {real} z1 = z[i];
     {real} dh = $ctx.limiter(h1 - h0, h2 - h1)$;
-    {real} dhz = {"$ctx.limiter((h1 - h0) + (z1 - z0), (h2 - h1) + (z2 - z1))$" if relative else
-                  "$ctx.limiter(h1 - h0 + z1 - z0, h2 - h1 + z2 - z1)$"};
+    {real} dhz = {f"$ctx.{lz}((h1 - h0) + (z1 - z0), (h2 - h1) + (z2 - z1))$" if relative else
+                  f"$ctx.{lz}(h1 - h0 + z1 - z0, h2 - h1 + z2 - z1)$"};
     {real} dn = $ctx.limiter(n1 - n0, n2 - n1)$;
     {real} dt = $ctx.limiter(t1 - t0, t2 - t1)$;
     *hr = h1 + dh * {c(0.5)};
@@ -129,4 +144,4 @@ __device__ void fusw_axis(const {real}* h, const {real}* u, const {real}* v,
         *utl = t1 - dt * {c(0.5)};
     }}
 }}
-''', side=side, limiter=limiter)
+''', side=side, limiter=limiter, **({} if surface is None else {"surface": surface}))

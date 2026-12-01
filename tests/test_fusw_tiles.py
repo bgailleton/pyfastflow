@@ -47,7 +47,7 @@ def _program(**options):
 
 
 def _state(p):
-    return [p._handle(k).to_numpy() for k in ("h", "u", "v", "fx1", "fy1", "clock")]
+    return [p.handle(k).to_numpy() for k in ("h", "u", "v", "fx1", "fy1", "clock")]
 
 
 @pytest.mark.parametrize("options", [
@@ -97,10 +97,10 @@ def test_partial_tiles_match_the_full_run(order):
         if mode != "full":
             assert p.set_tiles(stage) == stage.size
         if mode == "unsynced":
-            hs = p._handle("hs").array.reshape(ny, nx)
+            hs = p.handle("hs").array.reshape(ny, nx)
             hs[:2 * t] = 0  # break hs = h on frozen tiles
         p.run(40)
-        runs.append((p._handle("h").to_numpy(), p._handle("clock").to_numpy()))
+        runs.append((p.handle("h").to_numpy(), p.handle("clock").to_numpy()))
         p.close()
     full, tiled = runs[0], runs[1]
     assert np.array_equal(full[0].reshape(ny, nx)[~_cells(stage, ty, tx, t, ny, nx)],
@@ -164,7 +164,7 @@ def test_relative_bed_frame_keeps_f32_on_a_high_bed(options):
         p.initialize()
         p.h.from_numpy(h.astype(dtype))
         p.run(200)
-        runs[name] = p._handle("h").to_numpy().astype(np.float64)
+        runs[name] = p.handle("h").to_numpy().astype(np.float64)
         p.close()
     assert float(np.abs(runs["relative"] - runs["f64"]).max()) < 1.0e-6
     assert float(np.abs(runs["absolute"] - runs["f64"]).max()) > 1.0e-5
@@ -236,7 +236,7 @@ def test_partial_blocks_match_the_full_run_at_order_2(stepping):
             inside[:n] = r2 < 30 ** 2
             f.set_blocks(inside.reshape(f.n_blocks, 64).any(axis=1))
         if mode == "unsynced":
-            f._handle("hs").array.reshape(-1)[:n] = 0
+            f.handle("hs").array.reshape(-1)[:n] = 0
         f.run(15)
         runs[mode] = (f.h[:n].copy(), f.time)
         f.close()
@@ -264,7 +264,7 @@ def test_tree_relative_bed_frame_keeps_f32_on_a_high_bed():
     leaf_bed = f.z.copy()
     f.close()
     f = flood(z.astype(np.float64), precision="f64")
-    f._handle("z").array[...] = leaf_bed.astype(cp.float64).reshape(f._handle("z").array.shape)  # same leaf beds
+    f.handle("z").array[...] = leaf_bed.astype(cp.float64).reshape(f.handle("z").array.shape)  # same leaf beds
     f.run(300)
     ref = f.h[: f.tree.n].copy()
     f.close()

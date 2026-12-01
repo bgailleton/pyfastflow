@@ -191,7 +191,7 @@ def extract_python_contract(template: Callable) -> Contract:
 # cupy surface: span text scan
 # ---------------------------------------------------------------------------
 
-_SPAN_RE = re.compile(r"\$(.*?)\$", re.S)
+_SPAN_RE = re.compile(r"\$(\s*ctx\.[^$]*?)\$")
 _PATH_RE = re.compile(r"^([\w.]+)")
 
 

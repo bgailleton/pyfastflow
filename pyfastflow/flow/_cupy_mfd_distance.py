@@ -1,7 +1,6 @@
 """Grid-aware drainage coordinates on a fixed MFD DAG."""
 
 from ._cupy_mfd_topology import direction_mask
-from ..core import new_uid
 from ._cupy_mfd_accum import persistent_grid_block
 from ..core.model import Kernel, Sequence
 
@@ -12,7 +11,7 @@ def build_mfd_distance(*, grid, n_flat: int, n_neighbours: int,
     n = int(n_flat)
     nn = int(n_neighbours)
     mask_type = direction_mask(nn)[1]
-    tag = f"md{new_uid()}"
+    tag = "md_flow_mfd_distance"
     launch, block = persistent_grid_block(
         blocks_per_sm=blocks_per_sm, threads=threads,
     )

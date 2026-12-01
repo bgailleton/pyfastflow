@@ -8,10 +8,10 @@ implicit linear hillslope diffusion on the shared PyFastFlow grid.
 transport-length deposition, and optional implicit surface diffusion.
 """
 
-from .program import GolemNoSedProgram, build_golem_nosed_program
-from .sed import GolemSedProgram, build_golem_sed_program
+from .program import GolemNoSedProgram
+from .sed import GolemSedProgram
 
 __all__ = [
-    "GolemNoSedProgram", "build_golem_nosed_program",
-    "GolemSedProgram", "build_golem_sed_program",
+    "GolemNoSedProgram",
+    "GolemSedProgram",
 ]

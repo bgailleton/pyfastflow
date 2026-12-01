@@ -8,14 +8,11 @@ from typing import Any
 import numpy as np
 
 from ..pool.base import DataHandle, new_uid
+from .dtypes import NP_TYPES
 from .errors import ArgumentError
 
 _NAMES = ("taichi", "quadrants", "cupy")
-_NP_DTYPES = {
-    "i32": np.int32, "i64": np.int64,
-    "f32": np.float32, "f64": np.float64,
-    "u8": np.uint8, "u32": np.uint32,
-}
+_NP_DTYPES = NP_TYPES
 
 
 class _ForeignDataHandle(DataHandle):

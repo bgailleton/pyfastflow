@@ -35,7 +35,12 @@ Configs:
     1: 0.09 % of the inflow, the f32 state a fixed point of the rounding,
     f64 still filling). f64 closes the budget;
   - ``order`` 1 | 2 (2: MUSCL reconstruction), ``limiter`` minmod |
-    vanalbada | vanleer, ``flux`` rusanov | hll | hll2 | hllc | hllc2,
+    vanalbada | vanleer, ``surface_limiter`` same | minmod | vanalbada |
+    vanleer (order 2: the limiter of the surface difference h + z; same:
+    ``limiter``, FullSWOF's; vanalbada and vanleer on h + z can close the
+    faces of a wet cell on a steep bed towards its dry lower neighbours
+    and hold it as a fixed jet, ``_reconstruction.py``; minmod does not),
+    ``flux`` rusanov | hll | hll2 | hllc | hllc2,
     ``face_bed`` max | central (face bed of the hydrostatic reconstruction,
     ``_common.face_bed``: max is FullSWOF's; central keeps the response of
     the flow to bed undulations of a few cells of the right sign at Froude
@@ -120,7 +125,8 @@ Parameters (f32; per-cell ones accept a scalar or an (ny, nx) array):
 ``rating_a`` / ``rating_b`` / ``rating_eta0``, ``friction_coefficient``,
 Green-Ampt ``ks``, ``kc``, ``dtheta``, ``psi``, ``zcrust``, ``imax``,
 eddy viscosity ``nu0`` (m2/s, added to every model), ``elder_lambda``;
-scalars ``gravity``, ``cfl``, ``dt``, ``dt_max`` (<= 0: cfl dx),
+scalars ``gravity``, ``cfl``, ``dt``, ``dt_max`` (<= 0: cfl dx; the
+three set by ``set_time_step``, the attribute ``dt`` is the last step),
 ``redo_tolerance`` (order 2, ``time_step="cfl"``: relative excess of dt
 over the CFL dt of the intermediate state accepted without a redo, default
 0; 1e-5 skips the redos of f32 rounding-level excesses), ``he_ca``,
@@ -170,14 +176,16 @@ from . import _diagnostics as diag
 from . import _edges as edges_mod
 from ._edges import has_edges, has_rc, n_units
 from ._common import mean_flux, periodic, stored_face_bed, tile_geometry
+from ._control import record_width
 from ._kernels import (
-    PARAM_ALIAS, codes_factory, diagnostic_factory, prepare_factory, record_width,
-    shear_factory, step_factory, tile_change_factory, tile_check, tile_sync_factory,
+    PARAM_ALIAS, codes_factory, diagnostic_factory, prepare_factory, shear_factory, step_factory,
+    tile_change_factory, tile_sync_factory,
 )
 from ._limiters import LIMITERS
 from ._riemann import FLUXES
 from ._shear import CELL_OUT, FACE_OUT, SHEAR_METHODS, SURFACE_SLOPES
 from ._terms import declare_terms
+from ._tiles import tile_check
 
 SHAPE = (Dim("ny"), Dim("nx"))
 _VOLUMES = ("rain", "source", "infiltration", "sink", "threshold")
@@ -228,6 +236,7 @@ def declare_fusw(d):
     d.config("precision", choices=tuple(PRECISIONS), default="f32")
     d.config("order", choices=(1, 2), default=2)
     d.config("limiter", choices=LIMITERS, default="minmod")
+    d.config("surface_limiter", choices=("same",) + LIMITERS, default="same")
     d.config("flux", choices=FLUXES, default="hll")
     d.config("face_bed", choices=FACE_BEDS, default="max")
     d.config("bed_frame", choices=("absolute", "relative"), default="relative")
@@ -356,11 +365,14 @@ def declare_fusw(d):
 
     d.group("grid", grid_structure, grid_parameters)
 
-    for name, factory in (("_step", step_factory), ("_prepare", prepare_factory),
-                          ("_codes", codes_factory), ("_tile_sync", tile_sync_factory),
-                          ("_tile_change", tile_change_factory),
-                          ("_edge_prime", edges_mod.edge_prime_factory)):
-        d.sequence(name, factory, alias=PARAM_ALIAS)
+    for name, factory, when in (
+            ("_step", step_factory, None), ("_prepare", prepare_factory, None),
+            ("_codes", codes_factory, None),
+            ("_tile_sync", tile_sync_factory,
+             lambda config: tile_geometry(config) is not None and int(config["order"]) == 2),
+            ("_tile_change", tile_change_factory, lambda config: tile_geometry(config) is not None),
+            ("_edge_prime", edges_mod.edge_prime_factory, has_edges)):
+        d.sequence(name, factory, alias=PARAM_ALIAS, when=when)
     for location in ("cell", "face"):
         for method in SHEAR_METHODS:
             d.sequence(f"_tau_{location}_{method}", shear_factory(location, method),
@@ -377,9 +389,9 @@ class FuswHost:
     ``Model`` declared with ``declare_fusw``."""
 
     def __init__(self, be, pool=None, **options):
-        super().__init__(be, pool, **edges_mod.edge_options(None, options))
-        if tile_geometry(self._config) is not None:
-            tile_check(self._config)
+        super().__init__(be, pool, **edges_mod.edge_options(options))
+        if tile_geometry(self.config) is not None:
+            tile_check(self.config)
         plan = None
         if self.edges is not None:
             plan = edges_mod.parse_edges(self.edges, self.segments, self.nx, self.ny)
@@ -404,15 +416,15 @@ class FuswHost:
         if plan is not None:
             cells, offsets = edges_mod.line_tables(plan, int(self.inflow_line_faces),
                                                    int(self.inflow_lines))
-            self._handle("line_cells").from_numpy(cells)
-            self._handle("line_offsets").from_numpy(offsets)
-            self._handle("line_series").array.fill(0)
-            self._handle("edge_index").from_numpy(plan.index)
+            self.handle("line_cells").from_numpy(cells)
+            self.handle("line_offsets").from_numpy(offsets)
+            self.handle("line_series").array.fill(0)
+            self.handle("edge_index").from_numpy(plan.index)
             object.__setattr__(self, "_edge_ready", True)
             self._push_edges()
             self._edge_prime()
         self._prepare()
-        if tile_geometry(self._config) is not None:
+        if tile_geometry(self.config) is not None:
             self.set_tiles()
 
     def set_tiles(self, stage=None, flux=None):
@@ -420,7 +432,7 @@ class FuswHost:
         advanced (S) or a bool mask of ty x tx tiles, ``flux`` ids of other
         tiles whose faces are also
         evaluated; ids t = tile row * tx + tile column, ty x tx tiles of
-        ``tile_size`` cells (``_kernels.tile_geometry``); None: every tile.
+        ``tile_size`` cells (``_common.tile_geometry``); None: every tile.
         The flux list F is S, its east and south neighbour tiles (they hold
         the east / south faces of S; across a periodic wrap, the first tile
         column / row) and ``flux``; the step is launched over F (run-time
@@ -429,12 +441,12 @@ class FuswHost:
         the step. Returns the number of tiles in S."""
         import cupy as cp
 
-        geo = tile_geometry(self._config)
+        geo = tile_geometry(self.config)
         if geo is None:
             raise ArgumentError("set_tiles needs tiles")
         n = geo[1] * geo[2]
-        tiles = self._handle("tile_list").array
-        count = self._handle("tile_count").array
+        tiles = self.handle("tile_list").array
+        count = self.handle("tile_count").array
         if stage is None:
             tiles[:] = cp.arange(n, dtype=cp.int32)
             count[:3] = cp.asarray((n, n, 0), dtype=cp.uint32)
@@ -453,7 +465,7 @@ class FuswHost:
         fg = f.reshape(geo[1], geo[2])
         fg[:, 1:] |= grid[:, :-1]
         fg[1:, :] |= grid[:-1, :]
-        px, py = periodic(self._config)
+        px, py = periodic(self.config)
         if px:
             fg[:, 0] |= grid[:, -1]
         if py:
@@ -467,7 +479,7 @@ class FuswHost:
         frozen = cp.flatnonzero(~s).astype(cp.int32) if int(self.order) == 2 else s[:0]
         sync = frozen.size > 0
         if sync:
-            self._handle("tile_sync").array[: frozen.size] = frozen
+            self.handle("tile_sync").array[: frozen.size] = frozen
         count[:3] = cp.asarray((ids_s.size + ids_x.size, ids_s.size, frozen.size if sync else 0),
                                dtype=cp.uint32)
         self.set_extent("tiles", max(1, ids_s.size + ids_x.size))
@@ -479,14 +491,14 @@ class FuswHost:
     def _push_edges(self):
         """Edge options to the device: codes, face bits, unit tables."""
         plan = self._edge_plan
-        codes = self._handle("boundary_type").to_numpy()
-        faces = self._handle("boundary_faces").to_numpy()
+        codes = self.handle("boundary_type").to_numpy()
+        faces = self.handle("boundary_faces").to_numpy()
         edges_mod.boundary_tables(plan, self._edge_opts, codes, faces)
-        self._handle("boundary_type").from_numpy(codes)
-        self._handle("boundary_faces").from_numpy(faces)
+        self.handle("boundary_type").from_numpy(codes)
+        self.handle("boundary_faces").from_numpy(faces)
         meta, param = edges_mod.device_tables(plan, self._edge_opts)
-        self._handle("edge_meta").from_numpy(meta)
-        self._handle("edge_param").from_numpy(param)
+        self.handle("edge_meta").from_numpy(meta)
+        self.handle("edge_param").from_numpy(param)
 
     def set_edge(self, unit, **options):
         """Options of an edge unit (an edge letter or a segment number; see
@@ -518,7 +530,7 @@ class FuswHost:
         plan = self._edge_plan
         if plan is None:
             raise ArgumentError("edge_flux needs edges")
-        st = self._handle("edge_state").to_numpy().reshape(plan.n_units, edges_mod.N_STATE)
+        st = self.handle("edge_state").to_numpy().reshape(plan.n_units, edges_mod.N_STATE)
         out = {}
         for u, lt in enumerate(plan.letters):
             row = {"letter": lt, "out": float(st[u, edges_mod.S_OUT]),
@@ -533,19 +545,26 @@ class FuswHost:
             out[plan.name(u)] = row
         return out
 
+    def set_time_step(self, dt=None, cfl=None, dt_max=None):
+        """Values of the time step parameters ``dt`` (fixed time step),
+        ``cfl`` and ``dt_max``; the ``dt`` attribute is the last step."""
+        for name, value in (("dt", dt), ("cfl", cfl), ("dt_max", dt_max)):
+            if value is not None:
+                self.accessor(name).set(float(value))
+
     def run(self, n=1):
         """Advance ``n`` steps; raise on a CFL violation (fixed time step)."""
         self._prepare()
         self._step(int(n))
-        control = self._handle("control").to_numpy()
+        control = self.handle("control").to_numpy()
         if control[K_CFL_ERROR]:
             raise RuntimeError(
                 f"FuswProgram: CFL condition violated (cfl > {self.cfl.read()}) "
-                f"with the fixed time step dt = {self.dt.read()}")
+                f"with the fixed time step dt = {self.accessor('dt').read()}")
 
     def run_until(self, t, chunk=100):
         """Advance to time ``t`` (s), ``chunk`` steps between time checks."""
-        clock = self._handle("clock")
+        clock = self.handle("clock")
         array = clock.to_numpy()
         array[C_T_END] = float(t)
         clock.from_numpy(array)
@@ -564,10 +583,10 @@ class FuswHost:
         of the last flux evaluation, m2/s; ``turbulence``) or spiral (spiral
         motion intensity I, m/s; ``secondary_flow``)."""
         if name in ("h", "u", "v", "infiltrated", "z", "nu", "spiral"):
-            return self._get_array(name)
-        h, u, v = (self._get_array(k) for k in ("h", "u", "v"))
+            return self.read_array(name)
+        h, u, v = (self.read_array(k) for k in ("h", "u", "v"))
         if name == "eta":
-            return self._get_array("z") + h
+            return self.read_array("z") + h
         if name == "qx":
             return h * u
         if name == "qy":
@@ -584,12 +603,12 @@ class FuswHost:
         with ``volumetric``): x faces (ny, nx + 1) or y faces (ny + 1, nx),
         positive towards +x / +row; ``mean``: the stage-averaged flux of the
         step (order 2 with ``mass_flux_mean`` or ``edges``)."""
-        if mean and not mean_flux(self._config):
+        if mean and not mean_flux(self.config):
             raise ArgumentError("face_flux(mean=True) needs order 2 with mass_flux_mean or edges")
         if mean:
-            out = self._get_array("fx1m" if axis == "x" else "fy1m")
+            out = self.read_array("fx1m" if axis == "x" else "fy1m")
         else:
-            out = self._get_array("fx1" if axis == "x" else "fy1")
+            out = self.read_array("fx1" if axis == "x" else "fy1")
         return out * self.dx if volumetric else out
 
     def budget(self):
@@ -599,16 +618,16 @@ class FuswHost:
         rain + source - infiltration - sink - threshold - out - stored
         (in f32 also the depth changes below the float spacing of h that
         the update rounds away, see ``precision``)."""
-        raw = self._handle("budget").to_numpy()
+        raw = self.handle("budget").to_numpy()
         out = {name: float(raw[k]) for k, name in enumerate(_VOLUMES)}
         faces = {}
         for code_name, code in BOUNDARY_CODES.items():
             base = B_FACE + N_FACE_TERMS * code
             faces[code_name] = {term: float(raw[base + t]) for t, term in enumerate(FACE_TERMS)}
         out["boundary"] = faces
-        stored = float(self._handle("h").array.sum(dtype="float64")) * self.dx * self.dx
+        stored = float(self.handle("h").array.sum(dtype="float64")) * self.dx * self.dx
         if self.infiltration != "none":
-            stored_inf = float(self._handle("infiltrated").array.sum(dtype="float64")) * self.dx * self.dx
+            stored_inf = float(self.handle("infiltrated").array.sum(dtype="float64")) * self.dx * self.dx
         else:
             stored_inf = 0.0
         out["stored"] = stored
@@ -624,7 +643,7 @@ class FuswHost:
         cols = np.asarray(cols, dtype=np.int64).ravel()
         if rows.size != int(self.n_probes) or cols.size != rows.size:
             raise ArgumentError(f"set_probes: expected {self.n_probes} rows and cols")
-        self._handle("probe_index").from_numpy((rows * self.nx + cols).astype(np.int32))
+        self.handle("probe_index").from_numpy((rows * self.nx + cols).astype(np.int32))
 
     def set_series(self, name, times, factors):
         """(time, factor) table of ``rain``, ``inflow`` or ``source``; takes
@@ -635,7 +654,7 @@ class FuswHost:
         factors = np.asarray(factors, dtype=np.float64).ravel()
         if times.size != int(getattr(self, f"{name}_series")) or factors.size != times.size:
             raise ArgumentError(f"set_series: {name}_series={getattr(self, f'{name}_series')} rows expected")
-        self._handle(f"{name}_table").from_numpy(np.stack([times, factors], axis=1).ravel())
+        self.handle(f"{name}_table").from_numpy(np.stack([times, factors], axis=1).ravel())
 
     def records(self):
         """Rows recorded since the last call, then cleared: time, dt, probe
@@ -644,11 +663,11 @@ class FuswHost:
         ``record_capacity``."""
         if int(self.record_capacity) == 0:
             raise ArgumentError("records() requires record_capacity > 0")
-        control = self._handle("control").to_numpy()
+        control = self.handle("control").to_numpy()
         every = int(self.record_interval.read())
         done = int(control[K_STEP]) // every if every > 0 else 0
         rows = max(0, min(done - int(control[K_REC_BASE]), int(self.record_capacity)))
-        data = self._handle("records").to_numpy().reshape(int(self.record_capacity), -1)[:rows]
+        data = self.handle("records").to_numpy().reshape(int(self.record_capacity), -1)[:rows]
         p = int(self.n_probes)
         out = {
             "time": data[:, 0].copy(), "dt": data[:, 1].copy(),
@@ -659,7 +678,7 @@ class FuswHost:
         }
         control[K_REC_BASE] = done
         control[K_REC_OVERFLOW] = 0
-        self._handle("control").from_numpy(control)
+        self.handle("control").from_numpy(control)
         return out
 
     def set_inflow_line(self, k, rows, cols, sides, discharge, slope):
@@ -695,17 +714,17 @@ class FuswHost:
         index = rows * self.nx + cols
         bits = np.array([1 << _SIDES[side] for side in sides], dtype=np.uint8)
 
-        codes = self._handle("boundary_type").to_numpy()
-        faces = self._handle("boundary_faces").to_numpy()
+        codes = self.handle("boundary_type").to_numpy()
+        faces = self.handle("boundary_faces").to_numpy()
         codes[index] = BOUNDARY_CODES["inflow"]
         mask = np.zeros(self.nx * self.ny, dtype=np.uint8)
         np.bitwise_or.at(mask, index, bits)
         faces[index] = mask[index]
-        self._handle("boundary_type").from_numpy(codes)
-        self._handle("boundary_faces").from_numpy(faces)
+        self.handle("boundary_type").from_numpy(codes)
+        self.handle("boundary_faces").from_numpy(faces)
 
-        offsets = self._handle("line_offsets").to_numpy()
-        cells = self._handle("line_cells").to_numpy()
+        offsets = self.handle("line_offsets").to_numpy()
+        cells = self.handle("line_cells").to_numpy()
         groups = [cells[offsets[j]:offsets[j + 1]] for j in range(n_lines)]
         groups[int(k)] = index.astype(np.int32)
         packed = np.concatenate(groups)
@@ -713,26 +732,26 @@ class FuswHost:
             raise ArgumentError(f"set_inflow_line: {packed.size} faces exceed inflow_line_faces={cells.size}")
         cells[:packed.size] = packed
         offsets = np.concatenate([[0], np.cumsum([g.size for g in groups])]).astype(np.int32)
-        self._handle("line_cells").from_numpy(cells)
-        self._handle("line_offsets").from_numpy(offsets)
-        self._handle("inflow_q").array.fill(0)
-        self._handle("inflow_depth").array.fill(0)
-        self._handle("line_last").array.fill(-1)
+        self.handle("line_cells").from_numpy(cells)
+        self.handle("line_offsets").from_numpy(offsets)
+        self.handle("inflow_q").array.fill(0)
+        self.handle("inflow_depth").array.fill(0)
+        self.handle("line_last").array.fill(-1)
         self.set_line_discharge(k, discharge, slope)
 
     def set_line_discharge(self, k, discharge, slope=None):
         """Total discharge (m3/s) of inflow line ``k``, and its energy slope
         when given."""
-        q = self._handle("line_q").to_numpy()
+        q = self.handle("line_q").to_numpy()
         q[int(k)] = float(discharge)
-        self._handle("line_q").from_numpy(q)
+        self.handle("line_q").from_numpy(q)
         if slope is not None:
-            s = self._handle("line_slope").to_numpy()
+            s = self.handle("line_slope").to_numpy()
             s[int(k)] = float(slope)
-            self._handle("line_slope").from_numpy(s)
-            last = self._handle("line_last").to_numpy()
+            self.handle("line_slope").from_numpy(s)
+            last = self.handle("line_last").to_numpy()
             last[int(k)] = -1.0
-            self._handle("line_last").from_numpy(last)
+            self.handle("line_last").from_numpy(last)
 
     def shear_stress(self, method="friction"):
         """Bed shear stress per cell (Pa) of the current state, (tau_x,
@@ -819,13 +838,13 @@ class FuswHost:
         return np.where(moving, np.arctan(a * s / safe), 0.0)
 
     def _clock(self, index):
-        return float(self._handle("clock").to_numpy()[index])
+        return float(self.handle("clock").to_numpy()[index])
 
     time = property(lambda self: self._clock(C_TIME), doc="Simulated time (s).")
-    last_dt = property(lambda self: self._clock(C_DT), doc="Time step of the last step (s).")
-    steps = property(lambda self: int(self._handle("control").to_numpy()[K_STEP]),
+    dt = property(lambda self: self._clock(C_DT), doc="Time step of the last step (s).")
+    steps = property(lambda self: int(self.handle("control").to_numpy()[K_STEP]),
                      doc="Steps run since initialize.")
-    restarts = property(lambda self: int(self._handle("control").to_numpy()[K_TOTAL_RESTARTS]),
+    restarts = property(lambda self: int(self.handle("control").to_numpy()[K_TOTAL_RESTARTS]),
                         doc="First stages recomputed with a smaller dt since initialize.")
     outlet_mask = property(lambda self: GridMaskAccessor(self, "OUTLET_MASK", "outlet='mask'"))
     nodata_mask = property(lambda self: GridMaskAccessor(self, "NODATA_MASK", "nodata=True"))
@@ -839,9 +858,5 @@ class FuswProgram(FuswHost, Model):
         declare_fusw(d)
 
 
-def build_fusw_program() -> type:
-    """The FuswProgram class."""
-    return FuswProgram
 
-
-__all__ = ["FuswProgram", "FuswHost", "build_fusw_program", "declare_fusw", "BOUNDARY_CODES"]
+__all__ = ["FuswProgram", "FuswHost", "declare_fusw", "BOUNDARY_CODES"]

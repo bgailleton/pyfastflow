@@ -12,10 +12,13 @@
     ``fn(ns)`` called on the host with the namespace (``ns[name]``, or
     ``ns.<name>`` for a name that is not a ``Namespace`` member, is a value:
     ``ns["counter"].read()``, ``ns.h.to_numpy()``).
-``seq.loop(name, body, times, until=None)``
+``seq.loop(name, body, times, until=None, check_every=1)``
     ``body`` (a ``Sequence``) run ``times`` times (an int, or ``fn(ns)``
-    evaluated once on entry), stopping after an iteration for which
-    ``until(ns)`` is true.
+    evaluated once on entry), stopping when ``until(ns)`` is true;
+    ``until`` is evaluated after every ``check_every`` iterations (and
+    after the last), so up to ``check_every - 1`` iterations may run past
+    the one that satisfied it: meant for a body that changes nothing once
+    converged.
 
 ``compile_sequence(seq, be, ns)`` gives a ``CompiledSequence``. Calling it
 runs every step once; ``run(n, unroll)`` runs it ``n`` times. A sequence of
@@ -24,7 +27,14 @@ kernel launches only (no host step, no loop) runs on a backend with graphs
 largest power of two at most ``min(remaining, unroll)``; graphs are kept per
 set of buffers (the ``GRAPH_KEYS`` most recent) and per run-time extent
 values. Parameter values are read by the kernels at run time and need no
-new capture. Host readbacks (``Parameter.read()``) synchronize: that is the
+new capture. Otherwise, with ``unroll`` > 0 on a backend with graphs, each
+run of consecutive kernel launches between host steps and loops (a
+segment) of at least two launches runs as one captured graph, and a loop
+whose body is one segment runs the iterations between two ``until``
+checks (every iteration of a loop without ``until``) as one graph; these
+graphs are kept per set of buffers and run-time extent values as above,
+and per iteration count. The set of buffers is read again only after a data argument
+of some compiled kernel changed (``CompiledKernel.swap``). Host readbacks (``Parameter.read()``) synchronize: that is the
 cost of a host step or loop.
 
 ``swap(key, handle)`` re-points the data arguments of ``key`` in every
@@ -50,7 +60,7 @@ Author: B.G (11/2026)
 from collections import namedtuple
 
 from ..context.errors import BuildError
-from .compile import CompileError, _params, _short, compile_kernel
+from .compile import CompileError, _params, _short, compile_kernel, swap_count
 from .recipe import Group, Kernel, RecipeError
 
 GRAPH_KEYS = 4
@@ -64,7 +74,7 @@ class Sequence:
     """An ordered schedule of steps (module docstring)."""
 
     def __init__(self):
-        self.steps = []  # ("kernel"|"sequence", name, recipe, rename) | ("host", name, fn) | ("loop", name, body, times, until)
+        self.steps = []  # ("kernel"|"sequence", name, recipe, rename) | ("host", name, fn) | ("loop", name, body, times, until, every)
         self._names = set()
 
     def _name(self, name):
@@ -93,14 +103,16 @@ class Sequence:
         self.steps.append(("host", name, fn))
         return self
 
-    def loop(self, name, body, times, until=None):
+    def loop(self, name, body, times, until=None, check_every=1):
         """Append a host-driven loop over ``body`` (module docstring)."""
         self._name(name)
         if not isinstance(body, Sequence) or not body.steps:
             raise SequenceError(f"loop {name!r}: body must be a non-empty Sequence")
         if not (isinstance(times, int) or callable(times)) or (until is not None and not callable(until)):
             raise SequenceError(f"loop {name!r}: times is an int or fn(ns), until None or fn(ns)")
-        self.steps.append(("loop", name, body, times, until))
+        if not isinstance(check_every, int) or check_every < 1:
+            raise SequenceError(f"loop {name!r}: check_every must be an int >= 1")
+        self.steps.append(("loop", name, body, times, until, check_every))
         return self
 
     def __repr__(self):
@@ -122,8 +134,8 @@ def _rebase(entries, prefix):
         if entry[0] == "kernel":
             entry = ("kernel", entry[1], prefix + entry[2])
         elif entry[0] == "loop":
-            _, body, times, until, ns, path = entry
-            entry = ("loop", _rebase(body, prefix), times, until, ns, prefix + path)
+            _, body, times, until, ns, path, every = entry
+            entry = ("loop", _rebase(body, prefix), times, until, ns, prefix + path, every)
         out.append(entry)
     return out
 
@@ -151,7 +163,65 @@ def _flatten(seq, ns, be, out, kernels, cache):
         else:
             body = []
             _flatten(step[2], ns, be, body, kernels, cache)
-            out.append(("loop", _rebase(body, (name,)), step[3], step[4], ns, (name,)))
+            out.append(("loop", _rebase(body, (name,)), step[3], step[4], ns, (name,), step[5]))
+
+
+MIN_SEGMENT = 2
+"""Fewest launches of a segment run as a captured graph (one launch replays no faster)."""
+
+
+class _Segment:
+    """Consecutive kernel launches of a sequence, run eagerly or as captured
+    graphs of ``count`` repetitions."""
+
+    __slots__ = ("kernels", "graphs", "key", "key_swaps")
+
+    def __init__(self, kernels):
+        self.kernels = tuple(kernels)
+        self.graphs = {}
+        self.key = self.key_swaps = None
+
+    def launch(self, be, count, graphs):
+        if not graphs or (count == 1 and len(self.kernels) < MIN_SEGMENT):
+            for _ in range(count):
+                for k in self.kernels:
+                    k()
+            return
+        if self.key_swaps != swap_count():
+            self.key = tuple(be.buffer_key(a) for k in self.kernels for a in k.launch_args())
+            self.key_swaps = swap_count()
+        cached = self.graphs.pop(self.key, None) or {}
+        self.graphs[self.key] = cached
+        while len(self.graphs) > GRAPH_KEYS:
+            self.graphs.pop(next(iter(self.graphs)))
+        sub = (tuple(k.extent_entries for k in self.kernels), count)
+        replay = cached.get(sub)
+        if replay is None:
+            def record():
+                for _ in range(count):
+                    for k in self.kernels:
+                        k()
+            replay = cached[sub] = be.capture(record)
+        replay()
+
+
+def _plan(entries):
+    """``entries`` with every run of consecutive kernel entries one ``("segment", _Segment)``."""
+    out, run = [], []
+    for entry in entries:
+        if entry[0] == "kernel":
+            run.append(entry[1])
+            continue
+        if run:
+            out.append(("segment", _Segment(run)))
+            run = []
+        if entry[0] == "loop":
+            _, body, times, until, ns, path, every = entry
+            entry = ("loop", _plan(body), times, until, ns, path, every)
+        out.append(entry)
+    if run:
+        out.append(("segment", _Segment(run)))
+    return out
 
 
 class CompiledSequence:
@@ -162,7 +232,9 @@ class CompiledSequence:
         self._kernels = kernels
         self._be = be
         self._graphs = {}
+        self._key = self._key_swaps = None
         self.device_only = all(e[0] == "kernel" for e in entries)
+        self._plan = _plan(entries)
         self.last_trip_counts = {}
 
     @property
@@ -205,37 +277,55 @@ class CompiledSequence:
         walk(self._entries)
         return out
 
-    def _run(self, entries, trips):
-        for entry in entries:
-            if entry[0] == "kernel":
-                entry[1]()
+    def _run(self, plan, trips, graphs):
+        be = self._be
+        for entry in plan:
+            if entry[0] == "segment":
+                entry[1].launch(be, 1, graphs)
             elif entry[0] == "host":
                 entry[1](entry[2])
             else:
-                _, body, times, until, ns, path = entry
-                times = int(times(ns)) if callable(times) else int(times)
+                _, body, times, until, ns, path, every = entry
+                times = max(0, int(times(ns)) if callable(times) else int(times))
+                block = every if until is not None else max(1, times)
+                single = len(body) == 1 and body[0][0] == "segment"
                 taken = 0
-                for _ in range(max(0, times)):
-                    self._run(body, trips)
-                    taken += 1
+                while taken < times:
+                    count = min(block, times - taken)
+                    if single:
+                        body[0][1].launch(be, count, graphs)
+                    else:
+                        for _ in range(count):
+                            self._run(body, trips, graphs)
+                    taken += count
                     if until is not None and bool(until(ns)):
                         break
                 trips.setdefault(path, []).append(taken)
 
-    def __call__(self):
+    def _call(self, graphs):
         trips = {}
-        self._run(self._entries, trips)
+        self._run(self._plan, trips, graphs)
         self.last_trip_counts = {".".join(path): tuple(counts) for path, counts in trips.items()}
+
+    def __call__(self):
+        self._call(False)
 
     def run(self, n=1, unroll=0):
         """Run ``n`` times, through captured graphs when possible (module docstring)."""
         n = max(0, int(n))
         be = self._be
-        if int(unroll) <= 0 or not self.device_only or not be.graphs:
+        if int(unroll) <= 0 or not be.graphs:
             for _ in range(n):
                 self()
             return
-        key = tuple(be.buffer_key(a) for k in self._kernels for a in k.launch_args())
+        if not self.device_only:
+            for _ in range(n):
+                self._call(True)
+            return
+        if self._key_swaps != swap_count():
+            self._key = tuple(be.buffer_key(a) for k in self._kernels for a in k.launch_args())
+            self._key_swaps = swap_count()
+        key = self._key
         graphs = self._graphs.pop(key, None) or {}
         self._graphs[key] = graphs
         while len(self._graphs) > GRAPH_KEYS:
@@ -254,6 +344,15 @@ class CompiledSequence:
 
     def close(self):
         self._graphs.clear()
+
+        def clear(plan):
+            for entry in plan:
+                if entry[0] == "segment":
+                    entry[1].graphs.clear()
+                elif entry[0] == "loop":
+                    clear(entry[1])
+
+        clear(self._plan)
         for k in self._kernels:
             k.close()
 

@@ -291,8 +291,8 @@ class SaleveProgram:
         if self._cliff is None:
             cliff = SaleveCliffProgram(
                 self.flow._be, nx=self._finest_nx, ny=self._finest_ny,
-                topology=self.flow._config["topology"],
-                boundary=self.flow._config["boundary"],
+                topology=self.flow.config["topology"],
+                boundary=self.flow.config["boundary"],
             )
             cliff.rec.adopt(self.flow.rec.array)
             cliff.physical_z.adopt(self.flow.z.array)

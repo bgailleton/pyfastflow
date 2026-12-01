@@ -233,7 +233,7 @@ class MeshHost:
         self.left_unsplit = 0
 
     def _field(self, name):
-        return self._handle(name).array.reshape(-1)
+        return self.handle(name).array.reshape(-1)
 
     @property
     def h(self):
@@ -285,7 +285,7 @@ class MeshFlood(MeshHost, Model):
                          params=params)
         self._put_rain(rain)
         for name in self.zeroed + ("source",):
-            self._handle(name).array.fill(0)
+            self.handle(name).array.fill(0)
         self._rain_reset()
 
     def set_time_step(self, dt=None, cfl=None, dt_max=None):
@@ -297,7 +297,7 @@ class MeshFlood(MeshHost, Model):
     def reset(self):
         """Back to dry at time zero on the current mesh; the balance restarts."""
         for name in self.zeroed:
-            self._handle(name).array.fill(0)
+            self.handle(name).array.fill(0)
         self.stop_reason = None
         self.left_unsplit = 0
         self._rain_reset()

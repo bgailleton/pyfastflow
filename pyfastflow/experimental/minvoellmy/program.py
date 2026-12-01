@@ -236,23 +236,23 @@ class MinVoellmyProgram(Model):
         h are kept); open-face tables from the edges."""
         for name in ("uh", "vh", "wh", "stat", "clock", "control", "flag_a",
                      "flag_b") + ALT:
-            self._handle(name).array.fill(0)
+            self.handle(name).array.fill(0)
         if self.time_step == "cfl":
-            self._handle("flag_near").array.fill(0)
-        if outflow(self._config):
+            self.handle("flag_near").array.fill(0)
+        if outflow(self.config):
             plan = self._edge_plan
-            self._handle("open_faces").from_numpy(open_face_bits(plan))
-            self._handle("edge_index").from_numpy(plan.index.astype(np.int32))
-            self._handle("edge_out").array.fill(0)
+            self.handle("open_faces").from_numpy(open_face_bits(plan))
+            self.handle("edge_index").from_numpy(plan.index.astype(np.int32))
+            self.handle("edge_out").array.fill(0)
 
     def release(self, depth):
         """Detach a layer of thickness ``depth`` ((ny, nx), m) from the bed
         and set it moving: b -= depth, h += depth (the surface b + h is
         unchanged, the scar stays in b)."""
         import cupy as cp
-        d = cp.asarray(np.asarray(depth).ravel(), dtype=self._handle("b").array.dtype)
-        self._handle("b").array[...] -= d
-        self._handle("h").array[...] += d
+        d = cp.asarray(np.asarray(depth).ravel(), dtype=self.handle("b").array.dtype)
+        self.handle("b").array[...] -= d
+        self.handle("h").array[...] += d
 
     def run(self, n=1):
         """Advance ``n`` steps (the wet flags are first rebuilt from the
@@ -273,19 +273,19 @@ class MinVoellmyProgram(Model):
         """Volume (m3) out through the open faces of every unit (edge
         letter or segment number); 0 for W / P units."""
         plan = self._edge_plan
-        vol = (self._handle("edge_out").to_numpy() if outflow(self._config)
+        vol = (self.handle("edge_out").to_numpy() if outflow(self.config)
                else np.zeros(plan.n_units))
         return {(EDGES[u] if u < 4 else u - 4): float(vol[u]) for u in range(plan.n_units)}
 
     def _clock(self, k):
-        return float(self._handle("clock").to_numpy()[k])
+        return float(self.handle("clock").to_numpy()[k])
 
     time = property(lambda self: self._clock(mk.C_TIME))
     dt = property(lambda self: self._clock(mk.C_DT))
     steps = property(lambda self: int(self._clock(mk.C_STEPS)))
     outflow = property(lambda self: self._clock(mk.C_OUT))
     volume = property(lambda self: float(
-        self._handle("h").array.sum(dtype=np.float64)) * self.dx * self.dx)
+        self.handle("h").array.sum(dtype=np.float64)) * self.dx * self.dx)
 
     @property
     def speed(self):

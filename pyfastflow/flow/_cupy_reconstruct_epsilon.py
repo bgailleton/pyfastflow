@@ -1,6 +1,5 @@
 """CUDA epsilon reconstruction helpers for filled-surface routing."""
 
-from ..core import new_uid
 from ..core.model import Kernel
 
 
@@ -22,7 +21,7 @@ def build_hops_init(*, n_flat: int) -> Kernel:
     Kernel
 
     """
-    t = f"gfh{new_uid()}"
+    t = "gfh_flow_hops_init"
     return (
         Kernel(f"""
 extern "C" __global__ void {t}_hops_init(const int* parent, const float* filled, float* dist, int* anc) {{
@@ -80,7 +79,7 @@ def build_hops_jump(*, n_flat: int) -> Kernel:
     Kernel
 
     """
-    t = f"gfj{new_uid()}"
+    t = "gfj_flow_hops_jump"
     return (
         Kernel(f"""
 extern "C" __global__ void {t}_hops_jump(

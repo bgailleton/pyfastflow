@@ -71,6 +71,6 @@ while True:
     flood.run(STEPS_PER_FRAME)
     h = flood.h.to_numpy()
     imh.set_data(np.ma.masked_less(h, DEPTH_MIN))
-    ax.set_title(f"FullSWOF point inflow | t {flood.time:.0f} s | dt {flood.last_dt:.3f} s")
+    ax.set_title(f"FullSWOF point inflow | t {flood.time:.0f} s | dt {flood.dt:.3f} s")
     fig.canvas.draw_idle()
     fig.canvas.start_event_loop(0.01)

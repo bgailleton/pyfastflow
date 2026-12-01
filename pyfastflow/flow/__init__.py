@@ -613,8 +613,8 @@ def relax_passes(relax) -> Sequence:
             .host("bump_pass", lambda ns: ns.pass_index.set(int(ns.pass_index.read()) + 1)))
 
 
-from .sfd import SFDFlowProgram, build_sfd_flow_program
-from .mfd import MFDFlowProgram, build_mfd_flow_program
+from .sfd import SFDFlowProgram
+from .mfd import MFDFlowProgram
 
 
 def make_sfd_linear_decline(be, grid, *, n_flat: int, n_neighbours: int):

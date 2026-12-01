@@ -141,7 +141,8 @@ from pyfastflow.flood.fusw import _edges as fe
 from pyfastflow.flood.fusw._common import (C_DT, C_INFLOW, C_RAIN, C_SOURCE, block_reduce_text, literal,
                                            mean_flux, real_type, zoff)
 from pyfastflow.flood.fusw._edges import has_rc, has_rp, rp_geometry_text
-from pyfastflow.flood.fusw._kernels import LINE_BLOCK, step_factory as fusw_step_factory
+from pyfastflow.flood.fusw._kernels import step_factory as fusw_step_factory
+from pyfastflow.flood.fusw._lines import LINE_BLOCK
 
 from ._laws import prelude
 

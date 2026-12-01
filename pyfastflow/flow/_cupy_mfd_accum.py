@@ -3,7 +3,6 @@
 import cupy as cp
 
 from ._cupy_mfd_topology import direction_mask
-from ..core import new_uid
 from ..core.model import Kernel, Sequence
 
 
@@ -114,7 +113,7 @@ def build_persistent_mfd(
     """
     NN = int(n_neighbours)
     mask_type = direction_mask(NN)[1]
-    t = f"pm{new_uid()}"
+    t = "pm_flow_persistent_mfd"
     persistent_grid, persistent_block = persistent_grid_block(
         blocks_per_sm=blocks_per_sm, threads=threads,
     )
@@ -253,7 +252,7 @@ def build_persistent_subset_mfd(
     """
     NN = int(n_neighbours)
     mask_type = direction_mask(NN)[1]
-    t = f"ps{new_uid()}"
+    t = "ps_flow_persistent_subset_mfd"
     persistent_grid, persistent_block = persistent_grid_block(
         blocks_per_sm=blocks_per_sm, threads=threads,
     )

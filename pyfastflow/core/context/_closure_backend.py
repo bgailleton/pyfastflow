@@ -6,10 +6,7 @@ Author: B.G (11/2026)
 from types import FunctionType
 from typing import Any, ClassVar
 
-import numpy as np
-
-from .errors import ArgumentError
-from .parameter import MODES, Parameter
+from .parameter import Parameter
 
 
 def specialize_closure(template, globals_: dict[str, Any]) -> FunctionType:
@@ -77,177 +74,27 @@ class ClosureBackendParameter(Parameter):
     Parameter backed by a const python value or by pooled device storage.
 
     Concrete backends subclass this and pin `_backend` to their module; the
-    dtype mapping and the device view are written once here against the names
-    both modules share.
+    backend dtype and the device view are written once here against the
+    names both modules share.
 
     """
 
     _backend: ClassVar[Any]
+    _SCALAR_INDEX = None
 
     def __init__(self, name: str, *, dtype: str, mode: str, value, pool, shape: tuple = ()):
-        """
-        Declare one parameter and give it its initial value.
-
-        scalar and field take pooled storage straight away; const stays a
-        plain python value.
-
-        Parameters
-        ----------
-        name : str
-        dtype : str
-            Short dtype tag (``"f32"``, ``"i32"``, ...).
-        mode : str
-            One of MODES ("const", "scalar", "field").
-        value : Any
-            Initial value.
-        pool : Pool
-            Device-buffer pool backing scalar/field storage.
-        shape : tuple, optional
-            Field storage shape. Field parameters require a non-empty shape.
-        Raises
-        ------
-        ArgumentError
-            If `mode` is not in MODES, `dtype` is not a tag, or field mode
-            is given without a shape.
-
-        """
-        if mode not in MODES:
-            raise ArgumentError(f"{name}: mode must be one of {sorted(MODES)}, got {mode!r}")
-        if not isinstance(dtype, str):
-            raise TypeError(f"{name}: dtype must be a short tag string, got {type(dtype).__name__}")
-        try:
-            backend_dtype = getattr(self._backend, dtype)
-        except AttributeError as exc:
-            raise ArgumentError(f"{name}: unknown dtype tag {dtype!r}") from exc
-        shape = tuple(shape)
-
-        super().__init__()
-        self.name = name
-        self.dtype = dtype
-        self.backend_dtype = backend_dtype
-        self.mode = mode
-        self._pool = pool
-        self._const_value: Any = None
-        self._handle = None
         self._device_view: ClosureParamDeviceView | None = None
-
-        if mode == "scalar":
-            self._handle = pool.get_data(dtype, ())
-        elif mode == "field":
-            if not shape:
-                raise ArgumentError(f"{name}: field mode requires shape=(...)")
-            self._handle = pool.get_data(dtype, shape)
-
-        self._store(value)
+        super().__init__(name, dtype=dtype, mode=mode, value=value, pool=pool, shape=shape)
 
     @classmethod
-    def _numpy_dtype(cls, dtype):
-        """
-        Map a backend dtype (`ti.*`/`qd.*`) to the numpy dtype used for
-        host-side (de)serialization.
-
-        """
-        backend = cls._backend
-        for tag, np_dtype in (("u8", np.uint8), ("u32", np.uint32), ("i32", np.int32),
-                              ("i64", np.int64), ("f32", np.float32), ("f64", np.float64)):
-            if dtype == getattr(backend, tag):
-                return np_dtype
-        raise ArgumentError(f"unsupported backend dtype {dtype!r}")
-
-    def _host_value(self):
-        """
-        The python value for const mode, the backing DataHandle otherwise.
-
-        """
-        return self._const_value if self.mode == "const" else self._handle
-
-    def set(self, value) -> None:
-        """
-        Overwrite the whole value: a device write for scalar, a full
-        host->device copy for field. const is immutable - see Parameter.set.
-
-        Raises
-        ------
-        ParameterError
-            If this parameter's mode is const.
-
-        """
-        if self.mode == "const":
-            from .errors import ParameterError
-
-            raise ParameterError(
-                f"{self.name}: const parameter is immutable; make a new Parameter and "
-                f"compile again against it"
-            )
-        self._store(value)
-
-    def _store(self, value) -> None:
-        """
-        Write `value` according to the mode, with no immutability check - the
-        one path that may set a const, used by __init__ to place its initial
-        value.
-
-        """
-        if self.mode == "const":
-            self._const_value = self._numpy_dtype(self.backend_dtype)(value).item()
-        elif self.mode == "scalar":
-            self._handle.array[None] = value
-        else:  # field
-            arr = np.asarray(value, dtype=self._numpy_dtype(self.backend_dtype)).reshape(-1)
-            self._handle.array.from_numpy(arr)
-
-    def set_node(self, node, value) -> None:
-        """
-        Host-side single-cell write. scalar ignores node; const is read-only.
-
-        Raises
-        ------
-        ParameterError
-            If this parameter's mode is const.
-
-        """
-        if self.mode == "const":
-            from .errors import ParameterError
-
-            raise ParameterError(f"{self.name}: const parameter is read-only")
-        if self.mode == "scalar":
-            self._handle.array[None] = value
-        else:  # field
-            self._handle.array[node] = value
-
-    def read(self):
-        """
-        Host-side scalar read - see Parameter.read for the contract.
-
-        Raises
-        ------
-        ParameterError
-            If this parameter's mode is field.
-
-        """
-        if self.mode == "const":
-            return self._const_value
-        if self.mode == "field":
-            from .errors import ParameterError
-
-            raise ParameterError(
-                f"{self.name}: read() is for scalar/const only; a field is not meant to be "
-                f"read back to the host as a whole"
-            )
-        return self._numpy_dtype(self.backend_dtype)(self._handle.array.to_numpy()).item()
+    def _backend_dtype(cls, tag: str):
+        return getattr(cls._backend, tag)
 
     def destroy(self) -> None:
-        """
-        Return any pooled storage to the pool. const mode owns none, so this
-        is a no-op there. Raises ParameterError while a bound object still holds
-        this Parameter (see Parameter._assert_unbound).
-
-        """
-        self._assert_unbound("destroy")
-        if self._handle is not None:
-            self._pool.release_data(self._handle)
-            self._handle = None
-            self._device_view = None  # a cached view closes over the released handle
+        """Parameter.destroy, dropping the cached device view, which closes
+        over the released storage."""
+        super().destroy()
+        self._device_view = None
 
     def device_view(self) -> ClosureParamDeviceView:
         """

@@ -2,7 +2,6 @@
 
 import math
 
-from ..core import new_uid
 from ..core.model import Helper
 
 _SQRT2 = math.sqrt(2.0)
@@ -12,7 +11,7 @@ def build_group(group, *, topology, boundary, nodata, outlet):
     """Add the selected CuPy grid helpers to the parts mapping ``group``."""
     periodic_x = boundary in ("periodic_EW", "periodic_EW_NS")
     periodic_y = boundary in ("periodic_NS", "periodic_EW_NS")
-    t = f"pf{new_uid()}"
+    t = "pf_grid_group"
     d8 = topology == "D8"
 
     row = Helper(f"__device__ int {t}_row(int i) {{ return i / $ctx.NX.get(0)$; }}")

@@ -6,7 +6,10 @@ by name when it is compiled (``compile.py``, ``Namespace``).
 
 ``Helper(template, **parts)``
     A device function. Its template is a python ``def`` (Taichi /
-    Quadrants) or CUDA text (cupy, one ``__device__`` function).
+    Quadrants) or CUDA text (cupy): one ``__device__`` function, optionally
+    with ``__constant__`` declarations, and nothing else at top level (the
+    compile renames these per part path; another function, a type or a
+    macro would be defined again for each path).
 ``Kernel(template, *, domain=None, block=None, dtypes=None, **parts)``
     A device entry point. Its data are the template's arguments after
     ``ctx`` (python) or the ``__global__`` parameters (cupy); ``dtypes``
@@ -64,12 +67,12 @@ def template_tree(template):
 def data_args(template) -> list:
     """The data argument names of a kernel template, in order."""
     if isinstance(template, str):
-        from ..context.cupy_backend import _KERNEL_SIG_RE, _split_args
+        from ..context.cupy_backend import _kernel_signature, _split_args
 
-        match = _KERNEL_SIG_RE.search(template)
-        if match is None:
+        sig = _kernel_signature(template)
+        if sig is None:
             raise RecipeError("template has no recoverable __global__ signature")
-        argstr = match.group(2).strip()
+        argstr = template[sig[1] + 1:sig[2]].strip()
         return [p.strip().rsplit(None, 1)[-1].lstrip("*") for p in (_split_args(argstr) if argstr else [])]
     names = list(inspect.signature(template).parameters)
     if not names or names[0] != CTX_PARAM_NAME:
@@ -137,6 +140,12 @@ class Helper(_Recipe):
     KIND = "helper"
 
     def __init__(self, template, /, **parts):
+        if isinstance(template, str):
+            from ..context.cupy_backend import _helper_text_problem
+
+            problem = _helper_text_problem(template)
+            if problem is not None:
+                raise RecipeError(f"Helper: {problem}")
         super().__init__(template, parts)
 
 

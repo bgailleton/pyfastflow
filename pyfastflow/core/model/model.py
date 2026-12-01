@@ -36,7 +36,7 @@ default, a parameter value). Declarations on ``d``:
 ``d.transfer(structure, rules)``
     ``(data name, rule)`` pairs a change of ``structure`` moves
     (``transfer_fields``); a callable rule is called with the model.
-``d.sequence(name, factory, *, alias=None)``
+``d.sequence(name, factory, *, alias=None, when=None)``
     ``factory(be, view, config)`` returning a ``Kernel`` or ``Sequence``,
     compiled on first use against the model's namespace: a name resolves to
     the group parameter (``Namespace``), else ``alias.get(X, X)`` or its
@@ -54,8 +54,10 @@ default, a parameter value). Declarations on ``d``:
     The method ``name(n=1)`` running ``cases[config[on]]``, a declared
     sequence, pipeline or dispatch; it may be a pipeline step.
 
-``when(config) -> bool`` keeps a parameter or data out of the
-configurations it is false in. Every declared name is one flat namespace
+``when(config) -> bool`` keeps a parameter, data or sequence out of the
+configurations it is false in (a sequence's ``when`` also sees the dims):
+an inactive sequence (or a pipeline or dispatch running one) raises when
+run, and ``compile()`` skips it. Every declared name is one flat namespace
 (dims and configs may share a name); clashes raise when the class is
 created, as does a sequence, pipeline or dispatch named like an attribute
 of the class (``close``, ``state``, a method of the subclass) other than
@@ -64,7 +66,10 @@ and ``Model.run(model, name, n)`` stays the generic call.
 
 ``Model(be, pool=None, *, graph_unroll=GRAPH_UNROLL, **arguments)``: the
 arguments are the configs, dims, structure options and ``auto``
-parameters. Parameters and public persistent data are attributes (unless
+parameters. ``model.config`` is the read-only mapping of the configs (dims
+included), ``model.handle(name)`` the DataHandle of a persistent data,
+``model.read_array(name)`` a numpy copy of a field parameter or data in its
+host shape (also for ``role="internal"`` data). Parameters and public persistent data are attributes (unless
 the class defines that name; ``accessor(name)`` then) with ``set`` /
 ``read`` (const, scalar) and ``from_numpy`` / ``to_numpy`` / ``array`` /
 ``shape`` / ``dtype`` / ``adopt`` (arrays); dims and configs read as
@@ -79,6 +84,7 @@ Author: B.G (11/2026)
 """
 
 import inspect
+from types import MappingProxyType
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -86,15 +92,13 @@ from typing import Any
 import numpy as np
 
 from ..context.backends import _ForeignDataHandle, require_backend
+from ..context.dtypes import NP_TYPES
 from ..context.errors import DeclarationError, ProgramError
 from .compile import Namespace
 from .recipe import Group, Helper, Kernel
 from .sequence import CompiledSequence, Sequence, _rebase, compile_sequence
 
-_NP_DTYPES = {
-    "i32": np.int32, "i64": np.int64, "f32": np.float32, "f64": np.float64,
-    "u8": np.uint8, "u32": np.uint32,
-}
+_NP_DTYPES = NP_TYPES
 REQUIRED = object()
 """Default of a config or structure option that must be given."""
 GRAPH_UNROLL = 64
@@ -306,8 +310,8 @@ class Declarations:
         self._transfers.setdefault(structure, []).extend((str(n), r) for n, r in rules)
         return self
 
-    def sequence(self, name, factory, *, alias=None):
-        self._sequences[name] = (factory, dict(alias or {}))
+    def sequence(self, name, factory, *, alias=None, when=None):
+        self._sequences[name] = (factory, dict(alias or {}), when)
         return self
 
     def pipeline(self, name, steps):
@@ -449,8 +453,8 @@ class Declarations:
             lines.append(f"  data {d.name}: {d.lifetime} {dtype} {shape(d.shape)}{role}{source}{when}")
         for g in self._groups:
             lines.append(f"  group {g}")
-        for s in self._sequences:
-            lines.append(f"  sequence {s}()")
+        for s, (_, _, when) in self._sequences.items():
+            lines.append(f"  sequence {s}(){' conditional' if when is not None else ''}")
         for name in self._order:
             if name in self._pipelines:
                 lines.append(f"  pipeline {name}(): {' -> '.join(self._pipelines[name])}")
@@ -493,7 +497,7 @@ class _Accessor:
         """A numpy copy of a field parameter or data, in its host shape."""
         if self._kind not in ("field", "data"):
             raise ProgramError(f"{self._name!r} is not array storage")
-        return self._m._get_array(self._name)
+        return self._m.read_array(self._name)
 
     def adopt(self, array):
         """Use caller-owned backend storage for this data (before the first run)."""
@@ -506,7 +510,7 @@ class _Accessor:
         """The backend array."""
         if self._kind == "field":
             return self._m._allocated_or_raise()._params[self._name].handle().array
-        return self._m._handle(self._name).array
+        return self._m.handle(self._name).array
 
     @property
     def shape(self):
@@ -722,6 +726,11 @@ class Model:
             raise AttributeError(f"{name!r} is inactive in this configuration")
         raise AttributeError(name)
 
+    @property
+    def config(self):
+        """The configs of this model (dims included), read-only."""
+        return MappingProxyType(self._config)
+
     # -------------------------------------------------------------- storage
 
     def _check_open(self):
@@ -850,12 +859,14 @@ class Model:
         else:
             self._data[name].from_numpy(raw)
 
-    def _get_array(self, name):
+    def read_array(self, name):
+        """A numpy copy of field parameter or data ``name`` in its host shape."""
         self._check_open()
         out = self._data[name].to_numpy() if name in self._data else self._params[name].handle().to_numpy()
         return out.reshape(self._host_shape(name)) if getattr(self._spec(name), "flat", True) else out
 
-    def _handle(self, name):
+    def handle(self, name):
+        """The DataHandle of persistent data ``name``."""
         self._check_open()
         if name not in self._data:
             raise ProgramError(f"{name!r} is not persistent data")
@@ -890,11 +901,28 @@ class Model:
 
     # -------------------------------------------------------------- sequences
 
+    def runnable_active(self, name):
+        """Whether runnable ``name`` runs in this configuration: a sequence
+        whose ``when`` holds, a pipeline of active steps, a dispatch whose
+        selected case is active."""
+        d = self._decl
+        if name in d._sequences:
+            when = d._sequences[name][2]
+            return when is None or bool(when({**self._config, **self._dim_vals}))
+        if name in d._pipelines:
+            return all(self.runnable_active(s) for s in d._pipelines[name])
+        if name in d._dispatches:
+            on, cases = d._dispatches[name]
+            return self._config[on] in cases and self.runnable_active(cases[self._config[on]])
+        raise ProgramError(f"unknown runnable {name!r}")
+
     def _sequence(self, name):
         self._allocated_or_raise()
         state = self._compiled.get(name)
         if state is not None:
             return state
+        if name in self._decl._sequences and not self.runnable_active(name):
+            raise ProgramError(f"sequence {name!r} is inactive in this configuration")
         dispatch = self._decl._dispatches.get(name)
         if dispatch is not None:
             on, cases = dispatch
@@ -913,7 +941,7 @@ class Model:
             return state
         if name not in self._decl._sequences:
             raise ProgramError(f"unknown sequence {name!r}")
-        factory, alias = self._decl._sequences[name]
+        factory, alias, _ = self._decl._sequences[name]
         recipe = factory(self._be, _View(self), {**self._config, **self._dim_vals})
         if not isinstance(recipe, (Kernel, Sequence)):
             raise ProgramError(f"sequence {name!r}: factory returned {type(recipe).__name__}")
@@ -990,9 +1018,10 @@ class Model:
             self._restore_temps(state, temps)
 
     def compile(self):
-        """Compile every sequence now."""
+        """Compile every runnable active in this configuration now."""
         for name in (*self._decl._sequences, *self._decl._order):
-            self._sequence(name)
+            if self.runnable_active(name):
+                self._sequence(name)
 
     def set_extent(self, name, count):
         """Set run-time extent ``name`` in every compiled sequence and those compiled later."""
@@ -1028,7 +1057,7 @@ class Model:
         for n, r in pairs:
             if r is None:
                 continue
-            array = self._handle(n).array
+            array = self.handle(n).array
             out.append((array.reshape(-1) if hasattr(array, "reshape") else array, r))
         return out
 
@@ -1049,10 +1078,10 @@ class Model:
             if not callable(getattr(obj, "state", None)):
                 raise ProgramError(f"structure {name!r} ({type(obj).__name__}) has no state()")
             structures[name] = obj.state()
-        params = {n: (self._read_scalar(n) if self._modes[n] == "scalar" else self._get_array(n))
+        params = {n: (self._read_scalar(n) if self._modes[n] == "scalar" else self.read_array(n))
                   for n in self._pspecs if self._modes[n] != "const"}
         return {"schema": self._decl.name, "version": 2, "dims": dict(self._dim_vals), "structures": structures,
-                "params": params, "data": {n: self._get_array(n) for n in self._dspecs}}
+                "params": params, "data": {n: self.read_array(n) for n in self._dspecs}}
 
     def _structures_loaded(self):
         """Called by ``load_state`` after the structures and values are written."""

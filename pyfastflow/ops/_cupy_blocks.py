@@ -1,6 +1,5 @@
 """CUDA operation templates for CuPy."""
 
-from ..core import new_uid
 from ..core.model import Group, Helper, Kernel, Sequence
 
 # ---------------------------------------------------------------------------
@@ -15,7 +14,7 @@ def build_bitpack_group() -> Group:
     CUDA's __float_as_uint/__uint_as_float. No parameters.
 
     """
-    t = f"pf{new_uid()}"
+    t = "pf_ops_bitpack_group"
     flip = Helper(f"""
 __device__ unsigned int {t}_flip(float f) {{
     unsigned int u = __float_as_uint(f);
@@ -79,7 +78,7 @@ def build_math_group() -> Group:
     of a ``Group`` under those two names. No parameters.
 
     """
-    t = f"pf{new_uid()}"
+    t = "pf_ops_math_group"
     atan = Helper(f"__device__ float {t}_atan(float x) {{ return atan2f(x, 1.0f); }}")
     nextafter = Helper(f"""
 __device__ float {t}_nextafter(float x, float y) {{
@@ -118,7 +117,7 @@ def build_elementwise(n: int) -> dict:
     recipes.
 
     """
-    t = f"pf{new_uid()}"
+    t = "pf_ops_elementwise"
 
     def _k(template, names):
         return Kernel(template, domain=n)
@@ -202,7 +201,7 @@ def build_slope_group(grid) -> Group:
     ``grid`` of each helper, as in the closure version.
 
     """
-    t = f"pf{new_uid()}"
+    t = "pf_ops_slope_group"
     sumslope_downstream = Helper(f"""
 __device__ float {t}_sumslope_downstream(const float* z, int i) {{
     float sumslope = 0.0f;
@@ -251,7 +250,7 @@ def build_block_reduce_group(block_size: int = 128) -> Group:
     expected, not a hang.
 
     """
-    t = f"pf{new_uid()}"
+    t = "pf_ops_block_reduce_group"
     sum_helper = Helper(f"""
 #include <cub/block/block_reduce.cuh>
 __device__ float {t}_block_reduce_sum(float val) {{
@@ -279,7 +278,7 @@ def build_count_and_scatter_routine(n: int, *, block: int = 256) -> Sequence:
     own domain: one thread for "read_count", and `n` threads for "scatter".
 
     """
-    t = f"pf{new_uid()}"
+    t = "pf_ops_count_and_scatter_routine"
     read_count = Kernel(f"""
 extern "C" __global__ void {t}_read_count(const int* scan_out) {{
     $ctx.COUNT.set_node(0, scan_out[{int(n)} - 1])$;

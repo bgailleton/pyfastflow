@@ -247,9 +247,5 @@ class SFDFlowProgram(Model):
             "q_alt": "rake_q_alt", "src": "rake_src"})
 
 
-def build_sfd_flow_program() -> type:
-    """The SFD flow model class."""
-    return SFDFlowProgram
 
-
-__all__ = ["SFDFlowProgram", "build_sfd_flow_program"]
+__all__ = ["SFDFlowProgram"]

@@ -5,7 +5,6 @@ neighbours, so receiver links must remain adjacent, including periodic wraps.
 No grid-wide device barrier or donor CSR is needed.
 """
 
-from pyfastflow.core import new_uid
 from pyfastflow.core.model import Kernel, Sequence
 
 def build_sfd_linear_decline(*, grid, n_flat: int, n_neighbours: int):
@@ -17,7 +16,7 @@ def build_sfd_linear_decline(*, grid, n_flat: int, n_neighbours: int):
     """
     n = int(n_flat)
     nk = int(n_neighbours)
-    tag = f"sfdld{new_uid()}"
+    tag = "sfdld_flow_sfd_linear_decline"
     # The active frontier becomes narrow near the roots. A small resident
     # worker pool avoids thousands of idle threads contending on one queue.
     workers, threads = 4, 256

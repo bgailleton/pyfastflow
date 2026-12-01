@@ -1,6 +1,5 @@
 """CUDA templates for flow receivers."""
 
-from ..core import new_uid
 from ..core.model import Helper, Kernel
 
 
@@ -16,7 +15,7 @@ def build_distance_slope_helpers(grid, *, topology: str, diagonal_partition_corr
     """
     d8 = topology == "D8"
     correct = diagonal_partition_correction and d8
-    t = f"fr{new_uid()}"
+    t = "fr_flow_distance_slope_helpers"
 
     if correct:
         dist_from_k_corrected = Helper(f"""
@@ -67,7 +66,7 @@ def build_rand_unit(hash_u32):
     rather than a private copy - see _closure_receivers.py's own docstring.
 
     """
-    t = f"fr{new_uid()}"
+    t = "fr_flow_rand_unit"
     return (
         Helper(f"""
 __device__ float {t}_rand_unit(int i, int k) {{
@@ -128,7 +127,7 @@ def build_receivers(
     else:
         stochastic_insert = ""
 
-    t = f"fr{new_uid()}"
+    t = "fr_flow_receivers"
     if h_aware:
         args = "const float* z, const float* h, int* rec"
         slope_call = "$ctx.slope(i, z[i], h[i], z[j], h[j], k)$"

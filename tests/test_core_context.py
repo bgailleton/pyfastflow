@@ -405,9 +405,8 @@ def test_group_names_resolve_in_their_group_and_trace(backend):
     pool.clear_all(force=True)
 
 
-def test_closed_kernel_refuses_launch_and_frees_its_source(backend):
+def test_closed_kernel_refuses_launch(backend):
     bk, pool, Param, dt, T = _env(backend)
-    from pyfastflow.core.model import compile as compile_mod
 
     if _closure(backend):
         def tmpl(ctx, arr: T):
@@ -418,13 +417,9 @@ def test_closed_kernel_refuses_launch_and_frees_its_source(backend):
         t = f"pf{new_uid()}"
         template = f'extern "C" __global__ void {t}_one(float* arr) {{ arr[0] = 1.0f; }}'
     arr = pool.get_data(dt["f32"], (1,))
-    before = len(compile_mod._SOURCE_SLOTS)
     run = compile_sequence(Kernel(template, domain=1, block=1), bk, Namespace({"arr": arr}))
     kernel = run.kernels[0]
-    if not _closure(backend):
-        assert len(compile_mod._SOURCE_SLOTS) == before + 1
     run.close()
-    assert len(compile_mod._SOURCE_SLOTS) == before
     with pytest.raises(CompileError, match="after close"):
         kernel()
     pool.clear_all(force=True)

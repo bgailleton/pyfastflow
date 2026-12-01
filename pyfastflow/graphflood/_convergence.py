@@ -301,7 +301,7 @@ def attach_convergence(program, discharge="Qi", particles=False):
         """Set the gate from the current discharge and restart drift/flips."""
         import cupy as cp
 
-        q = self._handle(discharge).array.ravel()
+        q = self.handle(discharge).array.ravel()
         positive = q[q > 0.0]
         if positive.size == 0:
             raise ProgramError("no discharge yet: run the solver first")
@@ -309,8 +309,8 @@ def attach_convergence(program, discharge="Qi", particles=False):
             positive, float(self.convergence_percentile.read()))))
         self.convergence_first.set(1)
         if particles:
-            self._handle("conv_visits_prev").array[...] = \
-                self._handle("visits").array
+            self.handle("conv_visits_prev").array[...] = \
+                self.handle("visits").array
         object.__setattr__(self, "_convergence_ready", True)
 
     def convergence(self):
@@ -330,12 +330,12 @@ def attach_convergence(program, discharge="Qi", particles=False):
         if not getattr(self, "_convergence_ready", False):
             self.reset_convergence()
         first = int(self.convergence_first.read()) != 0
-        self._handle("conv_acc").array.fill(0)
-        self._handle("conv_hist").array.fill(0)
+        self.handle("conv_acc").array.fill(0)
+        self.handle("conv_hist").array.fill(0)
         self.measure_convergence()
         self.convergence_first.set(0)
-        acc = self._handle("conv_acc").to_numpy()
-        raw = self._handle("conv_hist").to_numpy()
+        acc = self.handle("conv_acc").to_numpy()
+        raw = self.handle("conv_hist").to_numpy()
         hist = raw[:BINS]
         cells, q = acc[_CELLS], acc[_Q]
         nan = float("nan")

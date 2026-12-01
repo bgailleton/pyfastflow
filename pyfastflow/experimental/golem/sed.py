@@ -74,9 +74,5 @@ class GolemSedProgram(Model):
         declare_pipelines(d)
 
 
-def build_golem_sed_program() -> type:
-    """The sediment GOLEM model class."""
-    return GolemSedProgram
 
-
-__all__ = ["GolemSedProgram", "build_golem_sed_program"]
+__all__ = ["GolemSedProgram"]

@@ -5,6 +5,7 @@ Author: B.G (11/2026)
 
 from typing import Any, ClassVar
 
+from ..context.dtypes import TAGS
 from ..context.errors import ArgumentError
 from .base import DataHandle, new_uid
 
@@ -28,7 +29,7 @@ class FieldsBuilderDataHandle(DataHandle):
     def short_dtype(cls, dtype) -> str:
         """Return this backend dtype's stable public short tag."""
         dtype = cls.normalize_dtype(dtype)
-        for tag in ("i32", "i64", "f32", "f64", "u8", "u32"):
+        for tag in TAGS:
             if dtype == getattr(cls._backend, tag):
                 return tag
         raise ArgumentError(f"unsupported dtype {dtype!r}")

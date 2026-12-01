@@ -1,7 +1,6 @@
 """Hydraulic friction helpers for CuPy GraphFlood solvers."""
 
 from pyfastflow.core.context.errors import ArgumentError
-from ..core import new_uid
 from ..core.model import Helper
 
 _MIN_SLOPE = 1.0e-5
@@ -30,5 +29,5 @@ def build_friction_velocity(law: str) -> Helper:
             f"build_friction_velocity: law must be one of "
             f"{sorted(_VELOCITY_LAWS)}, got {law!r}"
         )
-    return _VELOCITY_LAWS[law](f"gfv{new_uid()}")
+    return _VELOCITY_LAWS[law](f"gfv_{law}")
 

@@ -5,7 +5,6 @@ Author: B.G (11/2026)
 
 import math
 
-from ..core import new_uid
 from ..core.model import Helper
 
 _SQRT2 = math.sqrt(2.0)
@@ -16,7 +15,7 @@ NODATA_BIT = 2
 
 def build_group(group, *, topology, nodata):
     """Add the CuPy quadtree helpers to the parts mapping ``group``."""
-    t = f"pf{new_uid()}"
+    t = "pf_quadtree_group"
     d8 = topology == "D8"
     corner = "(k == 0 || k == 3 || k == 8 || k == 11)" if d8 else "0"
 

@@ -116,9 +116,5 @@ class MFDFlowProgram(Model):
             d.sequence(name, factory, alias=st.ALIAS)
 
 
-def build_mfd_flow_program() -> type:
-    """The MFD flow model class."""
-    return MFDFlowProgram
 
-
-__all__ = ["MFDFlowProgram", "build_mfd_flow_program"]
+__all__ = ["MFDFlowProgram"]

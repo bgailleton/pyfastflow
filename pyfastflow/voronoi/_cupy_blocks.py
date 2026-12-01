@@ -7,7 +7,6 @@ used slots, and a cell's links are stored by increasing slot.
 Author: B.G (11/2026)
 """
 
-from ..core import new_uid
 from ..core.model import Helper
 
 NODATA_BIT = 2
@@ -15,7 +14,7 @@ NODATA_BIT = 2
 
 def build_group(group, *, nodata):
     """Add the CuPy Voronoi helpers to the parts mapping ``group``."""
-    t = f"pf{new_uid()}"
+    t = "pf_voronoi_group"
 
     n_cells = Helper(f"__device__ int {t}_n() {{ return $ctx.CAPACITY.get(0)$; }}")
     n_leaves = Helper(f"__device__ int {t}_n_leaves() {{ return $ctx.N.get(0)$; }}")

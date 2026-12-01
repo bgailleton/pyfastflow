@@ -1,7 +1,6 @@
 """Linear shared stream-power coefficients and GOLEM layer bookkeeping."""
 
 from pyfastflow.core.context.errors import ArgumentError
-from pyfastflow.core import new_uid
 from pyfastflow.core.model import Kernel, Sequence
 from pyfastflow.flow import make_sfd_linear_decline
 from pyfastflow.flow._program_cupy import _cupy_only
@@ -19,7 +18,7 @@ def shared_stream_power_factory(be, view, config):
         raise ArgumentError("shared_stream_power requires local SFD receiver links")
     n = config["nx"] * config["ny"]
     nk = 8 if config["topology"] == "D8" else 4
-    tag = f"golem_shared_{new_uid()}"
+    tag = "golem_shared_golem_shared_stream_power_factory"
 
     coefficients = Kernel(f'''
 extern "C" __global__ void {tag}_coefficients(

@@ -25,31 +25,75 @@ Author: B.G (11/2026)
 from abc import ABC, abstractmethod
 from typing import Any
 
+import numpy as np
+
 from ..pool.base import new_uid
+from .dtypes import np_dtype
+from .errors import ArgumentError, ParameterError
 
 MODES = ("const", "scalar", "field")
 """The storage kinds a Parameter's `mode` may take, common to every backend."""
 
 
 class Parameter(ABC):
-    """One named, typed model value."""
+    """One named, typed model value (module docstring). The storage of a
+    scalar or field is a pooled DataHandle; a backend subclass gives the
+    backend dtype of a tag (``_backend_dtype``) and the index of a scalar's
+    one cell in its storage array (``_SCALAR_INDEX``)."""
 
     name: str
-    dtype: Any
+    dtype: str
 
-    def __init__(self):
-        """Initialize the internal identity and storage mode."""
+    _BACKEND_NAME: str = None  # set by each concrete subclass
+    _SCALAR_INDEX: Any = None  # set by each concrete subclass
+
+    def __init__(self, name: str, *, dtype: str, mode: str, value, pool, shape: tuple = ()):
+        """
+        Declare one parameter and give it its initial value: ``dtype`` a
+        short tag (``"f32"``, ...), ``mode`` one of MODES, ``value`` the
+        initial value, ``pool`` the pool of the scalar and field storage,
+        ``shape`` the field storage shape (required for a field). scalar and
+        field take pooled storage straight away; const stays a python value.
+
+        """
+        if mode not in MODES:
+            raise ArgumentError(f"{name}: mode must be one of {sorted(MODES)}, got {mode!r}")
+        if not isinstance(dtype, str):
+            raise TypeError(f"{name}: dtype must be a short tag string, got {type(dtype).__name__}")
+        try:
+            np_dtype(dtype)
+        except ArgumentError as exc:
+            raise ArgumentError(f"{name}: unknown dtype tag {dtype!r}") from exc
+        shape = tuple(shape)
+        if mode == "field" and not shape:
+            raise ArgumentError(f"{name}: field mode requires shape=(...)")
         self._uid = new_uid()
         self._mode: str | None = None
         # Open compiled kernels holding this Parameter (module docstring).
         self._bound_by = 0
+        self.name = name
+        self.dtype = dtype
+        self.backend_dtype = self._backend_dtype(dtype)
+        self.mode = mode
+        self._pool = pool
+        self._const_value: Any = None
+        self._handle = None
+        if mode == "scalar":
+            self._handle = pool.get_data(dtype, ())
+        elif mode == "field":
+            self._handle = pool.get_data(dtype, shape)
+        self._store(value)
+
+    @classmethod
+    @abstractmethod
+    def _backend_dtype(cls, tag: str):
+        """This backend's dtype of ``tag``."""
+        ...
 
     @property
     def uid(self) -> int:
         """Process-local identity of this Parameter."""
         return self._uid
-
-    _BACKEND_NAME: str = None  # set by each concrete subclass
 
     @property
     def backend(self):
@@ -72,15 +116,12 @@ class Parameter(ABC):
             )
         self._mode = value
 
-    @abstractmethod
     def _host_value(self):
-        """Return a literal for ``const`` or a DataHandle for stored values."""
-        ...
+        """The python value for const mode, the backing DataHandle otherwise."""
+        return self._const_value if self.mode == "const" else self._handle
 
     def handle(self):
         """Return this scalar or field DataHandle."""
-        from .errors import ParameterError
-
         if self.mode == "const":
             raise ParameterError(f"{self.name}: const has no handle() - it is a baked-in literal; use .value")
         return self._host_value()
@@ -88,35 +129,59 @@ class Parameter(ABC):
     @property
     def value(self):
         """Return this constant's Python value."""
-        from .errors import ParameterError
-
         if self.mode != "const":
             raise ParameterError(f"{self.name}: .value is const-only; {self.mode!r} lives in storage - use handle()/read()")
         return self._host_value()
 
     def _assert_unbound(self, action: str) -> None:
         """Reject destruction while a compiled kernel holds this Parameter."""
-        from .errors import ParameterError
-
         if self._bound_by > 0:
             raise ParameterError(
                 f"{self.name}: cannot {action} while still bound by {self._bound_by} object(s) - "
                 f"close() every compiled object holding it first"
             )
 
-    @abstractmethod
     def set(self, value) -> None:
-        """Update a scalar or field value without recompiling its users."""
-        ...
+        """
+        Overwrite the whole value: a device write for scalar, a full
+        host->device copy for field. Raises ParameterError on a const (module
+        docstring).
+
+        """
+        if self.mode == "const":
+            raise ParameterError(
+                f"{self.name}: const parameter is immutable; make a new Parameter and "
+                f"compile again against it"
+            )
+        self._store(value)
+
+    def _store(self, value) -> None:
+        """
+        Write ``value`` according to the mode, with no immutability check -
+        the one path that may set a const, used by __init__ to place its
+        initial value.
+
+        """
+        if self.mode == "const":
+            self._const_value = np_dtype(self.dtype).type(value).item()
+        elif self.mode == "scalar":
+            self._handle.array[self._SCALAR_INDEX] = value
+        else:  # field
+            self._handle.from_numpy(np.asarray(value, dtype=np_dtype(self.dtype)).reshape(-1))
 
     def set_node(self, node, value) -> None:
         """
-        Host-side single-cell write. scalar ignores node; const is read-only.
-        Overridden by concrete backends; device-side writes go through
-        device_view().set_node instead.
+        Host-side single-cell write: scalar ignores ``node``; a const raises
+        ParameterError. Device-side writes go through the template's
+        ``ctx.X.set_node``.
 
         """
-        raise NotImplementedError(f"{type(self).__name__} does not implement host set_node")
+        if self.mode == "const":
+            raise ParameterError(f"{self.name}: const parameter is read-only")
+        if self.mode == "scalar":
+            self._handle.array[self._SCALAR_INDEX] = value
+        else:  # field
+            self._handle.array[node] = value
 
     def device_view(self):
         """
@@ -141,9 +206,22 @@ class Parameter(ABC):
         whole field to the host.
 
         """
-        raise NotImplementedError(f"{type(self).__name__} does not implement read")
+        if self.mode == "const":
+            return self._const_value
+        if self.mode == "field":
+            raise ParameterError(
+                f"{self.name}: read() is for scalar/const only; a field is not meant to be "
+                f"read back to the host as a whole"
+            )
+        return np_dtype(self.dtype).type(self._handle.to_numpy()).item()
 
-    @abstractmethod
     def destroy(self) -> None:
-        """Release storage owned by this Parameter."""
-        ...
+        """
+        Return any pooled storage to the pool (const owns none). Raises
+        ParameterError while a compiled kernel still holds this Parameter.
+
+        """
+        self._assert_unbound("destroy")
+        if self._handle is not None:
+            self._pool.release_data(self._handle)
+            self._handle = None

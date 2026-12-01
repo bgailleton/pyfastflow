@@ -1,6 +1,5 @@
 """CUDA templates for fill-and-reconstruct routing."""
 
-from ..core import new_uid
 from ..core.model import Kernel
 
 _POS_SENTINEL = 1.0e9
@@ -23,7 +22,7 @@ def build_fill_reconstruct_init(*, grid, n_flat: int):
     Kernel
 
     """
-    t = f"pfi{new_uid()}"
+    t = "pfi_flow_fill_reconstruct_init"
     return (
         Kernel(f"""
 __global__ void {t}_init_filled(const float* z, float* filled, int* parent) {{
@@ -59,7 +58,7 @@ def build_fill_reconstruct_sweeps(*, nx: int, ny: int):
         ``Kernel`` recipes.
 
     """
-    t = f"pfs{new_uid()}"
+    t = "pfs_flow_fill_reconstruct_sweeps"
 
     def _kb(body, domain):
         return Kernel(body, domain=domain)
@@ -149,7 +148,7 @@ def build_fill_reconstruct_frontier_init(*, n_flat: int):
     Kernel
 
     """
-    t = f"pff{new_uid()}"
+    t = "pff_flow_fill_reconstruct_frontier_init"
     return (
         Kernel(f"""
 __global__ void {t}_frontier_init(const float* z, const float* filled, int* frontier, int* counters) {{
@@ -197,7 +196,7 @@ def build_fill_reconstruct_relax(*, grid, n_flat: int):
     Kernel
 
     """
-    t = f"pfr{new_uid()}"
+    t = "pfr_flow_fill_reconstruct_relax"
     return (
         Kernel(f"""
 __global__ void {t}_relax(const float* z, float* filled, int* parent, int* frontier,

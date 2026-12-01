@@ -1,12 +1,11 @@
 """CUDA white- and Perlin-noise templates for CuPy."""
 
-from ..core import new_uid
 from ..core.model import Helper
 
 
 def build_hash_u32():
     """Build the standalone integer hash helper."""
-    t = f"pn{new_uid()}"
+    t = "pn_noise_hash_u32"
     return Helper(f"""
 __device__ unsigned int {t}_hash_u32(unsigned int x) {{
     unsigned int h = x;
@@ -22,7 +21,7 @@ __device__ unsigned int {t}_hash_u32(unsigned int x) {{
 
 def build_group(group, *, kind, periodic_x=False, periodic_y=False):
     """Add the selected CuPy noise helpers to the parts mapping ``group``."""
-    t = f"pn{new_uid()}"
+    t = "pn_noise_group"
 
     row = Helper(f"__device__ int {t}_row(int i) {{ return i / $ctx.NX.get(0)$; }}")
     col = Helper(f"__device__ int {t}_col(int i) {{ return i % $ctx.NX.get(0)$; }}")

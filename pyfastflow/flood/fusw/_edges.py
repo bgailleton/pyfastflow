@@ -82,7 +82,7 @@ slope sums; ``edge_sums`` (one thread per edge position, end of the step)
 sums the outward and inward mass flux of every face (the stage-averaged
 flux with order 2) and the slopes of the inflow faces; ``edge_commit`` (one
 thread, end of the step) moves the sums to the last step and adds them,
-times dt, to the cumulative volumes; ``fusw_rp`` (``_kernels.py``, one
+times dt, to the cumulative volumes; ``fusw_rp`` (``_lines.py``, one
 block per unit, after the stages) adds the water of the ``Rp`` units.
 ``initialize`` runs ``edge_sums`` once (zero fluxes) to measure the first
 slopes.
@@ -184,17 +184,17 @@ def edge_letters(text):
 
 def has_rp(config):
     """``edges`` hold an ``Rp`` edge."""
-    if config.get("edges") is None:
+    if config["edges"] is None:
         return False
     return "Rp" in edge_letters(config["edges"])
 
 
 def has_rc(config):
     """``edges`` or ``segments`` hold an ``Rc`` unit."""
-    if config.get("edges") is None:
+    if config["edges"] is None:
         return False
     return "Rc" in edge_letters(config["edges"]) + [
-        edge_letters(s[3])[0] for s in config.get("segments", ())]
+        edge_letters(s[3])[0] for s in config["segments"]]
 
 
 def _length(edge, nx, ny):
@@ -277,7 +277,7 @@ def parse_edges(edges, segments, nx, ny) -> EdgePlan:
                     tuple(tuple(s) for s in sides), tuple(lines), boundary)
 
 
-def edge_options(config, options):
+def edge_options(options):
     """Constructor options with the grid configs derived from ``edges``."""
     if options.get("edges") is None:
         if options.get("segments"):
@@ -306,11 +306,11 @@ def edge_options(config, options):
 
 
 def has_edges(config):
-    return config.get("edges") is not None
+    return config["edges"] is not None
 
 
 def n_units(config):
-    return 4 + len(config.get("segments", ()))
+    return 4 + len(config["segments"])
 
 
 def default_options(plan, outlet_type):

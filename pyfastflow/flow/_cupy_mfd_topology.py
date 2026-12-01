@@ -3,7 +3,6 @@
 from pyfastflow.core.context.errors import ArgumentError
 import math
 
-from ..core import new_uid
 from ..core.model import Kernel, Sequence
 from ._cupy_receivers import build_distance_slope_helpers
 
@@ -50,7 +49,7 @@ def build_surface_mfd_topology(
         topology=topology,
         diagonal_partition_correction=diagonal_partition_correction,
     )["slope_from_values_k"]
-    tag = f"mfs{new_uid()}"
+    tag = "mfs_flow_surface_mfd_topology"
     mask_type = direction_mask(n_neighbours)[1]
     slope_slots = max(8, n_neighbours)
     weighted = " * $ctx.grid.width(i, k)$" if width_weighted else ""
@@ -107,7 +106,7 @@ def build_receiver_rank(*, n_flat: int):
     The even ping-pong schedule leaves the result in the primary ``rank``
     and ``ancestor`` buffers.
     """
-    tag = f"mfr{new_uid()}"
+    tag = "mfr_flow_receiver_rank"
     init = Kernel(f"""
 extern "C" __global__ void {tag}_rank_init(
     const int* rec, int* ancestor, int* rank)
@@ -147,7 +146,7 @@ def build_receiver_fill(*, n_flat: int):
     The final ``rank`` and ``filled`` fields define a lexicographic drainage
     potential: elevation decreases first, then receiver distance across flats.
     """
-    tag = f"mff{new_uid()}"
+    tag = "mff_flow_receiver_fill"
     init = Kernel(f"""
 extern "C" __global__ void {tag}_fill_init(
     const int* rec, const float* z, int* ancestor, int* rank, float* filled)
@@ -198,7 +197,7 @@ def build_filled_rank_mfd_topology(
         grid, topology=topology,
         diagonal_partition_correction=diagonal_partition_correction,
     )["dist_from_k_corrected"]
-    tag = f"mfc{new_uid()}"
+    tag = "mfc_flow_filled_rank_mfd_topology"
     mask_type = direction_mask(n_neighbours)[1]
     slope_slots = max(8, n_neighbours)
     weighted = " * $ctx.grid.width(i, k)$" if width_weighted else ""
@@ -268,7 +267,7 @@ def build_ranked_mfd_topology(
         topology=topology,
         diagonal_partition_correction=diagonal_partition_correction,
     )["slope_from_values_k"]
-    tag = f"mfg{new_uid()}"
+    tag = "mfg_flow_ranked_mfd_topology"
     mask_type = direction_mask(n_neighbours)[1]
     slope_slots = max(8, n_neighbours)
     weighted = " * $ctx.grid.width(i, k)$" if width_weighted else ""

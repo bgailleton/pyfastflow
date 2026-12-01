@@ -6,6 +6,6 @@ step routine), ``program`` (FuswMorphoProgram).
 Author: B.G (11/2026)
 """
 
-from .program import FuswMorphoProgram, build_fusw_morpho_program
+from .program import FuswMorphoProgram
 
-__all__ = ["FuswMorphoProgram", "build_fusw_morpho_program"]
+__all__ = ["FuswMorphoProgram"]

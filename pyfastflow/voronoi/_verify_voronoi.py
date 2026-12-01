@@ -621,8 +621,8 @@ def check_mfd(flow, grid, tag, zz, quantized):
     flow.build_topology()
     flow.accumulate()
     q = flow.drainage.to_numpy().ravel()
-    dirs = host(flow._handle("directions").array).ravel().astype(np.int64)
-    weights = host(flow._handle("weights").array).ravel().astype(np.float64)[: cap * ns].reshape(cap, ns)
+    dirs = host(flow.handle("directions").array).ravel().astype(np.int64)
+    weights = host(flow.handle("weights").array).ravel().astype(np.float64)[: cap * ns].reshape(cap, ns)
     flags = host(grid._array("FLAGS"))
     src, dst, slot = [], [], []
     table = np.full((n, ns), -1, np.int64)

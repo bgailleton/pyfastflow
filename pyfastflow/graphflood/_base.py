@@ -73,6 +73,12 @@ def _minima_cases(cordonnier, reconstruct):
     return cases
 
 
+def _epsilon_fits(config):
+    """Whether the grid admits the epsilon reconstruction (``_reconstruct_epsilon_factory``)."""
+    nx, ny = int(config["nx"]), int(config["ny"])
+    return nx * ny >= 4 * max(nx, ny) + 2
+
+
 def _grid_structure(be, *, nx, ny, topology, boundary, outlet, nodata, tree=None, dx=1.0, **_):
     _cupy_only(be)
     if tree is not None:
@@ -151,13 +157,13 @@ def declare_graphflood(d, *, supports_tree=False, structure=None):
     # Initial surfaces.
     d.sequence("reset_h", _reset_h_factory)
     d.sequence("reconstruct_fill_surface", _reconstruct_epsilon_factory,
-               alias=fill_surface_names("z", "surface"))
+               alias=fill_surface_names("z", "surface"), when=_epsilon_fits)
     d.sequence("copy_fill_depth", _copy_fill_depth_factory, alias={"filled": "surface"})
     d.pipeline("initialize_h_from_fill", ("reconstruct_fill_surface", "copy_fill_depth"))
     d.sequence("make_surface", _make_surface_factory)
     d.sequence("refresh_hydraulic_surface", _refresh_hydraulic_surface_factory)
     d.sequence("reconstruct_hydraulic_surface", _reconstruct_epsilon_factory,
-               alias=fill_surface_names("surface", "z_prime", distance="surface"))
+               alias=fill_surface_names("surface", "z_prime", distance="surface"), when=_epsilon_fits)
     d.sequence("copy_hydraulic_fill_depth", _merge_fill_depth_factory,
                alias={"filled": "z_prime", "conditioned": "is_border"})
     d.pipeline("fill_hydraulic_surface", ("make_surface", "reconstruct_hydraulic_surface",
@@ -211,6 +217,6 @@ class GraphFloodHost:
         ``initialize_h_from_fill`` instead keeps z and fills them with water.
         """
         self.reconstruct_fill_surface()
-        z = self._handle("z").array
-        z[...] = self._handle("surface").array.reshape(z.shape)
+        z = self.handle("z").array
+        z[...] = self.handle("surface").array.reshape(z.shape)
         self.reset_h()

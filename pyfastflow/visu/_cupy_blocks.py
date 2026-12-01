@@ -1,12 +1,11 @@
 """CUDA hillshade templates for CuPy."""
 
-from ..core import new_uid
 from ..core.model import Helper, Kernel
 
 
 def build_group(group, *, grid, k_top, k_left, k_right, k_bottom):
     """Add the CuPy hillshade helpers to the parts mapping ``group``."""
-    t = f"pf{new_uid()}"
+    t = "pf_visu_group"
 
     grad_x = Helper(f"""
 __device__ float {t}_gradient_x(const float* z, int i) {{
@@ -56,7 +55,7 @@ def build_kernel(hillshade_group):
     reads the node count as ``NX * NY`` of the group ``hillshade``.
 
     """
-    t = f"pf{new_uid()}"
+    t = "pf_visu_kernel"
     template = f"""
 extern "C" __global__ void {t}_hillshade(const float* z, float* out) {{
     int i = blockIdx.x * blockDim.x + threadIdx.x;

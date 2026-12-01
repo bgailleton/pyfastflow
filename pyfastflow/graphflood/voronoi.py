@@ -90,7 +90,7 @@ class VoronoiFlood(MeshGraphFlood, RelaxHost, Model):
         mask = tree._array("SLOTS")[:n].astype(cp.int64)
         start = tree._array("PTR")[:n].astype(cp.int64)
         speed = self.speed()
-        weights = self._handle("weights").array.reshape(tree.capacity, -1)
+        weights = self.handle("weights").array.reshape(tree.capacity, -1)
         u, v = cp.zeros(tree.capacity, cp.float32), cp.zeros(tree.capacity, cp.float32)
         offset = cp.zeros(n, cp.int64)
         for k in range(slots):

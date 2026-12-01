@@ -2,7 +2,6 @@
 
 import math
 
-from pyfastflow.core import new_uid
 from pyfastflow.core.model import Kernel, Sequence
 from pyfastflow.flow._program_cupy import _cupy_only, once
 
@@ -19,7 +18,7 @@ def sediment_factory(be, view, config):
     rounds = math.ceil(math.log2(max(1, n))) + 2
     if rounds % 2:
         rounds += 1
-    tag = f"golem_sed_{new_uid()}"
+    tag = "golem_sed_golem_sediment_factory"
 
     entrain = Kernel(f'''extern "C" __global__ void {tag}_entrain(
                 float* z, float* sediment_thickness, const int* rec,
